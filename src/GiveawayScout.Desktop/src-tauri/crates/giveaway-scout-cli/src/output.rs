@@ -1,6 +1,20 @@
 use giveaway_scout_core::{AppSettings, NotificationRecord};
 use serde::Serialize;
-use std::io::{self, Write};
+use std::{
+    borrow::Cow,
+    io::{self, Write},
+};
+
+pub fn localized_record(record: &NotificationRecord, ru: bool) -> Cow<'_, NotificationRecord> {
+    match record.hidden_games_for_farm_title(ru) {
+        Some(title) if title != record.title => {
+            let mut localized = record.clone();
+            localized.title = title.to_owned();
+            Cow::Owned(localized)
+        }
+        _ => Cow::Borrowed(record),
+    }
+}
 
 /// Flush before acknowledging delivery. stdout and SQLite cannot be committed
 /// atomically, so an interrupted process can retry a partially printed record.
@@ -17,6 +31,11 @@ pub fn notification(
         .map_err(|error| error.to_string())?;
         writeln!(writer).map_err(|error| error.to_string())?;
     } else {
+        let source = if record.is_hidden_games_for_farm_adult() {
+            "Games for Farm"
+        } else {
+            record.origin_name.as_deref().unwrap_or(&record.source)
+        };
         writeln!(
             writer,
             "ID: {}\n[{}] {} ({}, {})\n{}",
@@ -24,7 +43,7 @@ pub fn notification(
             record.received_at_utc,
             one_line(&record.title),
             record.store.display_name().unwrap_or("Unknown"),
-            one_line(record.origin_name.as_deref().unwrap_or(&record.source)),
+            one_line(source),
             one_line(&record.url)
         )
         .map_err(|error| error.to_string())?;

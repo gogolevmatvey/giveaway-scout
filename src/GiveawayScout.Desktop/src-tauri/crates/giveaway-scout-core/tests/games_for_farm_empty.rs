@@ -114,7 +114,7 @@ fn active_cards_still_use_the_existing_strict_parser_and_stable_old_domain() {
 struct HomeFetcher<'a>(&'a str);
 
 impl PageFetcher for HomeFetcher<'_> {
-    async fn get_text(&self, url: &'static str) -> Result<String, PageFetchError> {
+    async fn get_text(&self, url: &str) -> Result<String, PageFetchError> {
         assert_eq!(url, GAMES_FOR_FARM_FEED_URL);
         Ok(self.0.to_owned())
     }

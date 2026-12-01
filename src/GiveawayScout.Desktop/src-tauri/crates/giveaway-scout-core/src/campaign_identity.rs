@@ -92,6 +92,14 @@ pub fn known_destination(value: &str) -> Option<CampaignIdentity> {
                 "Games for Farm",
             )
         }
+        "gamerpower.com" if url.scheme() == "https" && url.query().is_none() => {
+            let slug = gamer_power_giveaway_slug(url.path())?;
+            (
+                format!("gamerPower:{slug}"),
+                Some(GiveawaySource::GamerPower),
+                "GamerPower",
+            )
+        }
         _ => return None,
     };
     let mut destination = url;
@@ -102,6 +110,20 @@ pub fn known_destination(value: &str) -> Option<CampaignIdentity> {
         origin_source,
         origin_name: Some(name.to_owned()),
     })
+}
+
+pub(crate) fn gamer_power_giveaway_slug(path: &str) -> Option<&str> {
+    let slug = if let Some(slug) = path.strip_prefix("/open/") {
+        slug
+    } else {
+        path.strip_prefix('/')
+            .filter(|slug| slug.ends_with("-giveaway"))?
+    };
+    (!slug.is_empty()
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+    .then_some(slug)
 }
 
 fn numeric_identifier(value: &str) -> Option<u64> {

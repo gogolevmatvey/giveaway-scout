@@ -1,4 +1,5 @@
 mod campaigns;
+mod games_for_farm_adult;
 mod history;
 mod source_status;
 mod update_announcements;
@@ -29,6 +30,7 @@ use crate::models::{
 
 const TRACKING_INITIALIZED_KEY: &str = "tracking_initialized";
 const FORCE_SILENT_BASELINE_KEY: &str = "force_silent_baseline";
+const SOURCE_DISPLAY_ORDER_KEY: &str = "source_display_order";
 
 // A single policy for both queue snapshots and the final per-record recheck.
 // Read records retain their actual delivery state, but are no longer retried.
@@ -42,14 +44,20 @@ JOIN campaigns campaign ON campaign.id=aliases.campaign_id AND campaign.anchor_h
 CROSS JOIN settings AS prefs
 WHERE prefs.id = 1 AND history.delivery_state != 'delivered'
     AND history.read_at_utc IS NULL
+    AND (campaign.expires_at_utc IS NULL OR julianday(campaign.expires_at_utc) > julianday('now'))
     AND EXISTS (SELECT 1 FROM campaign_members member WHERE member.campaign_id=campaign.id
         AND ((member.source = 'giveeClub' AND prefs.givee_club_enabled)
         OR (member.source = 'gamesForFarm' AND prefs.games_for_farm_enabled)
         OR (member.source = 'zeros' AND prefs.zeros_enabled)
-        OR (member.source = 'freeSteamKeys' AND prefs.free_steam_keys_enabled)))
+        OR (member.source = 'freeSteamKeys' AND prefs.free_steam_keys_enabled)
+        OR (member.source = 'gamerPower' AND prefs.gamer_power_enabled)
+        OR (member.source = 'epicGamesStore' AND prefs.epic_games_store_enabled AND prefs.epic_games_country IS NOT NULL)
+        OR (member.source = 'steamDb' AND prefs.steam_db_enabled)))
     AND (history.store != 'steam' OR prefs.steam_notifications_enabled)
     AND (history.store != 'epicGames' OR prefs.epic_games_notifications_enabled)
     AND (history.store != 'gog' OR prefs.gog_notifications_enabled)
+    AND (COALESCE(history.tracking_key, '') NOT GLOB 'GamesForFarm:hidden18:*'
+         OR prefs.games_for_farm_adult_notifications_enabled)
 "#;
 
 const SCHEMA: &str = r#"
@@ -73,8 +81,13 @@ CREATE TABLE IF NOT EXISTS settings (
     http_retry_count INTEGER NOT NULL DEFAULT 2 CHECK (http_retry_count BETWEEN 0 AND 5),
     givee_club_enabled INTEGER NOT NULL CHECK (givee_club_enabled IN (0, 1)),
     games_for_farm_enabled INTEGER NOT NULL CHECK (games_for_farm_enabled IN (0, 1)),
+    games_for_farm_adult_notifications_enabled INTEGER NOT NULL DEFAULT 0 CHECK (games_for_farm_adult_notifications_enabled IN (0, 1)),
     zeros_enabled INTEGER NOT NULL DEFAULT 0 CHECK (zeros_enabled IN (0, 1)),
     free_steam_keys_enabled INTEGER NOT NULL DEFAULT 1 CHECK (free_steam_keys_enabled IN (0, 1)),
+    gamer_power_enabled INTEGER NOT NULL DEFAULT 0 CHECK (gamer_power_enabled IN (0, 1)),
+    epic_games_store_enabled INTEGER NOT NULL DEFAULT 0 CHECK (epic_games_store_enabled IN (0, 1)),
+    epic_games_country TEXT,
+    steam_db_enabled INTEGER NOT NULL DEFAULT 0 CHECK (steam_db_enabled IN (0, 1)),
     steam_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (steam_notifications_enabled IN (0, 1)),
     epic_games_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (epic_games_notifications_enabled IN (0, 1)),
     gog_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (gog_notifications_enabled IN (0, 1)),
@@ -253,7 +266,7 @@ impl Database {
         let applied_at_utc = now_utc()?;
         self.connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (1, ?1)",
-            [applied_at_utc],
+            [&applied_at_utc],
         )?;
 
         let add_timeout = !self.settings_column_exists("http_timeout_seconds")?;
@@ -264,10 +277,13 @@ impl Database {
         let add_gog = !self.settings_column_exists("gog_notifications_enabled")?;
         let add_zeros = !self.settings_column_exists("zeros_enabled")?;
         let add_free_steam_keys = !self.settings_column_exists("free_steam_keys_enabled")?;
+        let add_gamer_power = !self.settings_column_exists("gamer_power_enabled")?;
         let add_start_in_tray = !self.settings_column_exists("start_in_tray")?;
         let add_autostart_target = !self.settings_column_exists("autostart_target")?;
         let add_automatic_update_checks =
             !self.settings_column_exists("automatic_update_checks")?;
+        let add_games_for_farm_adult_notifications =
+            !self.settings_column_exists("games_for_farm_adult_notifications_enabled")?;
         let add_log_max_file_size = !self.settings_column_exists("log_max_file_size_mb")?;
         let add_log_file_count = !self.settings_column_exists("log_file_count")?;
         let add_log_directory = !self.settings_column_exists("log_directory")?;
@@ -488,6 +504,46 @@ impl Database {
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (16, ?1)",
             [now_utc()?],
         )?;
+        if add_games_for_farm_adult_notifications {
+            transaction.execute(
+                "ALTER TABLE settings ADD COLUMN games_for_farm_adult_notifications_enabled INTEGER NOT NULL DEFAULT 0 CHECK (games_for_farm_adult_notifications_enabled IN (0, 1))",
+                [],
+            )?;
+        }
+        transaction.execute_batch(games_for_farm_adult::SCHEMA)?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (17, ?1)",
+            [now_utc()?],
+        )?;
+        if add_gamer_power {
+            transaction.execute(
+                "ALTER TABLE settings ADD COLUMN gamer_power_enabled INTEGER NOT NULL DEFAULT 0 CHECK (gamer_power_enabled IN (0, 1))",
+                [],
+            )?;
+        }
+        transaction.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (19, ?1)",
+            [now_utc()?],
+        )?;
+        for (table, column, migration) in [
+            ("settings", "epic_games_store_enabled", "ALTER TABLE settings ADD COLUMN epic_games_store_enabled INTEGER NOT NULL DEFAULT 0 CHECK (epic_games_store_enabled IN (0, 1))"),
+            ("settings", "epic_games_country", "ALTER TABLE settings ADD COLUMN epic_games_country TEXT"),
+            ("settings", "steam_db_enabled", "ALTER TABLE settings ADD COLUMN steam_db_enabled INTEGER NOT NULL DEFAULT 0 CHECK (steam_db_enabled IN (0, 1))"),
+            ("campaigns", "expires_at_utc", "ALTER TABLE campaigns ADD COLUMN expires_at_utc TEXT"),
+        ] {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+                params![table, column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                transaction.execute(migration, [])?;
+            }
+        }
+        transaction.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (20, ?1)",
+            [applied_at_utc],
+        )?;
         transaction.commit()?;
         Ok(())
     }
@@ -547,9 +603,12 @@ impl Database {
                     steam_notifications_enabled, epic_games_notifications_enabled, zeros_enabled,
                     start_in_tray, gog_notifications_enabled,
                     log_max_file_size_mb, log_file_count, log_directory, free_steam_keys_enabled,
-                    source_check_intervals_json, autostart_target, automatic_update_checks
+                    source_check_intervals_json, autostart_target, automatic_update_checks,
+                    games_for_farm_adult_notifications_enabled, gamer_power_enabled,
+                    epic_games_store_enabled, epic_games_country, steam_db_enabled,
+                    (SELECT value FROM app_metadata WHERE key = ?1)
                 FROM settings WHERE id = 1"#,
-                [],
+                [SOURCE_DISPLAY_ORDER_KEY],
                 |row| {
                     let initial_sync_mode = row
                         .get::<_, Option<String>>(10)?
@@ -564,12 +623,23 @@ impl Database {
                                     Box::new(error),
                                 )
                             })?,
+                        source_display_order: Some(
+                            row.get_ref(28)?
+                                .as_str()
+                                .map(source_display_order_from_json)
+                                .unwrap_or_default(),
+                        ),
                         http_timeout_seconds: row.get(8)?,
                         http_retry_count: row.get(9)?,
                         givee_club_enabled: row.get(1)?,
                         games_for_farm_enabled: row.get(2)?,
+                        games_for_farm_adult_notifications_enabled: row.get(23)?,
                         zeros_enabled: row.get(13)?,
                         free_steam_keys_enabled: row.get(19)?,
+                        gamer_power_enabled: row.get(24)?,
+                        epic_games_store_enabled: row.get(25)?,
+                        epic_games_country: row.get(26)?,
+                        steam_db_enabled: row.get(27)?,
                         steam_notifications_enabled: row.get(11)?,
                         epic_games_notifications_enabled: row.get(12)?,
                         gog_notifications_enabled: row.get(15)?,
@@ -600,6 +670,13 @@ impl Database {
     }
 
     pub fn validate_settings(settings: &AppSettings) -> Result<(), StorageError> {
+        if settings.epic_games_country.as_deref().is_some_and(|country| !valid_store_country(country))
+            || (settings.epic_games_store_enabled && settings.epic_games_country.is_none())
+        {
+            return Err(StorageError::InvalidSettings(
+                "select a valid Epic Games Store country using an uppercase ISO country code".to_owned(),
+            ));
+        }
         if !(5..=1_440).contains(&settings.check_interval_minutes) {
             return Err(StorageError::InvalidSettings(
                 "check interval must be between 5 and 1440 minutes".to_owned(),
@@ -683,7 +760,12 @@ impl Database {
                 free_steam_keys_enabled = ?21,
                 source_check_intervals_json = ?22,
                 autostart_target = ?23,
-                automatic_update_checks = ?24
+                automatic_update_checks = ?24,
+                games_for_farm_adult_notifications_enabled = ?25,
+                gamer_power_enabled = ?26,
+                epic_games_store_enabled = ?27,
+                epic_games_country = ?28,
+                steam_db_enabled = ?29
             WHERE id = 1"#,
             params![
                 settings.check_interval_minutes,
@@ -712,8 +794,33 @@ impl Database {
                 serde_json::to_string(&settings.source_check_intervals)?,
                 settings.autostart_target.storage_name(),
                 settings.automatic_update_checks,
+                settings.games_for_farm_adult_notifications_enabled,
+                settings.gamer_power_enabled,
+                settings.epic_games_store_enabled,
+                settings.epic_games_country,
+                settings.steam_db_enabled,
             ],
         )?;
+        if let Some(order) = &settings.source_display_order {
+            let order = unique_source_display_order(order.iter().copied());
+            if order.is_empty() {
+                transaction.execute(
+                    "DELETE FROM app_metadata WHERE key = ?1",
+                    [SOURCE_DISPLAY_ORDER_KEY],
+                )?;
+            } else {
+                set_metadata(
+                    &transaction,
+                    SOURCE_DISPLAY_ORDER_KEY,
+                    &serde_json::to_string(&order)?,
+                )?;
+            }
+        }
+        if previous.allows_hidden_games_for_farm_adult()
+            != settings.allows_hidden_games_for_farm_adult()
+        {
+            games_for_farm_adult::reset(&transaction)?;
+        }
         let choosing_initial_mode = previous.initial_sync_mode.is_none()
             && settings.initial_sync_mode.is_some()
             && !metadata_value(&transaction, TRACKING_INITIALIZED_KEY)?
@@ -886,8 +993,33 @@ impl Database {
             [],
             |row| row.get(0),
         )?;
+        let adult_baseline = if successful_sources.contains(&GiveawaySource::GamesForFarm)
+            && settings.allows_hidden_games_for_farm_adult()
+        {
+            Some(games_for_farm_adult::begin_check(&transaction)?)
+        } else {
+            None
+        };
         let mut new_items = Vec::new();
         for (position, item) in unique_items {
+            let adult_item;
+            let item = if item.is_hidden_games_for_farm_adult() {
+                let Some(notify) = adult_baseline else {
+                    continue;
+                };
+                adult_item = games_for_farm_adult::observe(
+                    &transaction,
+                    item,
+                    notify,
+                    settings.language_code.as_deref() == Some("ru"),
+                )?;
+                let Some(item) = &adult_item else {
+                    continue;
+                };
+                item
+            } else {
+                item
+            };
             let tracking_key = item.tracking_key();
             let tracked = tracking_key_exists(&transaction, &tracking_key)?;
             // Existing silent baseline entries are enriched too, because v12
@@ -932,6 +1064,9 @@ impl Database {
                 )?;
                 new_items.push(canonical);
             }
+        }
+        if adult_baseline.is_some() {
+            games_for_farm_adult::finish_check(&transaction)?;
         }
         set_metadata(&transaction, TRACKING_INITIALIZED_KEY, "true")?;
         transaction.execute(
@@ -1054,6 +1189,7 @@ impl Database {
         transaction.execute("DELETE FROM source_initial_policy", [])?;
         transaction.execute("DELETE FROM notification_history", [])?;
         transaction.execute("DELETE FROM tracked_giveaways", [])?;
+        games_for_farm_adult::reset(&transaction)?;
         for source in GiveawaySource::ALL {
             transaction.execute(
                 "INSERT INTO source_initial_policy(source,mode) VALUES(?1,'silent')",
@@ -1071,6 +1207,25 @@ impl Database {
             .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
+}
+
+fn source_display_order_from_json(value: &str) -> Vec<GiveawaySource> {
+    let entries: Vec<serde_json::Value> = serde_json::from_str(value).unwrap_or_default();
+    unique_source_display_order(
+        entries
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value(entry).ok()),
+    )
+}
+
+fn unique_source_display_order(
+    sources: impl IntoIterator<Item = GiveawaySource>,
+) -> Vec<GiveawaySource> {
+    let mut seen = HashSet::new();
+    sources
+        .into_iter()
+        .filter(|source| seen.insert(*source))
+        .collect()
 }
 
 fn source_baseline_key(source: GiveawaySource) -> String {
@@ -1178,7 +1333,25 @@ fn notification_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Notificati
         delivery_state: row.get(8)?,
         delivery_attempts: row.get(9)?,
         last_delivery_error: row.get(10)?,
+        expires_at_utc: None,
     })
+}
+
+fn valid_store_country(country: &str) -> bool {
+    // ISO 3166-1 alpha-2. Region is a separate preference from the UI language.
+    const COUNTRIES: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ \
+        BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ \
+        CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ \
+        DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR \
+        GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY \
+        HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP \
+        KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY \
+        MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ \
+        NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY \
+        QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ \
+        TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ \
+        VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW";
+    COUNTRIES.split_ascii_whitespace().any(|code| code == country)
 }
 
 fn tracking_key_exists(

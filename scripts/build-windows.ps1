@@ -15,7 +15,8 @@ if ($DeferUpdaterSigning -and -not $UpdaterConfig) {
 }
 
 $pnpm = Join-Path $env:APPDATA "npm\pnpm.cmd"
-$node = "C:\Program Files\nodejs\node.exe"
+$node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+$nodeDirectory = Split-Path -Parent $node
 $desktopDirectory = Resolve-Path (Join-Path $PSScriptRoot "..\src\GiveawayScout.Desktop")
 $tauriDirectory = Join-Path $desktopDirectory "src-tauri"
 $targetDirectoryName = "target-windows-x64"
@@ -92,7 +93,7 @@ $env:INCLUDE = @(
 ) -join ";"
 $env:RUSTC = $rustc
 $env:PATHEXT = (@(".COM", ".EXE", ".BAT", ".CMD") + @($env:PATHEXT -split ";") | Select-Object -Unique) -join ";"
-$env:PATH = "$frontendBin;$toolchainBin;$msvcBin;$sdkBin;C:\Program Files\nodejs;$env:PATH"
+$env:PATH = "$frontendBin;$toolchainBin;$msvcBin;$sdkBin;$nodeDirectory;$env:PATH"
 $env:CARGO_TARGET_DIR = $targetDirectory
 
 Write-Host "Using Rust $toolchainVersion, MSVC $($msvcTools.Name), and Windows SDK $($windowsSdkVersion.Name)"

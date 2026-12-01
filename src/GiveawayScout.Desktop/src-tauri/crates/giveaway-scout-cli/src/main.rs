@@ -174,7 +174,8 @@ async fn monitor(
     let output_failed = Arc::new(AtomicBool::new(false));
     let sink_failed = output_failed.clone();
     let sink = Arc::new(move |record: &NotificationRecord, _: &AppSettings| {
-        let result = output::notification(&mut io::stdout().lock(), record, json_output);
+        let record = output::localized_record(record, ru);
+        let result = output::notification(&mut io::stdout().lock(), &record, json_output);
         if result.is_err() {
             sink_failed.store(true, Ordering::Release);
         }
@@ -182,8 +183,15 @@ async fn monitor(
     });
     let observer_failed = output_failed.clone();
     let observer = Arc::new(move |event| {
-        if let RuntimeEvent::SourceCompleted(completed) = event {
+        if let RuntimeEvent::SourceCompleted(mut completed) = event {
             if json_output {
+                if let Ok(outcome) = &mut completed.outcome {
+                    for item in &mut outcome.new_items {
+                        if item.is_hidden_games_for_farm_adult() {
+                            item.title = item.kind.hidden_games_for_farm_title(ru).to_owned();
+                        }
+                    }
+                }
                 if output::json(&json!({"type":"sourceCompleted","result":completed})).is_err() {
                     observer_failed.store(true, Ordering::Release);
                 }
@@ -431,19 +439,21 @@ async fn execute(arguments: Arguments) -> Result<u8> {
             .await
         }
         Command::History(filters) => {
-            let records: Vec<_> = profile
+            let ru = output::russian(&profile.settings()?);
+            let history = profile
                 .database
                 .lock()
                 .map_err(Failure::execution)?
                 .notifications()
-                .map_err(Failure::execution)?
-                .into_iter()
+                .map_err(Failure::execution)?;
+            let records: Vec<_> = history
+                .iter()
+                .map(|record| output::localized_record(record, ru))
                 .filter(|record| matches_history(record, &filters))
                 .collect();
             if arguments.json {
                 output::json(&json!({"items":records})).map_err(Failure::execution)?;
             } else {
-                let ru = output::russian(&profile.settings()?);
                 let mut writer = io::stdout().lock();
                 for record in records {
                     output::history_record(&mut writer, &record, ru).map_err(Failure::execution)?;
@@ -518,7 +528,8 @@ async fn execute(arguments: Arguments) -> Result<u8> {
                 cfg!(debug_assertions) || arguments.data_dir.is_some(),
             )?;
             if arguments.json {
-                output::json(&next).map_err(Failure::execution)?;
+                let saved = database.settings().map_err(Failure::execution)?;
+                output::json(&saved).map_err(Failure::execution)?;
             } else {
                 print_line(output::text(
                     output::russian(&next),

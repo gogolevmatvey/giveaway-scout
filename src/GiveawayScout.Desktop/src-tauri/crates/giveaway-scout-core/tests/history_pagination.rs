@@ -23,6 +23,10 @@ fn notifying_database(path: &std::path::Path) -> Database {
     let mut settings = database.settings().unwrap();
     settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
     settings.zeros_enabled = true;
+    settings.gamer_power_enabled = true;
+    settings.epic_games_store_enabled = true;
+    settings.epic_games_country = Some("US".into());
+    settings.steam_db_enabled = true;
     database.update_settings(&settings).unwrap();
     database
 }

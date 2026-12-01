@@ -10,6 +10,7 @@ import path from 'node:path';
 // Deliberately not named *.test.*: Vitest must not collect node:test suites.
 let server;
 let browser;
+const sourceIds = ['steamDb','freeSteamKeys','gamerPower','giveeClub','gamesForFarm','epicGamesStore','zeros'];
 async function selectSettingsSection(section) {
   const tab=browser.$(`[data-settings-section="${section}"]`);
   await tab.waitForEnabled();
@@ -18,11 +19,11 @@ async function selectSettingsSection(section) {
   await browser.$(`#settings-panel-${section}`).waitForDisplayed();
 }
 async function saveOrCloseSettings() {
-  const save=browser.$('.dialog-actions .primary-button');
+  const save=browser.$('.settings-footer .dialog-actions .primary-button');
   if(await save.isEnabled()) await save.click();
   else {
     assert.equal(await browser.$('.settings-draft-status').getText(),'No changes');
-    await browser.$('.dialog-actions .secondary-button').click();
+    await browser.$('.settings-footer .dialog-actions .secondary-button').click();
   }
   await browser.$('[role="dialog"]').waitForExist({reverse:true});
 }
@@ -136,7 +137,7 @@ test('settings controls keep text styles while rounded checkboxes and full-width
     const read=selector=>{const style=getComputedStyle(document.querySelector(selector));return {size:style.fontSize,color:style.color};};
     return {label:read('label[for="source-enabled-freeSteamKeys"] > span'),hint:read('#source-interval-range'),
       active:read('#settings-tab-sources'),inactive:read('#settings-tab-notifications'),status:read('.settings-draft-status'),
-      save:read('.dialog-actions .primary-button'),cancel:read('.dialog-actions .secondary-button')};
+      save:read('.settings-footer .dialog-actions .primary-button'),cancel:read('.settings-footer .dialog-actions .secondary-button')};
   });
   assert.deepEqual(text,{
     label:{size:'12px',color:'rgb(216, 222, 235)'},hint:{size:'12px',color:'rgb(163, 172, 190)'},
@@ -299,7 +300,7 @@ test('source details show one localized error without raw diagnostics and clear 
   await details.waitForExist();
   await details.$('summary').click();
   const cases=[
-    {reason:{code:'connection'},en:'Could not connect to the source.',ru:'Не удалось подключиться к источнику.'},
+    {reason:{code:'connection'},en:'Connection to the source failed.',ru:'Ошибка соединения с источником.'},
     {reason:{code:'invalidFeed'},en:'The giveaway list could not be recognized.',ru:'Не удалось распознать список раздач.'},
     {reason:{code:'http',status:503},en:'The website returned HTTP 503.',ru:'Сайт вернул ошибку HTTP 503.'},
     {reason:{code:'futureError'},en:'The source could not be checked.',ru:'Не удалось проверить источник.'},
@@ -384,11 +385,138 @@ test('polished layout uses matching scrollbars, separates source actions and bal
 
 test('compact main screen shows sources in priority order and preserves supported stores',async()=>{
   assert.equal(await browser.$('main h1').isExisting(),false);
-  assert.deepEqual(await browser.$$('.source-row strong').map(row=>row.getText()),['FreeSteamKeys','Givee Club','Games for Farm','Zeros']);
+  assert.deepEqual(await browser.$$('.source-row strong').map(row=>row.getText()),['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Epic Games Store','Zeros']);
   assert.equal(await browser.$('[data-source="freeSteamKeys"] .source-row div > span').getText(),'Steam');
   assert.equal(await browser.$('[data-source="giveeClub"] .source-row div > span').getText(),'Steam · Epic Games · GOG');
+  assert.equal(await browser.$('[data-source="gamerPower"] .source-row div > span').getText(),'Steam · Epic Games · GOG');
   assert.match(await browser.$('[data-source="zeros"]').getText(),/HTTP/);
   assert.equal(await browser.$('.status-panel .header-button').isExisting(),true);
+});
+
+test('source display order supports dragging, keyboard changes, reset and the settings draft',async()=>{
+  const mainOrder=()=>browser.$$('.source-list [data-source]').map(row=>row.getAttribute('data-source'));
+  const settingsOrder=()=>browser.$$('#settings-panel-sources [data-source-setting]').map(row=>row.getAttribute('data-source-setting'));
+  const editorOrder=()=>browser.$$('[data-testid="source-order-list"] [data-source-order-item]').map(row=>row.getAttribute('data-source-order-item'));
+  const settingsDialog=browser.$('.settings-dialog');
+  const edit=()=>browser.$('[data-testid="edit-source-order"]').click();
+  const finish=()=>browser.$('[data-testid="finish-source-order"]').click();
+  const reset=()=>browser.$('[data-testid="reset-source-order"]').click();
+  const savedSettings=()=>browser.execute(()=>window.__uiTest.settings);
+  const writes=()=>browser.execute(()=>window.__uiTest.calls.filter(call=>call.command==='update_settings'));
+  const steamDb='[data-source-order-item="steamDb"]';
+  const handle=steamDb+' [data-testid="source-order-handle"]';
+  const moveDown=steamDb+' [data-testid="source-order-move-down"]';
+  const movedOrder=[sourceIds[1],sourceIds[0],...sourceIds.slice(2)];
+  const interval='#check-interval-steamDb';
+  const dragTo=async(targetSelector,placement="center")=>{
+    const points=await browser.execute((handle,targetSelector,placement)=>{
+      const grip=document.querySelector(handle),row=document.querySelector(targetSelector);
+      const source=grip.getBoundingClientRect(),target=row.getBoundingClientRect();
+      const from={x:Math.round(source.left+source.width/2),y:Math.round(source.top+source.height/2)};
+      let y=target.top+target.height/2;
+      let dropArea=row;
+      if(placement==="bottom") y=target.bottom-6;
+      if(placement==="gap"){
+        y=(target.bottom+row.nextElementSibling.getBoundingClientRect().top)/2;
+        dropArea=row.parentElement;
+      }
+      const to={x:Math.round(target.left+target.width/2),y:Math.floor(y)};
+      return { from,to,visible:grip.contains(document.elementFromPoint(from.x,from.y))&&dropArea.contains(document.elementFromPoint(to.x,to.y)) };
+    },handle,targetSelector,placement);
+    assert.equal(points.visible,true,JSON.stringify(points));
+    const {from,to}=points;
+    try {
+      await browser.performActions([{type:'pointer',id:'source-order-browser-mouse',parameters:{pointerType:'mouse'},actions:[
+        {type:'pointerMove',duration:0,origin:'viewport',...from},
+        {type:'pointerDown',button:0},
+        {type:'pointerMove',duration:120,origin:'viewport',x:from.x,y:from.y+12},
+        {type:'pointerMove',duration:450,origin:'viewport',...to},
+        {type:'pointerMove',duration:80,origin:'viewport',x:to.x+3,y:to.y},
+        {type:'pause',duration:160},
+        {type:'pointerUp',button:0},
+      ]}]);
+    } finally {
+      await browser.releaseActions();
+    }
+  };
+
+  assert.deepEqual(await mainOrder(),sourceIds);
+  await browser.$('.header-button').click();
+  await selectSettingsSection('sources');
+  assert.deepEqual(await settingsOrder(),sourceIds);
+  assert.equal(await browser.$('#source-enabled-steamDb').isSelected(),false);
+  await edit();
+  await browser.$(handle).waitForDisplayed();
+  await dragTo('[data-source-order-item="zeros"]',"bottom");
+  await browser.waitUntil(async()=>(await editorOrder()).at(-1)==='steamDb',{timeoutMsg:'Dragging the first grip below the last source'});
+  assert.deepEqual(await editorOrder(),[...sourceIds.slice(1),sourceIds[0]]);
+  await reset();
+  await dragTo('[data-source-order-item="gamerPower"]',"gap");
+  assert.deepEqual(await editorOrder(),[sourceIds[1],sourceIds[2],sourceIds[0],...sourceIds.slice(3)]);
+  await reset();
+  await dragTo('.settings-dialog-scrollable .dialog-header');
+  assert.deepEqual(await editorOrder(),sourceIds);
+  await browser.execute(selector=>document.querySelector(selector).focus(),handle);
+  await browser.keys('ArrowDown');
+  await browser.waitUntil(async()=>(await editorOrder())[0]===sourceIds[1]);
+  assert.deepEqual(await editorOrder(),movedOrder);
+  assert.equal(await browser.execute(selector=>document.activeElement.matches(selector),handle),true);
+  await browser.keys('ArrowUp');
+  await browser.waitUntil(async()=>(await editorOrder())[0]===sourceIds[0]);
+  await finish();
+  await waitForSettingFocus('edit-source-order');
+  assert.equal(await browser.$('.settings-footer .dialog-actions .primary-button').isEnabled(),false);
+  await browser.$(interval).setValue('47');
+  await edit();
+  assert.deepEqual(await editorOrder(),sourceIds);
+  assert.equal(await browser.$(steamDb+' [data-testid="source-order-move-up"]').getAttribute('aria-disabled'),'true');
+  assert.equal(await browser.$('[data-source-order-item="zeros"] [data-testid="source-order-move-down"]').getAttribute('aria-disabled'),'true');
+  assert.equal(await browser.$(moveDown).getAttribute('aria-label'),'Move SteamDB down');
+  await browser.execute(selector=>document.querySelector(selector).focus(),moveDown);
+  await browser.keys('Enter');
+  await browser.waitUntil(async()=>(await editorOrder())[0]===sourceIds[1]);
+  assert.deepEqual(await editorOrder(),movedOrder);
+  assert.equal(await browser.execute(selector=>document.activeElement.matches(selector),moveDown),true);
+  await finish();
+  await selectSettingsSection('network');
+  await selectSettingsSection('sources');
+  assert.deepEqual(await settingsOrder(),movedOrder);
+  assert.equal(await browser.$('[data-source-setting="steamDb"] '+interval).getValue(),'47');
+  assert.equal(await browser.$('#check-interval-freeSteamKeys').getValue(),'60');
+  assert.equal(await browser.$('#source-enabled-steamDb').isSelected(),false);
+  assert.deepEqual(await mainOrder(),sourceIds);
+  assert.deepEqual(await writes(),[]);
+  await saveOrCloseSettings();
+  await browser.waitUntil(async()=>(await mainOrder())[0]===sourceIds[1]);
+  assert.deepEqual(await mainOrder(),movedOrder);
+  assert.deepEqual((await savedSettings()).sourceDisplayOrder,movedOrder);
+  assert.equal((await savedSettings()).sourceCheckIntervals.steamDb,47);
+  assert.equal((await savedSettings()).steamDbEnabled,false);
+
+  await browser.$('.header-button').click();
+  await edit();
+  await reset();
+  assert.deepEqual(await editorOrder(),sourceIds);
+  await finish();
+  assert.deepEqual(await settingsOrder(),sourceIds);
+  assert.deepEqual(await mainOrder(),movedOrder);
+  await browser.$('.settings-footer .dialog-actions .secondary-button').click();
+  await browser.$('.settings-close-prompt').$('button=Discard changes').click();
+  await settingsDialog.waitForExist({reverse:true});
+  assert.deepEqual((await savedSettings()).sourceDisplayOrder,movedOrder);
+  assert.equal((await writes()).length,1);
+
+  await browser.$('.header-button').click();
+  assert.deepEqual(await settingsOrder(),movedOrder);
+  await edit();
+  await reset();
+  await finish();
+  await saveOrCloseSettings();
+  await browser.waitUntil(async()=>(await mainOrder())[0]===sourceIds[0]);
+  assert.deepEqual(await mainOrder(),sourceIds);
+  assert.deepEqual((await savedSettings()).sourceDisplayOrder,[]);
+  assert.equal((await savedSettings()).sourceCheckIntervals.steamDb,47);
+  assert.equal((await writes()).length,2);
 });
 
 test('existing Zeros error is retranslated after switching UI language without exposing diagnostics',async()=>{
@@ -456,6 +584,69 @@ test('FreeSteamKeys is enabled by default and its main/settings toggles stay in 
   assert.equal(await checkbox.isSelected(),true);
 });
 
+test('GamerPower starts disabled and links to the provider in settings',async()=>{
+  const source=browser.$('[data-source="gamerPower"] .source-row');
+  assert.equal(await source.getAttribute('aria-checked'),'false');
+  await browser.$('.header-button').click();
+  const toggle=browser.$('#source-enabled-gamerPower');
+  const credit=browser.$('[data-source-setting="gamerPower"] a');
+  assert.equal(await toggle.isSelected(),false);
+  assert.equal(await credit.getAttribute('href'),'https://www.gamerpower.com/');
+  assert.match(await credit.getText(),/GamerPower\.com/);
+  await toggle.scrollIntoView({block:'center'});
+  await toggle.click();
+  await saveOrCloseSettings();
+  await browser.waitUntil(async()=>await source.getAttribute('aria-checked')==='true');
+  await source.scrollIntoView({block:'center'});
+  await source.click();
+  await browser.waitUntil(async()=>await source.getAttribute('aria-checked')==='false');
+});
+
+test('Epic Games Store needs an explicit country before enabling',async()=>{
+  const row=browser.$('[data-source="epicGamesStore"] .source-row');
+  await row.scrollIntoView({block:'center'});
+  assert.equal(await row.getAttribute('aria-checked'),'false');
+  await row.click();
+  await waitForSettingFocus('epic-games-country');
+  const country=browser.$('#epic-games-country');
+  assert.equal(await country.getAttribute('data-value'),'');
+  await browser.$('#source-enabled-epicGamesStore').click();
+  assert.equal(await browser.$('.dialog-actions .primary-button').isEnabled(),false);
+  assert.equal(await country.getAttribute('aria-invalid'),'true');
+  await country.click();
+  const option=browser.$('[role="option"][data-value="US"]');
+  await option.scrollIntoView({block:'center'});
+  await option.click();
+  await saveOrCloseSettings();
+  await browser.waitUntil(async()=>await row.getAttribute('aria-checked')==='true');
+  assert.deepEqual(await browser.execute(()=>({enabled:window.__uiTest.settings.epicGamesStoreEnabled,country:window.__uiTest.settings.epicGamesCountry})),{enabled:true,country:'US'});
+});
+
+test('main header only opens settings while checks and history remain usable',async()=>{
+  await browser.url(server.url+'?history');
+  await browser.$('.header-button').waitForEnabled();
+  const chromeHeight=await browser.execute(()=>outerHeight-innerHeight);
+  try {
+    for(const [width,height] of [[1100,740],[960,600]]) {
+      await browser.setWindowSize(width,height+chromeHeight);
+      assert.equal(await browser.execute(()=>document.documentElement.scrollWidth>innerWidth),false);
+      assert.deepEqual(await browser.$$('.status-actions button').map(button=>button.getText()),['Settings']);
+      const settings=browser.$('.status-actions .header-button');
+      await settings.click();
+      await selectSettingsSection('sources');
+      assert.equal(await browser.$$('[role="tab"][data-settings-section]').length,6);
+      await browser.$('.settings-footer .dialog-actions .secondary-button').click();
+      await browser.$('.settings-dialog').waitForExist({reverse:true});
+      assert.equal(await browser.$('.source-actions .primary-button').isEnabled(),true);
+      await browser.$('[data-notification-id="0"] .history-open').waitForDisplayed();
+    }
+    await browser.$('[data-notification-id="0"] .history-open').click();
+    await browser.waitUntil(async()=>await browser.execute(()=>window.__uiTest.openedNotificationUrl)==='https://givee.club/event/0');
+    await browser.$('.source-actions .primary-button').click();
+    await browser.waitUntil(async()=>await browser.execute(()=>window.__uiTest.calls.some(call=>call.command==='check_now')));
+  } finally {await browser.setWindowSize(1100,900);}
+});
+
 test('FreeSteamKeys error translates without repeating its heading or exposing diagnostics',async()=>{
   await browser.execute(()=>Object.assign(window.__uiTest.monitor,{
     lastError:'RAW_FSK_DIAGNOSTIC',lastFailureCount:1,
@@ -493,7 +684,7 @@ test('Escape asks before discarding changes; keep editing, save and discard all 
   await browser.$('.settings-close-prompt').waitForDisplayed();
   await browser.keys('Escape');
   await browser.$('.settings-close-prompt').waitForExist({reverse:true});
-  await browser.$('.dialog-actions .secondary-button').click();
+  await browser.$('.settings-footer .dialog-actions .secondary-button').click();
   await browser.$('button=Discard changes').click();
   await browser.$('[role="dialog"]').waitForExist({reverse:true});
   assert.equal(await browser.execute(() => window.__uiTest.calls.some(call => call.command === 'update_settings')), false);
@@ -506,10 +697,10 @@ test('Escape asks before discarding changes; keep editing, save and discard all 
   assert.equal(await browser.execute(() => window.__uiTest.calls.filter(call => call.command === 'update_settings').at(-1).args.settings.sourceCheckIntervals.freeSteamKeys),90);
 });
 
-test('four source intervals default to one hour and persist independently in settings', async () => {
-  const intervals = {freeSteamKeys:15,giveeClub:120,gamesForFarm:45,zeros:90};
+test('source intervals default to one hour and persist independently in settings', async () => {
+  const intervals = {freeSteamKeys:15,giveeClub:120,gamesForFarm:45,zeros:90,gamerPower:35,epicGamesStore:50,steamDb:75};
   await browser.$('.header-button').click();
-  assert.deepEqual(await browser.$$('.source-interval-settings input[type="checkbox"]').map(input=>input.getAttribute('id')), ['source-enabled-freeSteamKeys','source-enabled-giveeClub','source-enabled-gamesForFarm','source-enabled-zeros']);
+  assert.deepEqual(await browser.$$('.source-interval-settings input[type="checkbox"]').map(input=>input.getAttribute('id')), sourceIds.map(source=>'source-enabled-'+source));
   for (const [source, minutes] of Object.entries(intervals)) {
     const input = await browser.$('#check-interval-'+source);
     assert.equal(await input.getValue(),'60');
@@ -522,6 +713,10 @@ test('four source intervals default to one hour and persist independently in set
   assert.deepEqual(written.sourceCheckIntervals,intervals);
   assert.equal(written.checkIntervalMinutes,60);
   assert.equal(written.zerosEnabled,false);
+  assert.equal(written.gamerPowerEnabled,false);
+  assert.equal(written.epicGamesStoreEnabled,false);
+  assert.equal(written.epicGamesCountry,null);
+  assert.equal(written.steamDbEnabled,false);
   assert.equal(await browser.$('.source-list .source-interval').isExisting(),false);
   await browser.$('.header-button').click();
   assert.equal(await browser.$('.settings-draft-status').getText(),'No changes');
@@ -530,7 +725,7 @@ test('four source intervals default to one hour and persist independently in set
 
 test('every source interval enforces whole minutes from 5 to 1440 and validation focuses the affected field', async () => {
   await browser.$('.header-button').click();
-  for (const source of ['freeSteamKeys','giveeClub','gamesForFarm','zeros']) {
+  for (const source of sourceIds) {
     const input=await browser.$('#check-interval-'+source);
     for (const value of ['4','1441','5.5','']) {
       await input.setValue(value);
@@ -606,7 +801,7 @@ test('settings navigation and fixed actions stay reachable in both languages and
         }
         if(height<=600)assert.ok(scrollingPanels>=1,'long settings remain independently scrollable in the smaller window');
         await selectSettingsSection('sources');
-        for(const source of ['freeSteamKeys','giveeClub','gamesForFarm','zeros']) {
+        for(const source of sourceIds) {
           const input=browser.$('#check-interval-'+source);await input.scrollIntoView({block:'center'});
           assert.equal(await input.isDisplayed(),true);
         }
@@ -634,7 +829,7 @@ test('saving locks the draft and all close routes until the write completes',asy
   await browser.$('.dialog-actions .primary-button').click();
   await browser.waitUntil(async()=>await browser.$('[role="dialog"]').getAttribute('aria-busy')==='true');
   assert.equal(await browser.$('.dialog-header .icon-button').isEnabled(),false);
-  assert.equal(await browser.$('.dialog-actions .secondary-button').isEnabled(),false);
+  assert.equal(await browser.$('.settings-footer .dialog-actions .secondary-button').isEnabled(),false);
   assert.equal(await browser.execute(()=>document.querySelector('.settings-content').inert),true);
   for(const tab of await browser.$$('[role="tab"][data-settings-section]')) assert.equal(await tab.isEnabled(),false);
   await browser.keys('Escape');
@@ -661,17 +856,19 @@ test('footer validation link focuses the invalid field without hiding the footer
   await browser.$('[role="dialog"]').waitForExist({reverse:true});
 });
 
-test('section keyboard navigation preserves one unsaved draft and commits all sections together',async()=>{
+test('section keyboard navigation and background refresh preserve one draft until Save',async()=>{
   await browser.$('.header-button').click();
   const sourceTab=browser.$('[data-settings-section="sources"]');
   await sourceTab.click();
   assert.equal(await browser.$('.dialog-actions .primary-button').isEnabled(),false);
   await browser.keys('End');
   assert.equal(await browser.$('[data-settings-section="updatesData"]').getAttribute('aria-selected'),'true');
+  await waitForSettingFocus('settings-tab-updatesData');
   await browser.keys('Home');
   assert.equal(await sourceTab.getAttribute('aria-selected'),'true');
   await browser.keys('ArrowDown');
   assert.equal(await browser.$('[data-settings-section="notifications"]').getAttribute('aria-selected'),'true');
+  await waitForSettingFocus('settings-tab-notifications');
   await browser.keys('ArrowUp');
   assert.equal(await sourceTab.getAttribute('aria-selected'),'true');
   assert.equal(await browser.$$('[role="tab"][tabindex="0"]').length,1);
@@ -685,6 +882,14 @@ test('section keyboard navigation preserves one unsaved draft and commits all se
   await selectSettingsSection('diagnostics');
   await browser.$('#log-file-size').setValue('3');
   await selectSettingsSection('updatesData');
+  await browser.$('#automatic-update-checks').click();
+  await browser.execute(()=>{
+    window.__uiTest.monitor.lastSuccessfulCheckUtc='2026-11-07T08:00:00Z';
+    window.__uiTest.emit('monitor-changed');
+  });
+  await browser.waitUntil(async()=>await browser.execute(()=>document.querySelector('.status-panel').textContent.includes('Last successful check')));
+  assert.equal(await browser.$('#automatic-update-checks').isSelected(),false);
+  assert.equal(await browser.$('.settings-draft-status').getText(),'You have unsaved changes');
   assert.equal(await browser.execute(()=>window.__uiTest.calls.some(call=>call.command==='update_settings')),false);
   await selectSettingsSection('sources');
   assert.equal(await browser.$('#check-interval-freeSteamKeys').getValue(),'17');
@@ -698,6 +903,7 @@ test('section keyboard navigation preserves one unsaved draft and commits all se
   assert.equal(saved.keepRunningInTray,true);
   assert.equal(saved.httpTimeoutSeconds,55);
   assert.equal(saved.logMaxFileSizeMb,3);
+  assert.equal(saved.automaticUpdateChecks,false);
   await browser.$('.header-button').click();
   assert.equal(await browser.$('.dialog-actions .primary-button').isEnabled(),false);
   await browser.$('#check-interval-freeSteamKeys').setValue('18');
@@ -920,6 +1126,74 @@ test('notification history shows Steam, Epic Games, GOG and an explicit unknown 
   assert.match(await browser.$('.history-item:nth-child(4) small').getText(),/^Платформа не определена ·/);
 });
 
+test('hidden Games for Farm history and setting stay neutral at both window sizes',async()=>{
+  try {
+    await browser.url(server.url+'?hiddenAdult');
+    const giveaway=browser.$('[data-notification-id="hidden-giveaway"]');
+    const raffle=browser.$('[data-notification-id="hidden-raffle"]');
+    const action=giveaway.$('.history-open');
+    const optionSelector='#settings-panel-notifications #notifications-hidden-adult-gff';
+    const captionSelector=optionSelector+' + span strong';
+    await action.waitForDisplayed();
+    assert.equal(await giveaway.$('strong').getText(),'New 18+ giveaway');
+    assert.equal(await raffle.$('strong').getText(),'New 18+ raffle');
+    assert.equal(await action.getAttribute('title'),'Open giveaway list');
+    await browser.$('.header-button').click();
+    await selectSettingsSection('notifications');
+    const option=browser.$(optionSelector);
+    const caption=browser.$(captionSelector);
+    await caption.waitForDisplayed();
+    assert.equal(await option.isSelected(),false);
+    assert.equal(await caption.getText(),'Hidden 18+ giveaways from Games for Farm');
+    await option.click();
+    assert.equal(await browser.execute(()=>window.__uiTest.settings.gamesForFarmAdultNotificationsEnabled),false);
+    await saveOrCloseSettings();
+    assert.equal(await browser.execute(()=>window.__uiTest.settings.gamesForFarmAdultNotificationsEnabled),true);
+
+    await browser.$('.header-button').click();
+    await selectSettingsSection('application');
+    await browser.$('button=Русский').click();
+    await saveOrCloseSettings();
+    assert.equal(await giveaway.$('strong').getText(),'Новая раздача 18+');
+    assert.equal(await raffle.$('strong').getText(),'Новый розыгрыш 18+');
+    assert.equal(await giveaway.$('small').getText(),'Steam · Games for Farm · Открыть список раздач');
+    assert.equal(await action.getAttribute('title'),'Открыть список раздач');
+
+    const report=process.env.GIVEAWAY_SCOUT_BROWSER_REPORT;
+    if(report) await mkdir(report,{recursive:true});
+    const chromeHeight=await browser.execute(()=>outerHeight-innerHeight);
+    for(const [width,height] of [[1100,740],[760,600]]) {
+      await browser.setWindowSize(width,height+chromeHeight);
+      for(let attempt=0;attempt<3;attempt++) {
+        const client=await browser.execute(()=>({width:innerWidth,height:innerHeight}));
+        if(client.width===width&&client.height===height) break;
+        const outer=await browser.getWindowSize();
+        await browser.setWindowSize(outer.width+width-client.width,outer.height+height-client.height);
+      }
+      assert.deepEqual(await browser.execute(()=>({width:innerWidth,height:innerHeight})),{width,height});
+      await giveaway.waitForDisplayed();
+      await raffle.waitForDisplayed();
+      assert.equal(await browser.execute(()=>document.documentElement.scrollWidth>innerWidth),false);
+      if(report) await browser.saveScreenshot(path.join(report,width+'x'+height+'-hidden-adult-history.png'));
+      await browser.$('.header-button').click();
+      await selectSettingsSection('notifications');
+      const visibleOption=browser.$(optionSelector);
+      const visibleCaption=browser.$(captionSelector);
+      await visibleCaption.waitForDisplayed();
+      await visibleOption.scrollIntoView({block:'center'});
+      assert.equal(await visibleOption.isSelected(),true);
+      assert.equal(await visibleCaption.getText(),'Скрытые раздачи 18+ от Games for Farm');
+      if(report) await browser.saveScreenshot(path.join(report,width+'x'+height+'-hidden-adult-settings.png'));
+      await browser.$('.settings-footer .dialog-actions .secondary-button').click();
+      await browser.$('[role="dialog"]').waitForExist({reverse:true});
+    }
+    await action.click();
+    await browser.waitUntil(async()=>await browser.execute(()=>window.__uiTest.openedNotificationUrl)==='https://give.gamesforfarm.com/');
+  } finally {
+    await browser.setWindowSize(1100,900);
+  }
+});
+
 test('FreeSteamKeys notifications show the source name and Steam store in history',async()=>{
   await browser.url(server.url+'?freeSteamKeys');
   await browser.$('.history-item:first-child').waitForDisplayed();
@@ -933,11 +1207,26 @@ test('FreeSteamKeys notifications show the source name and Steam store in histor
   assert.equal(await browser.$('.history-item small').getText(),'Steam · FreeSteamKeys · Раздача');
 });
 
-test('history keeps every entry and provenance without filters, with unread markers beside titles',async()=>{
+test('historical records without a recognized source use the generic label',async()=>{
+  await browser.url(server.url+'?legacySource');
+  const row=browser.$('[data-notification-id="legacy-source"]');
+  await row.waitForDisplayed();
+  assert.equal(await row.$('strong').getText(),'Legacy giveaway');
+  assert.equal(await row.$('small').getText(),'Steam · Unknown source · Giveaway');
+});
+
+test('GamerPower records retain provider attribution and the store in history',async()=>{
+  await browser.url(server.url+'?gamerPower');
+  const details=browser.$('[data-notification-id="gamerpower-1"] small');
+  await details.waitForDisplayed();
+  assert.equal(await details.getText(),'Steam · GamerPower · Giveaway');
+});
+
+test('history shows a supported origin without detector attribution and keeps unread markers beside titles',async()=>{
   await browser.url(server.url+'?merged');
   await browser.$('[data-notification-id="merged-1"]').waitForDisplayed();
   await browser.$('.header-button').moveTo();
-  assert.equal(await browser.$('[data-notification-id="merged-1"] small').getText(),'Steam · Givee Club · found via FreeSteamKeys, Givee Club · Giveaway');
+  assert.equal(await browser.$('[data-notification-id="merged-1"] small').getText(),'Steam · Givee Club · Giveaway');
   assert.equal(await browser.$('input[type="search"]').isExisting(),false);
   assert.equal(await browser.$('.history-filters, .history-unread-filter, .history-filter-summary, .filter-reset').isExisting(),false);
   assert.equal(await browser.$('.history-card [role="combobox"], .history-card input').isExisting(),false);
@@ -1026,14 +1315,15 @@ test('update notification remains visible through a failed dismissal and announc
   await browser.$('.update-banner').waitForExist({reverse:true});
   await browser.$('.header-button').click();await selectSettingsSection('updatesData');
   assert.match(await browser.$('.update-candidate').getText(),/2\.0\.0/);
-  assert.equal(await browser.$('.update-notes').getText(),'Fixture update');
+  await browser.$('.update-notes p').waitForDisplayed();
+  assert.equal(await browser.$('.update-notes p').getText(),'Fixture update');
   await browser.$('.app-updates .secondary-button').click();
   await browser.waitUntil(async()=>await browser.execute(()=>window.__uiTest.calls.some(call=>call.command==='check_for_updates')));
   assert.equal(await browser.$('.update-banner').isExisting(),false,'checking the same version keeps the notification dismissed');
   await browser.execute(()=>{window.__uiTest.nextUpdateCandidate={token:'next-update',version:'2.1.0',notes:'Next release notes'};});
   await browser.$('.app-updates .secondary-button').waitForEnabled();
   await browser.$('.app-updates .secondary-button').click();
-  await browser.$('.dialog-actions .secondary-button').click();
+  await browser.$('.settings-footer .dialog-actions .secondary-button').click();
   await browser.$('[role="dialog"]').waitForExist({reverse:true});
   await browser.$('.update-banner').waitForDisplayed();
   assert.match(await browser.$('.update-banner').getText(),/2\.1\.0/);
@@ -1047,8 +1337,52 @@ test('a persisted dismissal hides only the banner and keeps update details in Se
   assert.equal(await browser.$('.update-banner').isExisting(),false);
   await browser.$('.header-button').click();await selectSettingsSection('updatesData');
   assert.match(await browser.$('.update-candidate').getText(),/2\.0\.0/);
-  assert.equal(await browser.$('.update-notes').getText(),'Fixture update');
+  await browser.$('.update-notes p').waitForDisplayed();
+  assert.equal(await browser.$('.update-notes p').getText(),'Fixture update');
   assert.equal(await browser.$('.update-candidate .primary-button').isEnabled(),true);
+});
+
+test('update confirmation keeps focus inside the dialog and confirms only the selected version',async()=>{
+  await browser.url(server.url+'?update');
+  await browser.$('.header-button').waitForEnabled();
+  await browser.$('.header-button').click();
+  await selectSettingsSection('updatesData');
+  const settingsInstall='.update-candidate .primary-button';
+  const dialog=browser.$('dialog.update-confirmation[open]');
+  const cancel=browser.$('[data-update-install-cancel]');
+  const install=browser.$('[data-update-install-confirm]');
+  await browser.$(settingsInstall).click();
+  await dialog.waitForDisplayed();
+  assert.equal(await browser.execute(()=>document.activeElement.matches('[data-update-install-cancel]')),true);
+  await browser.keys('Tab');
+  assert.equal(await browser.execute(()=>document.activeElement.matches('[data-update-install-confirm]')),true);
+  await browser.keys('Escape');
+  await dialog.waitForExist({reverse:true});
+  assert.equal(await browser.$('.settings-dialog-scrollable').isDisplayed(),true,'Escape closes only the confirmation');
+  assert.equal(await browser.execute(selector=>document.activeElement.matches(selector),settingsInstall),true);
+  assert.equal(await browser.execute(()=>window.__uiTest.calls.some(call=>call.command==='install_update')),false);
+  await browser.$('.settings-footer .dialog-actions .secondary-button').click();
+  await browser.$('.settings-dialog-scrollable').waitForExist({reverse:true});
+
+  const bannerInstall=browser.$('.update-banner-action');
+  await bannerInstall.click();
+  await dialog.waitForDisplayed();
+  assert.match(await dialog.getText(),/version 2\.0\.0/);
+  await browser.execute(()=>{window.__uiTest.update.candidate={token:'new-update',version:'2.1.0',notes:'New release'};});
+  await install.waitForEnabled({reverse:true});
+  assert.match(await dialog.getText(),/version 2\.0\.0/,'the dialog still refers to the selected release');
+  await cancel.click();
+  await dialog.waitForExist({reverse:true});
+  assert.equal(await browser.execute(()=>document.activeElement.matches('.update-banner-action')),true);
+  assert.equal(await browser.execute(()=>window.__uiTest.calls.some(call=>call.command==='install_update')),false);
+
+  await bannerInstall.click();
+  await dialog.waitForDisplayed();
+  assert.match(await dialog.getText(),/version 2\.1\.0/);
+  await install.click();
+  await dialog.waitForExist({reverse:true});
+  const requests=await browser.execute(()=>window.__uiTest.calls.filter(call=>call.command==='install_update'));
+  assert.deepEqual(requests.map(call=>call.args),[{token:'new-update',confirmed:true}]);
 });
 
 test('automatic update checks use the saved draft and manual check/install remain available when disabled',async()=>{
@@ -1066,7 +1400,7 @@ test('automatic update checks use the saved draft and manual check/install remai
     assert.match(await toggle.parentElement().getText(),language==='ru'?/При запуске приложения и раз в сутки/:/At application startup and once a day/);
     await toggle.click();
     assert.equal(await browser.execute(()=>window.__uiTest.settings.automaticUpdateChecks),true,'editing the draft does not save immediately');
-    await browser.$('.dialog-actions .secondary-button').click();
+    await browser.$('.settings-footer .dialog-actions .secondary-button').click();
     await browser.$('.settings-close-actions .secondary-button:last-child').click();
     await browser.$('[role="dialog"]').waitForExist({reverse:true});
     await browser.$('.header-button').click();await selectSettingsSection('updatesData');
@@ -1080,9 +1414,13 @@ test('automatic update checks use the saved draft and manual check/install remai
     await browser.waitUntil(async()=>await browser.execute(()=>window.__uiTest.calls.some(call=>call.command==='check_for_updates')));
     await browser.$('.update-candidate .primary-button').waitForEnabled();
     assert.equal(await browser.$('.update-candidate .primary-button').isEnabled(),true);
-    await browser.$('.dialog-actions .secondary-button').click();await browser.$('[role="dialog"]').waitForExist({reverse:true});
+    await browser.$('.settings-footer .dialog-actions .secondary-button').click();await browser.$('[role="dialog"]').waitForExist({reverse:true});
     assert.equal(await browser.$('.update-banner-dismiss').getAttribute('aria-label'),language==='ru'?'Скрыть уведомление':'Dismiss update notification');
-    await browser.execute(()=>{window.confirm=()=>true;});await browser.$('.update-banner-action').click();
+    await browser.$('.update-banner-action').click();
+    const confirmation=browser.$('dialog.update-confirmation[open]');
+    await confirmation.waitForDisplayed();
+    assert.match(await confirmation.getText(),language==='ru'?/Скачать и установить версию 2\.0\.0/:/Download and install version 2\.0\.0/);
+    await browser.$('[data-update-install-confirm]').click();
     await browser.waitUntil(async()=>await browser.execute(()=>window.__uiTest.calls.some(call=>call.command==='install_update')));
     await browser.waitUntil(async()=>!(await browser.$('.update-banner-dismiss').isEnabled()));
     assert.equal(await browser.$('.update-banner').isDisplayed(),true);
@@ -1109,23 +1447,31 @@ test('minimum and original window sizes keep all source/history controls reachab
           const selectors=['.update-banner','.status-panel','.source-actions','.history-toolbar','.update-banner-action','.update-banner-dismiss'];
           const rects=selectors.map(selector=>{const rect=document.querySelector(selector).getBoundingClientRect();return{selector,top:rect.top,bottom:rect.bottom,left:rect.left,right:rect.right};});
           const sourceList=document.querySelector('.source-list');sourceList.scrollTop=sourceList.scrollHeight;
-          return{width:innerWidth,height:innerHeight,scroll:document.documentElement.scrollHeight>innerHeight,rects,zeros:document.querySelector('[data-source="zeros"] .source-row').getBoundingClientRect().bottom,sourceBottom:sourceList.getBoundingClientRect().bottom,historyHeight:document.querySelector('.history-list').clientHeight};
+          const lastSource=sourceList.lastElementChild.querySelector('.source-row').getBoundingClientRect();
+          const sourceBounds=sourceList.getBoundingClientRect();
+          return{width:innerWidth,height:innerHeight,scroll:document.documentElement.scrollHeight>innerHeight,rects,lastSource:{top:lastSource.top,bottom:lastSource.bottom},sourceTop:sourceBounds.top,sourceBottom:sourceBounds.bottom,sourceOverflow:sourceList.scrollWidth>sourceList.clientWidth,historyHeight:document.querySelector('.history-list').clientHeight};
         });
         assert.equal(geometry.scroll,false,JSON.stringify(geometry));
         assert.ok(geometry.rects.every(rect=>rect.top>=0&&rect.bottom<=geometry.height&&rect.left>=0&&rect.right<=geometry.width),JSON.stringify(geometry));
         assert.ok(geometry.rects[0].bottom<=geometry.rects[1].top,JSON.stringify(geometry));
         assert.ok(geometry.rects[4].right<=geometry.rects[5].left,JSON.stringify(geometry));
         assert.ok(geometry.rects[5].right-geometry.rects[5].left<=40,JSON.stringify(geometry));
-        assert.ok(geometry.zeros<=geometry.sourceBottom+1,JSON.stringify(geometry));
+        assert.ok(geometry.lastSource.top>=geometry.sourceTop-1&&geometry.lastSource.bottom<=geometry.sourceBottom+1,JSON.stringify(geometry));
+        assert.equal(geometry.sourceOverflow,false,JSON.stringify(geometry));
         assert.ok(geometry.historyHeight>=80,JSON.stringify(geometry));
         assert.equal(await browser.$('.source-actions .primary-button').isDisplayed(),true);
         assert.equal(await browser.$('.sources-card .test-notification-button').isExisting(),false);
         if(process.env.GIVEAWAY_SCOUT_BROWSER_REPORT) {
           await mkdir(process.env.GIVEAWAY_SCOUT_BROWSER_REPORT,{recursive:true});
           await browser.saveScreenshot(path.join(process.env.GIVEAWAY_SCOUT_BROWSER_REPORT,language+'-'+width+'x'+height+'-update-banner.png'));
-          await browser.$('.header-button').click();await selectSettingsSection('updatesData');
+          await browser.$('.header-button').click();
+          if(width===760) {
+            await browser.$('[data-source-setting="gamerPower"]').scrollIntoView({block:'end'});
+            await browser.saveScreenshot(path.join(process.env.GIVEAWAY_SCOUT_BROWSER_REPORT,language+'-'+width+'x'+height+'-source-settings.png'));
+          }
+          await selectSettingsSection('updatesData');
           await browser.saveScreenshot(path.join(process.env.GIVEAWAY_SCOUT_BROWSER_REPORT,language+'-'+width+'x'+height+'-updates-settings.png'));
-          await browser.$('.dialog-actions .secondary-button').click();await browser.$('[role="dialog"]').waitForExist({reverse:true});
+          await browser.$('.settings-footer .dialog-actions .secondary-button').click();await browser.$('[role="dialog"]').waitForExist({reverse:true});
         }
       }
     }
@@ -1252,7 +1598,7 @@ test('history page failures offer retry, retain loaded rows and clearing discard
   await browser.$('.header-button').click();await selectSettingsSection('updatesData');
   await browser.$('.danger-button').scrollIntoView({block:'center'});await browser.$('.danger-button').click();
   await browser.waitUntil(async()=>await browser.execute(()=>window.__uiTest.history.length)===0);
-  await browser.$('.dialog-actions .secondary-button').click();
+  await browser.$('.settings-footer .dialog-actions .secondary-button').click();
   await browser.$('[role="dialog"]').waitForExist({reverse:true});
   await browser.waitUntil(async()=>await browser.$$('.history-item').length===0);
   assert.equal(await browser.$('.history-toolbar > span').getText(),'Unread: 0');
@@ -1297,3 +1643,96 @@ test('keyboard focus crosses virtual rows and long history remains readable afte
     }
   } finally {await browser.setWindowSize(1100,900);}
 },{timeout:120_000});
+
+test('restore defaults repairs invalid drafts, supports retry and applies only on save',async()=>{
+  await browser.url(server.url+'?history&customSettings');
+  await browser.$('.header-button').waitForEnabled();
+  const before=await browser.execute(()=>({settings:window.__uiTest.settings,history:window.__uiTest.history}));
+  const reset=()=>browser.$('[data-testid="restore-default-settings"]');
+  const resetError=()=>browser.$('[data-testid="restore-default-settings-error"]');
+  const save=()=>browser.$('.settings-footer .dialog-actions .primary-button');
+  const cancel=()=>browser.$('.settings-footer .dialog-actions .secondary-button');
+  const currentSettings=()=>browser.execute(()=>window.__uiTest.settings);
+  const writes=()=>browser.execute(()=>window.__uiTest.calls.filter(call=>call.command==='update_settings'));
+
+  await browser.$('.header-button').click();
+  await selectSettingsSection('network');
+  await browser.$('#http-timeout').setValue('1');
+  await browser.$('.settings-validation-link').waitForDisplayed();
+  assert.equal(await save().isEnabled(),false);
+  await browser.execute(()=>{
+    window.__uiTest.pauseDefaultSettings=true;
+    window.__uiTest.failDefaultSettings=true;
+  });
+  await reset().click();
+  try {
+    await browser.waitUntil(async()=>await browser.execute(()=>typeof window.__uiTest.finishDefaultSettings==='function'));
+    await reset().waitForEnabled({reverse:true});
+    assert.equal(await cancel().isEnabled(),false);
+    assert.equal(await save().isEnabled(),false);
+    assert.equal(await browser.$('.settings-dialog').getAttribute('aria-busy'),'true');
+    assert.equal(await browser.$('.settings-content[inert]').isExisting(),true);
+  } finally {
+    await browser.execute(()=>{
+      window.__uiTest.pauseDefaultSettings=false;
+      window.__uiTest.finishDefaultSettings?.();
+    });
+  }
+  await resetError().waitForDisplayed();
+  assert.equal(await resetError().getText(),'Could not load default settings. Try again.');
+  assert.equal(await browser.$('#http-timeout').getValue(),'1');
+  assert.deepEqual(await currentSettings(),before.settings);
+  assert.deepEqual(await writes(),[]);
+
+  await reset().click();
+  await browser.waitUntil(async()=>await browser.$('#http-timeout').getValue()==='30' && await save().isEnabled());
+  assert.equal(await browser.$('#http-retries').getValue(),'2');
+  assert.equal(await resetError().isExisting(),false);
+  assert.equal(await browser.$('.settings-validation-link').isExisting(),false);
+  assert.equal(await browser.$('.settings-draft-status').getText(),'You have unsaved changes');
+  await selectSettingsSection('sources');
+  assert.equal(await browser.$('#source-enabled-zeros').isSelected(),false);
+  for(const source of sourceIds) assert.equal(await browser.$(`#check-interval-${source}`).getValue(),'60');
+  await selectSettingsSection('diagnostics');
+  assert.equal(await browser.$('#log-file-size').getValue(),'2');
+  assert.equal(await browser.$('#log-file-count').getValue(),'1');
+  assert.equal(await browser.$('[data-testid="default-log-directory"]').isEnabled(),false);
+  assert.deepEqual(await currentSettings(),before.settings);
+  assert.deepEqual(await writes(),[]);
+
+  await cancel().click();
+  await browser.$('button=Discard changes').click();
+  await browser.$('.settings-dialog').waitForExist({reverse:true});
+  assert.deepEqual(await currentSettings(),before.settings);
+  assert.deepEqual(await writes(),[]);
+
+  await browser.$('.header-button').click();
+  await reset().click();
+  await save().waitForEnabled();
+  await save().click();
+  await browser.$('.settings-dialog').waitForExist({reverse:true});
+  const expected={
+    ...before.settings,
+    sourceCheckIntervals:Object.fromEntries(sourceIds.map(source=>[source,60])),
+    sourceDisplayOrder:[],
+    httpTimeoutSeconds:30,httpRetryCount:2,zerosEnabled:false,epicGamesCountry:null,
+    startAtLogin:false,startInTray:false,automaticUpdateChecks:true,
+    languageCode:await browser.execute(()=>navigator.language.toLowerCase().startsWith('ru')?'ru':'en'),
+    logMaxFileSizeMb:2,logFileCount:1,logDirectory:null,
+  };
+  const saved=await writes();
+  assert.equal(saved.length,1);
+  assert.deepEqual(saved[0].args.settings,expected);
+  assert.deepEqual(await currentSettings(),expected);
+  assert.deepEqual(await browser.execute(()=>window.__uiTest.history),before.history);
+
+  await browser.$('.header-button').click();
+  const defaultsReads=()=>browser.execute(()=>window.__uiTest.calls.filter(call=>call.command==='get_default_settings').length);
+  const priorReads=await defaultsReads();
+  await reset().click();
+  await browser.waitUntil(async()=>await defaultsReads()===priorReads+1 && await reset().isEnabled());
+  assert.equal(await save().isEnabled(),false);
+  await cancel().click();
+  await browser.$('.settings-dialog').waitForExist({reverse:true});
+  assert.equal((await writes()).length,1);
+},{timeout:90_000});

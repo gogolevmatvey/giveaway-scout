@@ -21,7 +21,8 @@ pub use models::{
 };
 pub use monitoring::{
     HttpPageFetcher, MonitoringOutcome, PageFetchError, PageFetcher, SourceCheckResult,
-    SourceFailure, SourceFailureReason, apply_source_check, check_source, check_sources,
+    SourceFailure, SourceFailureReason, apply_source_check, check_source, check_source_in_region,
+    check_sources,
 };
 pub use redirects::{
     HttpRedirectTransport, OriginResolveError, OriginResolver, RedirectResponse, RedirectTransport,

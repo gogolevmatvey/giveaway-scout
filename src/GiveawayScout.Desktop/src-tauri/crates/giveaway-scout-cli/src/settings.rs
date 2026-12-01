@@ -1,6 +1,9 @@
 use giveaway_scout_core::AppSettings;
 
 pub fn changed(settings: &AppSettings, key: &str, value: &str) -> Result<AppSettings, String> {
+    if key == "sourceDisplayOrder" && value.trim() == "null" {
+        return Err("sourceDisplayOrder expects a JSON array. Use [] to reset.".into());
+    }
     giveaway_scout_platform::settings_with_value(settings, key, value)
         .map_err(|error| error.to_string())
 }
@@ -34,5 +37,16 @@ mod tests {
                 .language_code
                 .is_none()
         );
+    }
+
+    #[test]
+    fn hidden_games_for_farm_notifications_can_be_enabled_explicitly() {
+        let settings = AppSettings::default();
+        assert!(!settings.games_for_farm_adult_notifications_enabled);
+        let key = "gamesForFarmAdultNotificationsEnabled";
+        let enabled = changed(&settings, key, "true").unwrap();
+        assert!(enabled.games_for_farm_adult_notifications_enabled);
+        assert_eq!(changed(&enabled, key, "false").unwrap(), settings);
+        assert!(changed(&settings, key, "18+").is_err());
     }
 }

@@ -18,7 +18,7 @@ use std::{
 use giveaway_scout_core::{
     AppSettings, Database, DeliveryReport, HttpPageFetcher, MonitoringOutcome, NotificationRecord,
     PageFetcher, SourceCheckResult, SourceFailure, SourceFailureReason, SourceStatus,
-    apply_source_check, check_source, dispatch_pending_notifications,
+    apply_source_check, check_source_in_region, dispatch_pending_notifications,
 };
 use serde::Serialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -42,13 +42,15 @@ pub type SourceFuture<'a> = Pin<Box<dyn Future<Output = SourceCheckResult> + Sen
 
 /// Object-safe boundary used by the native fixture harness and runtime tests.
 pub trait SourceFetcher: Send + Sync {
-    fn check(&self, source: GiveawaySource) -> SourceFuture<'_>;
+    fn check(&self, source: GiveawaySource, epic_country: Option<String>) -> SourceFuture<'_>;
 }
 
 struct PageFetcherAdapter<F>(F);
 impl<F: PageFetcher + Send + Sync> SourceFetcher for PageFetcherAdapter<F> {
-    fn check(&self, source: GiveawaySource) -> SourceFuture<'_> {
-        Box::pin(check_source(&self.0, source))
+    fn check(&self, source: GiveawaySource, epic_country: Option<String>) -> SourceFuture<'_> {
+        Box::pin(async move {
+            check_source_in_region(&self.0, source, epic_country.as_deref()).await
+        })
     }
 }
 
@@ -121,6 +123,7 @@ pub struct RunReport {
 
 struct CompletedCheck {
     token: RunToken,
+    epic_country: Option<String>,
     result: SourceCheckResult,
     unresolved_links: u64,
 }
@@ -492,9 +495,16 @@ impl Runtime {
                     biased;
                     () = launch.cancel.notified() => {},
                     (result, unresolved_links) = async {
-                        let result = fetcher.check(launch.token.source).await;
+                        let result = fetcher.check(launch.token.source, launch.epic_country.clone()).await;
                         redirects.prepare_source_check(result).await
-                    } => { let _ = sender.send(CompletedCheck { token: launch.token, result, unresolved_links }); }
+                    } => {
+                        let _ = sender.send(CompletedCheck {
+                            token: launch.token,
+                            epic_country: launch.epic_country,
+                            result,
+                            unresolved_links,
+                        });
+                    }
                 }
             });
         }
@@ -559,6 +569,11 @@ impl Runtime {
         let result = match self.database.lock() {
             Ok(mut database) => match database.settings() {
                 Ok(settings) if !coordinator::enabled(&settings, completed.token.source) => {
+                    return Ok(None);
+                }
+                Ok(settings) if completed.token.source == GiveawaySource::EpicGamesStore
+                    && settings.epic_games_country != completed.epic_country =>
+                {
                     return Ok(None);
                 }
                 Err(error) => Err(error.to_string()),
@@ -643,6 +658,9 @@ pub fn source_failure_description(failure: &SourceFailure) -> String {
         GiveawaySource::GamesForFarm => "Games for Farm",
         GiveawaySource::Zeros => "Zeros",
         GiveawaySource::FreeSteamKeys => "FreeSteamKeys",
+        GiveawaySource::GamerPower => "GamerPower",
+        GiveawaySource::EpicGamesStore => "Epic Games Store",
+        GiveawaySource::SteamDb => "SteamDB",
     };
     let message = failure.message.replace('\r', "\\r").replace('\n', "\\n");
     format!("{source}: {message}")

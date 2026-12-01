@@ -85,6 +85,7 @@ Var ScoutComponents
 Var ScoutGuiSelected
 Var ScoutCliSelected
 Var ScoutProcessSession
+Var ScoutLegacyWaitStarted
 Var ScoutWaitPid
 Var ScoutWaitHandle
 Var ScoutWaitPath
@@ -755,8 +756,10 @@ Function .onInit
   !endif
 
   Call ScoutLoadComponents
+  StrCpy $ScoutLegacyWaitStarted ""
   Call ScoutWaitForParent
   Call ScoutCheckProcesses
+  StrCpy $ScoutLegacyWaitStarted ""
 FunctionEnd
 
 ; These handlers follow the section declarations because NSIS section IDs are
@@ -873,6 +876,11 @@ Function ScoutWaitForParent
   ClearErrors
   ${GetOptions} $CMDLINE "/WAITPID=" $ScoutWaitPid
   ${If} ${Errors}
+    ; The 1.1.0 updater starts setup before exiting and cannot pass its PID.
+    ${If} $UpdateMode = 1
+      System::Call 'kernel32::GetTickCount()i.s'
+      Pop $ScoutLegacyWaitStarted
+    ${EndIf}
     Return
   ${EndIf}
   ; Never wait on or terminate an arbitrary process supplied on the command line.
@@ -965,6 +973,18 @@ Function ${Prefix}ScoutCheckProcesses
       Push "$(ScoutProcessCheckFailed)"
       Call ${Prefix}ScoutFail
     ${EndIf}
+    !if "${Prefix}" == ""
+      ${If} $ScoutLegacyWaitStarted != ""
+        System::Call 'kernel32::GetTickCount()i.r1'
+        ; The 32-bit difference handles counter wrap across this short window.
+        IntOp $1 $1 - $ScoutLegacyWaitStarted
+        ${If} $1 >= 0
+        ${AndIf} $1 < 10000
+          Sleep 200
+          Goto scout_process_retry
+        ${EndIf}
+      ${EndIf}
+    !endif
     ${If} $PassiveMode = 1
     ${OrIf} ${Silent}
       Push "$(ScoutRunning)"
@@ -989,7 +1009,7 @@ Function ScoutMaintainInstallation
   DetailPrint "$1"
   SetOutPath $INSTDIR
   ${If} $0 != "0"
-    Push "$(ScoutMaintenanceFailed)"
+    Push "$(ScoutMaintenanceFailed)$\r$\n$(ScoutMaintenanceStatus) $0"
     Call ScoutFail
   ${EndIf}
 FunctionEnd
@@ -1012,7 +1032,7 @@ Function ScoutCheckProfile
     SetErrorLevel 3
     Quit
   ${ElseIf} $0 != "0"
-    Push "$(ScoutMaintenanceFailed)"
+    Push "$(ScoutProfileCheckFailed)$\r$\n$(ScoutMaintenanceStatus) $0"
     Call ScoutFail
   ${EndIf}
 FunctionEnd
@@ -1032,7 +1052,7 @@ Function un.ScoutMaintainInstallation
   Pop $1
   DetailPrint "$1"
   ${If} $0 != "0"
-    Push "$(ScoutMaintenanceFailed)"
+    Push "$(ScoutMaintenanceFailed)$\r$\n$(ScoutMaintenanceStatus) $0"
     Call un.ScoutFail
   ${EndIf}
 FunctionEnd

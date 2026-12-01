@@ -1,0 +1,256 @@
+[CmdletBinding()]
+param(
+    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics')][string]$Suite = 'NativeUi',
+    [string]$Setup,
+    [ValidateSet('auto', 'ru', 'en')][string]$Language = 'auto',
+    [PSCredential]$Credential,
+    [ValidateRange(1, 120)][int]$TimeoutMinutes = 30,
+    [switch]$SaveCredential
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+if ($env:OS -ne 'Windows_NT') { throw 'Run this script from Windows on the Hyper-V host.' }
+if ($Suite -eq 'InstallerUi') {
+    if (-not $Setup) { throw 'InstallerUi requires -Setup <path to setup.exe>.' }
+    $setupFile = Get-Item -LiteralPath $Setup
+    if ($setupFile.PSIsContainer -or $setupFile.Extension -ine '.exe') {
+        throw '-Setup must point to a setup EXE.'
+    }
+    $Setup = $setupFile.FullName
+} elseif ($Setup -or $Language -ne 'auto') {
+    throw '-Setup and -Language apply only to InstallerUi.'
+}
+
+$vmName = 'VM-for-testing'
+try {
+    $vm = Get-VM -Name $vmName
+} catch {
+    throw "Cannot read Hyper-V VM '$vmName'. Run PowerShell with Hyper-V management rights. $($_.Exception.Message)"
+}
+if ($vm.State.ToString() -ne 'Running') { throw "Start '$vmName' and sign in to its Windows desktop first." }
+
+$workspace = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$credentialDirectory = Join-Path $workspace 'private\windows-vm-test'
+$credentialPath = Join-Path $credentialDirectory 'guest-credential.clixml'
+$usingSavedCredential = $false
+if (-not $Credential -and -not $SaveCredential -and (Test-Path -LiteralPath $credentialPath -PathType Leaf)) {
+    try {
+        $Credential = Import-Clixml -LiteralPath $credentialPath
+        if ($Credential -isnot [PSCredential]) { throw 'The file does not contain a PSCredential.' }
+        $usingSavedCredential = $true
+    } catch {
+        throw "Cannot read the saved guest credential. Use -SaveCredential to enter and save it again under this Windows account. $($_.Exception.Message)"
+    }
+}
+if (-not $Credential) { $Credential = Get-Credential -Message "Enter the Windows credentials for the signed-in user in $vmName." }
+if (-not $Credential) { throw 'Guest credentials were not supplied.' }
+
+$runId = [guid]::NewGuid().ToString('N')
+$runDirectory = Join-Path $workspace "artifacts\windows-vm\$runId"
+$stageDirectory = Join-Path $runDirectory 'bundle'
+$archive = Join-Path $runDirectory 'bundle.tar'
+$taskName = "GiveawayScoutVmTest-$runId"
+$tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+$session = $null
+$taskRegistered = $false
+$guestDirectory = $null
+$result = $null
+$guestReportCopied = $false
+
+New-Item -ItemType Directory -Path $runDirectory | Out-Null
+Write-Host "VM test evidence: $runDirectory"
+try {
+    try {
+        $session = New-PSSession -VMId $vm.Id -Credential $Credential
+    } catch {
+        $refreshHint = if ($usingSavedCredential) { ' Use -SaveCredential if the saved credentials need updating.' } else { '' }
+        throw "PowerShell Direct could not connect to '$vmName'. Check the guest account credentials and that guest Windows has finished starting.$refreshHint $($_.Exception.Message)"
+    }
+
+    if ($SaveCredential) {
+        [IO.Directory]::CreateDirectory($credentialDirectory) | Out-Null
+        $temporaryCredentialPath = Join-Path $credentialDirectory "guest-credential-$runId.tmp"
+        try {
+            # On Windows Export-Clixml encrypts the SecureString using the current user's DPAPI key.
+            $Credential | Export-Clixml -LiteralPath $temporaryCredentialPath -NoClobber
+            if ([IO.File]::Exists($credentialPath)) {
+                [IO.File]::Replace($temporaryCredentialPath, $credentialPath, [NullString]::Value)
+            } else {
+                [IO.File]::Move($temporaryCredentialPath, $credentialPath)
+            }
+        } finally {
+            if ([IO.File]::Exists($temporaryCredentialPath)) { Remove-Item -LiteralPath $temporaryCredentialPath }
+        }
+        Write-Host "Saved guest credentials: $credentialPath"
+    }
+    $Credential = $null
+
+    $guestDirectory = Invoke-Command -Session $session -ArgumentList $runId -ScriptBlock {
+        param($RunId)
+        $ErrorActionPreference = 'Stop'
+        $system = Get-CimInstance -ClassName Win32_ComputerSystem
+        if ($system.Manufacturer -ne 'Microsoft Corporation' -or $system.Model -ne 'Virtual Machine') {
+            throw 'The PowerShell Direct target is not a Hyper-V guest.'
+        }
+        $root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'GiveawayScoutVmTests'
+        New-Item -ItemType Directory -Path (Join-Path $root 'runs') -Force | Out-Null
+        try {
+            # Hold this lease in the PowerShell Direct session across the whole run.
+            $global:GiveawayScoutVmTestLease = [IO.File]::Open(
+                (Join-Path $root 'run.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+        } catch {
+            throw 'Another Windows UI test run is using this guest account.'
+        }
+        $directory = Join-Path (Join-Path $root 'runs') $RunId
+        (New-Item -ItemType Directory -Path $directory).FullName
+    }
+
+    $prepare = @{ StageDirectory = $stageDirectory; Suite = $Suite }
+    if ($Setup) { $prepare.Setup = $Setup }
+    & (Join-Path $PSScriptRoot 'prepare-windows-vm-test.ps1') @prepare
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'run-windows-vm-test-guest.ps1') -Destination $stageDirectory
+    & $tar -cf $archive -C $stageDirectory .
+    if ($LASTEXITCODE -ne 0) { throw "Could not archive the VM test bundle (tar exit $LASTEXITCODE)." }
+    $bundleHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    Copy-Item -LiteralPath $archive -Destination $guestDirectory -ToSession $session
+
+    Invoke-Command -Session $session -ArgumentList $guestDirectory, $bundleHash, $taskName, $Suite, $Language, $TimeoutMinutes -ScriptBlock {
+        param($Directory, $ExpectedHash, $TaskName, $Suite, $Language, $TimeoutMinutes)
+        $ErrorActionPreference = 'Stop'
+        $archive = Join-Path $Directory 'bundle.tar'
+        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $ExpectedHash) {
+            throw 'The received VM test archive has an unexpected SHA256.'
+        }
+        & (Join-Path $env:SystemRoot 'System32\tar.exe') -xf $archive -C $Directory
+        if ($LASTEXITCODE -ne 0) { throw "Could not extract the guest bundle (tar exit $LASTEXITCODE)." }
+        Remove-Item -LiteralPath $archive
+        $runner = Join-Path $Directory 'run-windows-vm-test-guest.ps1'
+        $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -RunDirectory "{1}" -Suite {2} -Language {3}' -f $runner, $Directory, $Suite, $Language
+        $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $Directory
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $TimeoutMinutes) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings | Out-Null
+    }
+    $taskRegistered = $true
+    $initialRun = Invoke-Command -Session $session -ArgumentList $taskName -ScriptBlock {
+        param($TaskName)
+        $ErrorActionPreference = 'Stop'
+        $previousRun = (Get-ScheduledTaskInfo -TaskName $TaskName).LastRunTime
+        Start-ScheduledTask -TaskName $TaskName
+        $previousRun
+    }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $status = Invoke-Command -Session $session -ArgumentList $guestDirectory, $taskName, $initialRun -ScriptBlock {
+            param($Directory, $TaskName, $InitialRun)
+            $ErrorActionPreference = 'Stop'
+            $info = Get-ScheduledTaskInfo -TaskName $TaskName
+            $task = Get-ScheduledTask -TaskName $TaskName
+            $file = Join-Path $Directory 'run.json'
+            $resultJson = if (Test-Path -LiteralPath $file) {
+                $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+                $stream = [IO.File]::Open($file, 'Open', 'Read', $share)
+                try {
+                    $reader = [IO.StreamReader]::new($stream)
+                    $reader.ReadToEnd()
+                } finally { $stream.Dispose() }
+            } else { '' }
+            @{
+                ResultJson = $resultJson
+                Exited = $task.State.ToString() -eq 'Ready' -and $info.LastRunTime -ne $InitialRun
+                TaskExitCode = $info.LastTaskResult
+            }
+        }
+        if ($status.ResultJson -is [string] -and -not [string]::IsNullOrWhiteSpace($status.ResultJson)) {
+            $guestResult = ConvertFrom-Json -InputObject $status.ResultJson
+            if ($guestResult.state -in @('succeeded', 'failed')) {
+                $result = $guestResult
+                break
+            }
+        }
+        if ($status.Exited) {
+            throw "The guest UI task stopped without a final report (Task Scheduler result $($status.TaskExitCode))."
+        }
+        if ($watch.Elapsed.TotalMinutes -ge $TimeoutMinutes) {
+            throw "Guest UI test timed out after $TimeoutMinutes minutes. Its working directory is $guestDirectory."
+        }
+        Start-Sleep -Seconds 2
+    } while ($true)
+} catch {
+    @($_.Exception.Message, $_.ScriptStackTrace) |
+        Set-Content -LiteralPath (Join-Path $runDirectory 'host-error.txt') -Encoding UTF8
+    throw
+} finally {
+    $Credential = $null
+    if ($session) {
+        try {
+            if ($taskRegistered) {
+                try {
+                    Invoke-Command -Session $session -ArgumentList $taskName -ScriptBlock {
+                        param($TaskName)
+                        $ErrorActionPreference = 'Stop'
+                        $task = Get-ScheduledTask -TaskName $TaskName
+                        if ($task.State.ToString() -in @('Running', 'Queued')) { Stop-ScheduledTask -TaskName $TaskName }
+                        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+                    }
+                } catch {
+                    Write-Warning "Could not remove the test task '$taskName'. $($_.Exception.Message)"
+                }
+            }
+            if ($guestDirectory) {
+                $evidence = Invoke-Command -Session $session -ArgumentList $guestDirectory -ScriptBlock {
+                    param($Directory)
+                    foreach ($name in @('run.json', 'reports', 'artifacts\installer-ui')) {
+                        $path = Join-Path $Directory $name
+                        if (Test-Path -LiteralPath $path) { $path }
+                    }
+                }
+                foreach ($path in $evidence) {
+                    $destination = $runDirectory
+                    if ((Split-Path -Path $path -Leaf) -eq 'installer-ui') {
+                        $destination = Join-Path $runDirectory 'artifacts'
+                        New-Item -ItemType Directory -Path $destination | Out-Null
+                    }
+                    Copy-Item -LiteralPath $path -Destination $destination -FromSession $session -Recurse
+                }
+                $guestReportCopied = Test-Path -LiteralPath (Join-Path $runDirectory 'run.json') -PathType Leaf
+            }
+        } catch {
+            Write-Warning "Could not collect the guest artifacts. $($_.Exception.Message)"
+        } finally {
+            Remove-PSSession -Session $session
+        }
+    }
+    try {
+        if (Test-Path -LiteralPath $archive -PathType Leaf) { Remove-Item -LiteralPath $archive }
+        foreach ($directory in @($stageDirectory, "$stageDirectory-host-build")) {
+            if (-not (Test-Path -LiteralPath $directory -PathType Container)) { continue }
+            $stage = Get-Item -LiteralPath $directory
+            if ($stage.Parent.FullName -ieq $runDirectory -and $stage.Name -in @('bundle', 'bundle-host-build') -and
+                -not ($stage.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                Remove-Item -LiteralPath $stage.FullName -Recurse
+            }
+        }
+    } catch {
+        Write-Warning "Could not clean up the host test bundle. $($_.Exception.Message)"
+    }
+}
+
+if (-not $result -or -not $guestReportCopied) { throw "No usable guest report was collected. Inspect $runDirectory." }
+if ($result.suite -ne $Suite -or $null -eq $result.exitCode) { throw 'Guest report does not match the requested test.' }
+if ($result.state -ne 'succeeded' -or $result.exitCode -ne 0) {
+    throw "Windows UI test failed in '$vmName' (exit $($result.exitCode)). $($result.message)"
+}
+$proof = switch ($Suite) {
+    'NativeUi' { 'reports\native\junit.xml' }
+    'InstallerUi' { 'artifacts\installer-ui\acceptance.json' }
+    'PreviewDiagnostics' { 'reports\preview\diagnostic.json' }
+}
+if (-not (Test-Path -LiteralPath (Join-Path $runDirectory $proof) -PathType Leaf)) {
+    throw "The guest reported success but '$proof' was missing from the collected artifacts."
+}
+Write-Host "PASS: $Suite in $vmName. Results: $runDirectory"

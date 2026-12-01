@@ -147,6 +147,92 @@ fn games_for_farm_preserves_mixed_card_order_while_skipping_service_cards() {
 }
 
 #[test]
+fn games_for_farm_reads_hidden_cards_as_neutral_notices_alongside_ordinary_giveaways() {
+    let items = parse_games_for_farm(
+        r#"
+        <div class="razdachi__card">
+          <div class="razdachi__card-image adult">
+            <img alt="Content 18+" src="https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1077410/header.jpg?t=1615895565">
+          </div>
+          <a class="card-content__title" href="/user#settings">Content 18+</a>
+          <div class="card-content__feature">Adult content is present</div>
+        </div>
+        <div class="razdachi__card">
+          <a class="card-content__title" href="/game?n=42">Ordinary game</a>
+          <div class="card-content__platforms"><img alt="steam"></div>
+        </div>
+        <div class="rozygryshi__card">
+          <div class="rozygryshi__card-image adult">
+            <img alt="Content 18+" src="https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1077410/abc/header.jpg">
+          </div>
+          <a class="card-content__title" href="https://give.gamesforfarm.com/user#settings">Контент 18+</a>
+        </div>
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| (item.source_id.as_str(), item.title.as_str(), item.kind))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "hidden18:giveaway:1077410",
+                "New 18+ giveaway",
+                GiveawayKind::Giveaway
+            ),
+            ("/game?n=42", "Ordinary game", GiveawayKind::Giveaway),
+            (
+                "hidden18:raffle:1077410",
+                "New 18+ raffle",
+                GiveawayKind::Raffle
+            ),
+        ]
+    );
+    assert_eq!(items[1].url, "https://freeanywhere.net/game?n=42");
+    for item in [&items[0], &items[2]] {
+        assert_eq!(item.source, GiveawaySource::GamesForFarm);
+        assert_eq!(item.store, GameStore::Steam);
+        assert_eq!(item.url, "https://give.gamesforfarm.com/");
+        assert_eq!(item.details, None);
+    }
+}
+
+#[test]
+fn games_for_farm_ignores_hidden_cards_without_a_trusted_steam_app_id_or_settings_link() {
+    const STEAM_IMAGE: &str =
+        "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1077410/header.jpg";
+    for (image, marker, link) in [
+        (STEAM_IMAGE, "", "/user#settings"),
+        (STEAM_IMAGE, "adult", "/user#profile"),
+        (STEAM_IMAGE, "adult", "https://example.test/user#settings"),
+        (
+            "https://shared.akamai.steamstatic.com.example.test/store_item_assets/steam/apps/1077410/header.jpg",
+            "adult",
+            "/user#settings",
+        ),
+        (
+            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/0/header.jpg",
+            "adult",
+            "/user#settings",
+        ),
+        (
+            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/not-an-id/header.jpg",
+            "adult",
+            "/user#settings",
+        ),
+    ] {
+        let card = format!(
+            r#"<div class="razdachi__card">
+              <div class="razdachi__card-image {marker}"><img src="{image}"></div>
+              <a class="card-content__title" href="{link}">Content 18+</a>
+            </div>"#,
+        );
+        assert!(parse_games_for_farm(&card).unwrap().is_empty(), "{card}");
+    }
+}
+
+#[test]
 fn givee_club_parser_extracts_giveaway_and_raffle() {
     let items = parse_givee_club(include_str!("fixtures/html/givee-club.html")).unwrap();
 

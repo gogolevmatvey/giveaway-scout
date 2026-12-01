@@ -6,24 +6,30 @@ export const sourceCatalog = [
   { source: "giveeClub", name: "Givee Club", descriptionKey: "giveeClubDescription", settingKey: "giveeClubEnabled" },
   { source: "gamesForFarm", name: "Games for Farm", descriptionKey: "gamesForFarmDescription", settingKey: "gamesForFarmEnabled" },
   { source: "zeros", name: "Zeros", descriptionKey: "zerosDescription", settingKey: "zerosEnabled" },
+  { source: "gamerPower", name: "GamerPower", descriptionKey: "gamerPowerDescription", settingKey: "gamerPowerEnabled" },
+  { source: "epicGamesStore", name: "Epic Games Store", descriptionKey: "epicGamesStoreDescription", settingKey: "epicGamesStoreEnabled" },
+  { source: "steamDb", name: "SteamDB", descriptionKey: "steamDbDescription", settingKey: "steamDbEnabled" },
 ] as const;
 
 export function normalizeSource(source: string): GiveawaySource | null {
-  return sourceCatalog.find(item => item.source.toLowerCase() === source.toLowerCase())?.source ?? null;
+  const name = source.replace(/\s+/g, "").toLowerCase();
+  return sourceCatalog.find(item => item.source.toLowerCase() === name || item.name.replace(/\s+/g, "").toLowerCase() === name)?.source ?? null;
 }
 
 export function detectedSources(notification: NotificationRecord): GiveawaySource[] {
+  const detectors = notification.detectedSources?.map(normalizeSource).filter(source => source !== null) ?? [];
+  if (detectors.length) return detectors;
   const legacySource = normalizeSource(notification.source);
-  return notification.detectedSources?.length ? notification.detectedSources : legacySource ? [legacySource] : [];
+  return legacySource ? [legacySource] : [];
 }
 
-export function notificationOriginName(notification: NotificationRecord): string {
-  return notification.originName || sourceName(notification.originSource || notification.source);
+export function notificationOriginName(notification: NotificationRecord): string | null {
+  const source = normalizeSource(notification.originSource ?? notification.source);
+  return notification.originName || (source ? sourceName(source) : null);
 }
 
 export function notificationDetectorNames(notification: NotificationRecord): string | null {
-  const origin = notification.originSource ?? normalizeSource(notificationOriginName(notification).replace(/ /g, ""));
-  const detectors = detectedSources(notification);
-  // A source finding its own campaign needs no repeated attribution.
-  return detectors.length === 1 && detectors[0] === origin ? null : detectors.map(sourceName).join(", ");
+  const origin = notification.originSource ?? normalizeSource(notificationOriginName(notification) ?? "");
+  if (origin) return null;
+  return detectedSources(notification).map(sourceName).join(", ") || null;
 }

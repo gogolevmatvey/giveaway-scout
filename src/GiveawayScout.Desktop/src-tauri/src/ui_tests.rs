@@ -5,9 +5,13 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use giveaway_scout_core::sources::{
+    EPIC_GAMES_STORE_FEED_ENDPOINT, GAMER_POWER_FEED_URL, STEAM_DB_FEED_URL,
+    STEAM_DB_STORE_REGION_URL, epic_games_store_feed_url,
+};
 use giveaway_scout_core::{AppSettings, InitialSyncMode, PageFetchError, PageFetcher};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
@@ -32,6 +36,29 @@ pub(crate) struct Profile {
     pub root: PathBuf,
     pub port: u16,
     events_lock: Mutex<()>,
+    preview_diagnostic: Option<PreviewDiagnostic>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreviewDiagnosticConfig {
+    token: String,
+    ttl_seconds: u64,
+    #[serde(default)]
+    taskbar_preview: bool,
+}
+
+struct PreviewDiagnostic {
+    config: PreviewDiagnosticConfig,
+    started: Instant,
+    phase: Mutex<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewCheck {
+    token: String,
+    phase: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -43,6 +70,7 @@ enum Scenario {
     GamesForFarmFailure,
     GamesForFarmInvalidFeed,
     GamesForFarmEmpty,
+    GamesForFarmHiddenAdult,
     ZerosGiveaway,
     ZerosConnectionLimit,
     OrderFirst,
@@ -50,6 +78,9 @@ enum Scenario {
     FreeSteamKeysGiveaway,
     FreeSteamKeysFailure,
     CrossSourceGiveaway,
+    GamerPowerGiveaways,
+    EpicGamesStoreGiveaways,
+    SteamDbGiveaways,
     SlowGivee,
     LargeHistory,
     LargeHistoryNew,
@@ -62,6 +93,14 @@ enum Scenario {
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum Event<'a> {
+    PreviewDiagnostic {
+        token: &'a str,
+        stage: &'a str,
+        phase: &'a str,
+        utc: String,
+        elapsed_ms: u128,
+        details: serde_json::Value,
+    },
     Notification {
         title: &'a str,
         activation: Option<&'a str>,
@@ -122,7 +161,16 @@ pub(crate) fn validate_root(root: &Path, temp: &Path) -> Result<PathBuf, String>
         return Err("missing test root ownership marker".into());
     }
     // Never follow pre-existing profile subdirectory links into a real profile.
-    for name in ["data", "logs", "webview", "events.jsonl", "scenario.json"] {
+    for name in [
+        "data",
+        "logs",
+        "webview",
+        "events.jsonl",
+        "scenario.json",
+        "preview-diagnostic.json",
+        "preview-check.json",
+        "preview-capture.json",
+    ] {
         let path = root.join(name);
         if path.exists()
             && (fs::symlink_metadata(&path)
@@ -157,14 +205,268 @@ pub(crate) fn initialize(identifier: &str) -> Result<&'static Profile, String> {
     for name in ["data", "logs", "webview"] {
         fs::create_dir_all(root.join(name)).map_err(|e| e.to_string())?;
     }
+    let preview_diagnostic = match read_preview_file(&root.join("preview-diagnostic.json"))? {
+        Some(contents) => {
+            let config = parse_preview_diagnostic_config(&contents)?;
+            Some(PreviewDiagnostic {
+                config,
+                started: Instant::now(),
+                phase: Mutex::new("startup".into()),
+            })
+        }
+        None => None,
+    };
     PROFILE
         .set(Profile {
             root,
             port,
             events_lock: Mutex::new(()),
+            preview_diagnostic,
         })
         .map_err(|_| "test profile already initialized")?;
+    preview_diagnostic_record("diagnostic-started", serde_json::json!({}));
     Ok(profile())
+}
+
+fn parse_preview_diagnostic_config(contents: &[u8]) -> Result<PreviewDiagnosticConfig, String> {
+    let config: PreviewDiagnosticConfig =
+        serde_json::from_slice(contents).map_err(|error| error.to_string())?;
+    uuid::Uuid::parse_str(&config.token).map_err(|_| "invalid preview diagnostic token")?;
+    if !(1..=600).contains(&config.ttl_seconds) {
+        return Err("preview diagnostic lifetime must be between 1 and 600 seconds".into());
+    }
+    Ok(config)
+}
+
+fn parse_preview_check(contents: &[u8], token: &str, active: bool) -> Result<PreviewCheck, String> {
+    let request: PreviewCheck =
+        serde_json::from_slice(contents).map_err(|error| error.to_string())?;
+    if !active
+        || request.token != token
+        || request.phase.is_empty()
+        || request.phase.len() > 64
+        || !request
+            .phase
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("expired diagnostic, invalid token or phase".into());
+    }
+    Ok(request)
+}
+
+fn read_preview_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() || metadata.len() > 1024
+    {
+        return Err("preview diagnostic input must be a small owned regular file".into());
+    }
+    fs::read(path).map(Some).map_err(|error| error.to_string())
+}
+
+pub(crate) fn preview_diagnostic_enabled() -> bool {
+    profile().preview_diagnostic.is_some()
+}
+
+pub(crate) fn taskbar_preview_enabled() -> bool {
+    profile()
+        .preview_diagnostic
+        .as_ref()
+        .is_some_and(|diagnostic| diagnostic.config.taskbar_preview)
+}
+
+/// Inserted before application JS only in an explicitly opted-in, owned UI-test profile.
+pub(crate) fn preview_diagnostic_init_script() -> String {
+    let diagnostic = profile().preview_diagnostic.as_ref().unwrap();
+    format!(
+        "window.__GIVEAWAY_SCOUT_PREVIEW_DIAGNOSTIC__ = {};",
+        serde_json::json!({
+            "token": diagnostic.config.token,
+            "ttlSeconds": diagnostic.config.ttl_seconds,
+        })
+    )
+}
+
+pub(crate) fn preview_diagnostic_record(stage: &str, details: serde_json::Value) {
+    let Some(diagnostic) = profile().preview_diagnostic.as_ref() else {
+        return;
+    };
+    if diagnostic.started.elapsed() >= Duration::from_secs(diagnostic.config.ttl_seconds) {
+        return;
+    }
+    let Ok(phase) = diagnostic.phase.lock() else {
+        return;
+    };
+    if let Err(error) = record(Event::PreviewDiagnostic {
+        token: &diagnostic.config.token,
+        stage,
+        phase: &phase,
+        utc: giveaway_scout_runtime::now_utc(),
+        elapsed_ms: diagnostic.started.elapsed().as_millis(),
+        details,
+    }) {
+        log::warn!("preview diagnostic could not write its trace: {error}");
+    }
+}
+
+#[tauri::command]
+pub(crate) fn record_preview_diagnostic(token: String, stage: String, details: serde_json::Value) {
+    let Some(diagnostic) = profile().preview_diagnostic.as_ref() else {
+        return;
+    };
+    if token == diagnostic.config.token
+        && stage.starts_with("frontend-")
+        && stage.len() <= 80
+        && serde_json::to_vec(&details).is_ok_and(|value| value.len() <= 16_384)
+    {
+        preview_diagnostic_record(&stage, details);
+    }
+}
+
+/// Observe a bounded file trigger without evaluating JS, querying a native window,
+/// or connecting WebDriver. It uses the same runtime entry point as Check now.
+pub(crate) fn start_preview_diagnostic_watcher(app: &tauri::AppHandle) {
+    if !preview_diagnostic_enabled() {
+        return;
+    }
+    #[cfg(windows)]
+    start_webview_capture_watcher(app.clone());
+    let runtime = app.state::<crate::MonitorState>().runtime.clone();
+    tauri::async_runtime::spawn(async move {
+        let diagnostic = profile().preview_diagnostic.as_ref().unwrap();
+        let trigger_path = profile().root.join("preview-check.json");
+        preview_diagnostic_record("watcher-ready", serde_json::json!({}));
+        while diagnostic.started.elapsed() < Duration::from_secs(diagnostic.config.ttl_seconds) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let contents = match read_preview_file(&trigger_path) {
+                Ok(Some(contents)) => contents,
+                Ok(None) => continue,
+                Err(error) => {
+                    preview_diagnostic_record(
+                        "backend-check-rejected",
+                        serde_json::json!({"error":error}),
+                    );
+                    return;
+                }
+            };
+            let request = parse_preview_check(
+                &contents,
+                &diagnostic.config.token,
+                diagnostic.started.elapsed() < Duration::from_secs(diagnostic.config.ttl_seconds),
+            );
+            // Claim each request once; malformed requests stop the watcher too.
+            if let Err(error) = fs::remove_file(&trigger_path) {
+                preview_diagnostic_record(
+                    "backend-check-rejected",
+                    serde_json::json!({"error":error.to_string()}),
+                );
+                return;
+            }
+            let request = match request {
+                Ok(request) => request,
+                Err(error) => {
+                    preview_diagnostic_record(
+                        "backend-check-rejected",
+                        serde_json::json!({"error":error}),
+                    );
+                    return;
+                }
+            };
+            if let Ok(mut phase) = diagnostic.phase.lock() {
+                *phase = request.phase;
+            }
+            preview_diagnostic_record("backend-check-request", serde_json::json!({}));
+            let result = runtime.check_now().await;
+            preview_diagnostic_record(
+                "backend-check-start-result",
+                serde_json::json!({"result":result}),
+            );
+        }
+    });
+}
+
+#[cfg(windows)]
+fn start_webview_capture_watcher(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let diagnostic = profile().preview_diagnostic.as_ref().unwrap();
+        let lifetime = Duration::from_secs(diagnostic.config.ttl_seconds);
+        let trigger = profile().root.join("preview-capture.json");
+        while diagnostic.started.elapsed() < lifetime {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let capture = || -> Result<bool, String> {
+                let Some(contents) = read_preview_file(&trigger)? else {
+                    return Ok(false);
+                };
+                fs::remove_file(&trigger).map_err(|error| error.to_string())?;
+                let request = parse_preview_check(
+                    &contents,
+                    &diagnostic.config.token,
+                    diagnostic.started.elapsed() < lifetime,
+                )?;
+                if !diagnostic
+                    .phase
+                    .lock()
+                    .is_ok_and(|phase| *phase == request.phase)
+                {
+                    return Err("preview capture request did not match the current phase".into());
+                }
+                let window = app
+                    .get_webview_window("main")
+                    .ok_or("missing main webview")?;
+                preview_diagnostic_record("webview-capture-request", serde_json::json!({}));
+                window
+                    .with_webview(|platform| {
+                        crate::windows_taskbar_preview::capture_png(platform, |result| {
+                            match result.and_then(|png| save_webview_capture(&png)) {
+                                Ok(bytes) => preview_diagnostic_record(
+                                    "webview-capture-completed",
+                                    serde_json::json!({"file":"webview-capture.png", "bytes":bytes}),
+                                ),
+                                Err(error) => record_webview_capture_error(error),
+                            }
+                        });
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(true)
+            };
+            match capture() {
+                Ok(false) => continue,
+                Ok(true) => return,
+                Err(error) => {
+                    record_webview_capture_error(error);
+                    return;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+fn record_webview_capture_error(error: String) {
+    preview_diagnostic_record("webview-capture-error", serde_json::json!({"error":error}));
+}
+
+#[cfg(windows)]
+fn save_webview_capture(png: &[u8]) -> Result<usize, String> {
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("WebView2 capture did not return a complete PNG".into());
+    }
+
+    let temporary = profile().root.join("webview-capture.pending");
+    let output = profile().root.join("webview-capture.png");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| error.to_string())?;
+    file.write_all(png).map_err(|error| error.to_string())?;
+    drop(file);
+    fs::rename(temporary, output).map_err(|error| error.to_string())?;
+    Ok(png.len())
 }
 
 pub(crate) fn profile() -> &'static Profile {
@@ -356,7 +658,7 @@ fn large_history_page(include_new: bool) -> String {
 }
 
 impl PageFetcher for UiPageFetcher {
-    async fn get_text(&self, url: &'static str) -> Result<String, PageFetchError> {
+    async fn get_text(&self, url: &str) -> Result<String, PageFetchError> {
         let scenario = fs::read(self.root.join("scenario.json"))
             .map_err(|e| PageFetchError::Message(e.to_string()))?;
         let scenario: Scenario = serde_json::from_slice(&scenario)
@@ -365,6 +667,68 @@ impl PageFetcher for UiPageFetcher {
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         }
         match url {
+            url if url.starts_with(EPIC_GAMES_STORE_FEED_ENDPOINT) => {
+                let offers = if matches!(scenario, Scenario::EpicGamesStoreGiveaways)
+                    && url == epic_games_store_feed_url("US")
+                {
+                    serde_json::json!([{
+                        "id": "bread-and-fred",
+                        "namespace": "fixture",
+                        "title": "Bread and Fred",
+                        "offerType": "BASE_GAME",
+                        "catalogNs": {
+                            "mappings": [{"pageSlug": "bread-and-fred-1db362", "pageType": "productHome"}]
+                        },
+                        "price": {"totalPrice": {"originalPrice": 1499, "discountPrice": 0}},
+                        "promotions": {"promotionalOffers": [{"promotionalOffers": [{
+                            "startDate": "2024-01-01T00:00:00Z",
+                            "endDate": "2099-01-01T00:00:00Z",
+                            "discountSetting": {"discountType": "PERCENTAGE", "discountPercentage": 0}
+                        }]}]}
+                    }])
+                } else {
+                    serde_json::json!([])
+                };
+                Ok(serde_json::json!({"data": {"Catalog": {"searchStore": {"elements": offers}}}}).to_string())
+            }
+            STEAM_DB_FEED_URL if matches!(scenario, Scenario::SteamDbGiveaways) => {
+                Ok(serde_json::json!({"feed": [{
+                    "post": {
+                        "author": {"did": "did:plc:5rpt2nfpjlfmrncbbrgoucm5"},
+                        "record": {
+                            "text": "Hexologic is free to keep on Steam",
+                            "createdAt": giveaway_scout_runtime::now_utc(),
+                            "facets": [{"features": [{
+                                "$type": "app.bsky.richtext.facet#link",
+                                "uri": "https://store.steampowered.com/app/785890/"
+                            }]}]
+                        }
+                    }
+                }]}).to_string())
+            }
+            STEAM_DB_FEED_URL => Ok(r#"{"feed":[]}"#.into()),
+            STEAM_DB_STORE_REGION_URL => Ok(
+                r#"<div id="application_config" data-config='{"COUNTRY":"US"}'></div>"#.into()
+            ),
+            url if url.starts_with("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/") => {
+                let expires = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("current time is after the Unix epoch")
+                    .as_secs() + 2 * 86_400;
+                Ok(serde_json::json!({"response": {"store_items": [{
+                    "item_type": 0, "id": 785890, "success": 1, "visible": true,
+                    "name": "Hexologic", "appid": 785890, "type": 0,
+                    "purchase_options": [{
+                        "packageid": 2000001, "final_price_in_cents": "0",
+                        "is_free_to_keep": true, "free_to_keep_ends": expires
+                    }]
+                }]}}).to_string())
+            }
+            GAMER_POWER_FEED_URL => Ok(if matches!(scenario, Scenario::GamerPowerGiveaways) {
+                include_str!("../ui-fixtures/gamer-power-games.json").into()
+            } else {
+                "[]".into()
+            }),
             "https://givee.club/ru"
                 if matches!(scenario, Scenario::LargeHistory | Scenario::LargeHistoryNew) =>
             {
@@ -427,7 +791,15 @@ impl PageFetcher for UiPageFetcher {
                 .into())
             }
             "https://freeanywhere.net/" => {
-                Ok(include_str!("../ui-fixtures/gff-baseline.html").into())
+                let baseline = include_str!("../ui-fixtures/gff-baseline.html");
+                Ok(if matches!(scenario, Scenario::GamesForFarmHiddenAdult) {
+                    format!(
+                        "{baseline}{}",
+                        include_str!("../ui-fixtures/gff-hidden-adult.html")
+                    )
+                } else {
+                    baseline.into()
+                })
             }
             "http://zeros.group/free/" if matches!(scenario, Scenario::ZerosConnectionLimit) => {
                 Err(PageFetchError::ZerosConnectionLimit)
@@ -478,6 +850,54 @@ pub(crate) async fn resolve_redirect(url: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_diagnostics_require_a_valid_token_and_bounded_lifetime() {
+        let token = uuid::Uuid::new_v4().to_string();
+        for ttl in [1, 600] {
+            let value =
+                serde_json::to_vec(&serde_json::json!({"token":token,"ttlSeconds":ttl})).unwrap();
+            assert!(parse_preview_diagnostic_config(&value).is_ok());
+        }
+        for value in [
+            serde_json::json!({"token":"not-a-uuid","ttlSeconds":60}),
+            serde_json::json!({"token":token,"ttlSeconds":0}),
+            serde_json::json!({"token":token,"ttlSeconds":601}),
+            serde_json::json!({"token":token,"ttlSeconds":60,"command":"anything"}),
+        ] {
+            assert!(parse_preview_diagnostic_config(&serde_json::to_vec(&value).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn preview_check_cannot_start_after_expiry_or_with_another_runs_token() {
+        let token = uuid::Uuid::new_v4().to_string();
+        let contents =
+            serde_json::to_vec(&serde_json::json!({"token":token,"phase":"minimized"})).unwrap();
+        assert!(parse_preview_check(&contents, &token, true).is_ok());
+        assert!(parse_preview_check(&contents, &token, false).is_err());
+        assert!(parse_preview_check(&contents, &uuid::Uuid::new_v4().to_string(), true).is_err());
+        let contents =
+            serde_json::to_vec(&serde_json::json!({"token":token,"phase":"../outside"})).unwrap();
+        assert!(parse_preview_check(&contents, &token, true).is_err());
+    }
+
+    #[test]
+    fn preview_input_is_a_small_regular_file_and_does_not_follow_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(read_preview_file(temp.path()).is_err());
+        let regular = temp.path().join("regular.json");
+        fs::write(&regular, b"{}").unwrap();
+        assert_eq!(read_preview_file(&regular).unwrap(), Some(b"{}".to_vec()));
+        let link = temp.path().join("link.json");
+        // A Windows worker may lack CreateSymbolicLink privilege; when available,
+        // check the actual reparse-point behavior rather than mocking metadata.
+        if std::os::windows::fs::symlink_file(&regular, &link).is_ok() {
+            assert!(read_preview_file(&link).is_err());
+        }
+        fs::write(&regular, vec![b' '; 1025]).unwrap();
+        assert!(read_preview_file(&regular).is_err());
+    }
     #[test]
     fn log_folder_selection_stays_inside_the_owned_test_profile() {
         let temp = tempfile::tempdir().unwrap();

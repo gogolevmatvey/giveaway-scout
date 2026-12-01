@@ -1,0 +1,22 @@
+[
+  {
+    "id": 903001,
+    "title": "GamerPower fixture game",
+    "type": "Game",
+    "platforms": "PC, Steam",
+    "status": "Active",
+    "end_date": "N/A",
+    "open_giveaway_url": "https://www.gamerpower.com/open/scout-steam-fixture-giveaway",
+    "gamerpower_url": "https://www.gamerpower.com/scout-steam-fixture-giveaway"
+  },
+  {
+    "id": 903002,
+    "title": "GamerPower Epic fixture",
+    "type": "Game",
+    "platforms": "PC, Epic Games Store",
+    "status": "Active",
+    "end_date": "N/A",
+    "open_giveaway_url": "https://www.gamerpower.com/open/scout-epic-fixture-giveaway",
+    "gamerpower_url": "https://www.gamerpower.com/scout-epic-fixture-giveaway"
+  }
+]

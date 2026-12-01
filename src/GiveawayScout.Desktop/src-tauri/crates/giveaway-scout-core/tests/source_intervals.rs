@@ -31,6 +31,9 @@ fn defaults_and_older_settings_payloads_use_one_hour_per_source() {
     assert_eq!(partial.givee_club, 60);
     assert_eq!(partial.games_for_farm, 60);
     assert_eq!(partial.zeros, 1440);
+    assert_eq!(partial.gamer_power, 60);
+    assert_eq!(partial.epic_games_store, 60);
+    assert_eq!(partial.steam_db, 60);
 }
 
 #[test]
@@ -39,12 +42,29 @@ fn a_new_database_keeps_the_one_hour_default() {
     assert_eq!(database.settings().unwrap(), AppSettings::default());
 }
 
+#[test]
+fn epic_region_is_required_and_settings_are_atomic() {
+    let database = Database::open_in_memory().unwrap();
+    let saved = database.settings().unwrap();
+    let mut settings = saved.clone();
+    settings.epic_games_store_enabled = true;
+    assert!(database.update_settings(&settings).is_err());
+    settings.epic_games_country = Some("ZZ".into());
+    assert!(database.update_settings(&settings).is_err());
+    assert_eq!(database.settings().unwrap(), saved);
+    settings.epic_games_country = Some("RU".into());
+    settings.steam_db_enabled = true;
+    database.update_settings(&settings).unwrap();
+    assert_eq!(database.settings().unwrap(), settings);
+}
+
 fn shared_intervals(minutes: u32) -> SourceCheckIntervals {
     SourceCheckIntervals {
         free_steam_keys: minutes,
         givee_club: minutes,
         games_for_farm: minutes,
         zeros: minutes,
+        ..Default::default()
     }
 }
 
@@ -59,9 +79,13 @@ fn independent_intervals_survive_restart_with_disabled_sources() {
         givee_club: 120,
         games_for_farm: 360,
         zeros: 1_440,
+        gamer_power: 45,
+        epic_games_store: 75,
+        steam_db: 90,
     };
     settings.givee_club_enabled = false;
     settings.zeros_enabled = false;
+    settings.gamer_power_enabled = true;
     // The retained setting must not override the individual intervals.
     settings.check_interval_minutes = 17;
     database.update_settings(&settings).unwrap();
@@ -76,7 +100,10 @@ fn independent_intervals_survive_restart_with_disabled_sources() {
             "freeSteamKeys": 5,
             "giveeClub": 120,
             "gamesForFarm": 360,
-            "zeros": 1440
+            "zeros": 1440,
+            "gamerPower": 45,
+            "epicGamesStore": 75,
+            "steamDb": 90
         })
     );
     database.clear_giveaway_data().unwrap();
@@ -98,6 +125,9 @@ fn rejects_each_invalid_interval_without_saving_other_changes() {
                 GiveawaySource::GiveeClub => &mut settings.source_check_intervals.givee_club,
                 GiveawaySource::GamesForFarm => &mut settings.source_check_intervals.games_for_farm,
                 GiveawaySource::Zeros => &mut settings.source_check_intervals.zeros,
+                GiveawaySource::GamerPower => &mut settings.source_check_intervals.gamer_power,
+                GiveawaySource::EpicGamesStore => &mut settings.source_check_intervals.epic_games_store,
+                GiveawaySource::SteamDb => &mut settings.source_check_intervals.steam_db,
             };
             *interval = invalid;
             assert!(matches!(
@@ -171,7 +201,10 @@ fn migration_from_v13_preserves_the_shared_interval_and_existing_profile() {
     let database = Database::open(&path).unwrap();
     assert_eq!(database.settings().unwrap(), settings);
     for source in GiveawaySource::ALL {
-        assert_eq!(database.settings().unwrap().check_interval_for(source), 23);
+        assert_eq!(
+            database.settings().unwrap().check_interval_for(source),
+            settings.check_interval_for(source)
+        );
     }
     for (id, tracking_key, read_at, delivery_state) in &before {
         let restored = database.notification(id).unwrap().unwrap();
@@ -472,7 +505,7 @@ fn published_v110_schema9_migrates_intervals_without_losing_or_repeating_history
                         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                     )
                     .unwrap(),
-                (16, 16)
+                (19, 20)
             );
         }
     }

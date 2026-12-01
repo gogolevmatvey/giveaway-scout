@@ -236,7 +236,7 @@ fn v5_profile_migration_preserves_history_settings_and_read_state_with_zeros_off
 
 struct Fixture(Result<String, &'static str>);
 impl PageFetcher for Fixture {
-    async fn get_text(&self, url: &'static str) -> Result<String, PageFetchError> {
+    async fn get_text(&self, url: &str) -> Result<String, PageFetchError> {
         assert_eq!(url, ZEROS_FEED_URL);
         self.0
             .clone()

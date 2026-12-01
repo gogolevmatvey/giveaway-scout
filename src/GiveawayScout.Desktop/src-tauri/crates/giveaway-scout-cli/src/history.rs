@@ -16,7 +16,13 @@ pub fn read(
     json: bool,
 ) -> Result<(), String> {
     let record = find(database, id)?;
-    crate::output::read_record(writer, &record, json)?;
+    if record.is_hidden_games_for_farm_adult() {
+        let settings = database.settings().map_err(|error| error.to_string())?;
+        let record = crate::output::localized_record(&record, crate::output::russian(&settings));
+        crate::output::read_record(writer, &record, json)?;
+    } else {
+        crate::output::read_record(writer, &record, json)?;
+    }
     database
         .mark_notification_read(id)
         .map_err(|error| error.to_string())?;

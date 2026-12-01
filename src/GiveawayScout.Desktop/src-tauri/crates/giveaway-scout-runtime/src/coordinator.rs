@@ -28,6 +28,7 @@ pub(crate) struct Launch {
     pub token: RunToken,
     pub cancel: Arc<Notify>,
     pub request_slot: Arc<Semaphore>,
+    pub epic_country: Option<String>,
 }
 
 struct Entry {
@@ -44,18 +45,14 @@ struct Entry {
 
 pub(crate) struct Coordinator {
     entries: Vec<Entry>,
+    epic_country: Option<String>,
     ready: bool,
     epoch: u64,
     next_id: u64,
 }
 
 pub(crate) fn enabled(settings: &AppSettings, source: GiveawaySource) -> bool {
-    match source {
-        GiveawaySource::FreeSteamKeys => settings.free_steam_keys_enabled,
-        GiveawaySource::GiveeClub => settings.givee_club_enabled,
-        GiveawaySource::GamesForFarm => settings.games_for_farm_enabled,
-        GiveawaySource::Zeros => settings.zeros_enabled,
-    }
+    settings.allows_source(source)
 }
 
 pub(crate) fn priority(source: GiveawaySource) -> usize {
@@ -64,6 +61,9 @@ pub(crate) fn priority(source: GiveawaySource) -> usize {
         GiveawaySource::GiveeClub => 1,
         GiveawaySource::GamesForFarm => 2,
         GiveawaySource::Zeros => 3,
+        GiveawaySource::GamerPower => 4,
+        GiveawaySource::EpicGamesStore => 5,
+        GiveawaySource::SteamDb => 6,
     }
 }
 
@@ -131,6 +131,7 @@ impl Coordinator {
             .collect();
         let mut result = Self {
             entries,
+            epic_country: settings.epic_games_country.clone(),
             ready,
             epoch: 0,
             next_id: 0,
@@ -152,18 +153,25 @@ impl Coordinator {
         now: Instant,
     ) -> bool {
         let became_ready = ready && !self.ready;
+        let epic_region_changed = self.epic_country != settings.epic_games_country;
         let mut changed = false;
         for entry in &mut self.entries {
             let interval = Self::interval(settings, entry.status.source);
             let interval_changed = interval != entry.interval;
             let source_enabled = enabled(settings, entry.status.source);
+            let region_changed =
+                entry.status.source == GiveawaySource::EpicGamesStore && epic_region_changed;
             if !source_enabled && entry.enabled {
                 Self::cancel(entry);
                 entry.status.phase = SourcePhase::Disabled;
                 entry.due = None;
                 entry.status.next_check_at_utc = None;
                 changed = true;
-            } else if source_enabled && !entry.enabled {
+            } else if source_enabled && (!entry.enabled || region_changed) {
+                if region_changed {
+                    Self::cancel(entry);
+                    entry.status = SourceStatus::new(entry.status.source);
+                }
                 entry.status.phase = SourcePhase::Waiting;
                 entry.due = ready.then_some(now);
                 // Re-enabling always requests a fresh immediate check, even if
@@ -188,6 +196,7 @@ impl Coordinator {
             entry.enabled = source_enabled;
             entry.interval = interval;
         }
+        self.epic_country.clone_from(&settings.epic_games_country);
         self.ready = ready;
         changed
     }
@@ -238,6 +247,11 @@ impl Coordinator {
                 token,
                 cancel,
                 request_slot: entry.request_slot.clone(),
+                epic_country: if token.source == GiveawaySource::EpicGamesStore {
+                    self.epic_country.clone()
+                } else {
+                    None
+                },
             });
         }
         (report, launches)
@@ -380,6 +394,26 @@ mod tests {
         assert!(!coordinator.finish(current, None, 1, 0, now));
     }
     #[test]
+    fn changing_the_epic_region_replaces_only_the_epic_request() {
+        let now = Instant::now();
+        let mut settings = settings();
+        settings.epic_games_store_enabled = true;
+        settings.epic_games_country = Some("US".into());
+        let mut coordinator = Coordinator::new(&settings, vec![], true, now);
+        let (_, launches) = coordinator.start(false, now);
+        let epic = launches.iter().find(|run| run.token.source == GiveawaySource::EpicGamesStore).unwrap();
+        let other = launches[0].token;
+        assert_eq!(epic.epic_country.as_deref(), Some("US"));
+        settings.epic_games_country = Some("RU".into());
+        assert!(coordinator.reconfigure(&settings, true, now));
+        assert!(!coordinator.accepts(epic.token));
+        assert!(coordinator.accepts(other));
+        let (report, new_requests) = coordinator.start(false, now);
+        assert_eq!(report.started_sources, [GiveawaySource::EpicGamesStore]);
+        assert_eq!(new_requests[0].epic_country.as_deref(), Some("RU"));
+    }
+
+    #[test]
     fn sources_use_their_own_intervals_after_completion() {
         let now = Instant::now();
         let mut settings = settings();
@@ -404,6 +438,25 @@ mod tests {
         let (report, _) = coordinator.start(false, now + Duration::from_secs(90 * 60));
         assert_eq!(report.started_sources, vec![GiveawaySource::GiveeClub]);
     }
+    #[test]
+    fn changing_display_order_preserves_source_status_and_deadlines() {
+        let now = Instant::now();
+        let mut settings = settings();
+        settings.source_check_intervals.free_steam_keys = 5;
+        let mut coordinator = Coordinator::new(&settings, vec![], true, now);
+        let (_, launches) = coordinator.start(false, now);
+        for launch in launches {
+            assert!(coordinator.finish(launch.token, None, 0, 0, now));
+        }
+        let previous_deadline = coordinator.next_deadline();
+        let previous_states = coordinator.states();
+
+        settings.source_display_order = Some(vec![GiveawaySource::Zeros]);
+        assert!(!coordinator.reconfigure(&settings, true, now + Duration::from_secs(1)));
+        assert_eq!(coordinator.next_deadline(), previous_deadline);
+        assert_eq!(coordinator.states(), previous_states);
+    }
+
     #[test]
     fn changing_one_interval_preserves_other_source_deadlines() {
         let now = Instant::now();
@@ -509,7 +562,7 @@ mod tests {
             coordinator
                 .entries
                 .iter()
-                .all(|entry| entry.due == Some(now))
+                .all(|entry| entry.due == entry.enabled.then_some(now))
         );
         assert_eq!(
             coordinator
@@ -526,7 +579,7 @@ mod tests {
             coordinator
                 .entries
                 .iter()
-                .all(|entry| entry.due == Some(cleared_at))
+                .all(|entry| entry.due == entry.enabled.then_some(cleared_at))
         );
         assert_eq!(
             coordinator

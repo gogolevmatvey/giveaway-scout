@@ -22,6 +22,18 @@ fn item(source: GiveawaySource, id: u32) -> GiveawayItem {
             id.to_string(),
             format!("https://www.freesteamkeys.com/giveaway-{id}/"),
         ),
+        GiveawaySource::GamerPower => (
+            id.to_string(),
+            format!("https://www.gamerpower.com/open/fixture-{id}-giveaway"),
+        ),
+        GiveawaySource::EpicGamesStore => (
+            format!("fixture:offer:{id}"),
+            format!("https://store.epicgames.com/p/fixture-{id}"),
+        ),
+        GiveawaySource::SteamDb => (
+            format!("{id}:{id}"),
+            format!("https://store.steampowered.com/app/{id}/"),
+        ),
     };
     GiveawayItem {
         source,
@@ -45,9 +57,7 @@ fn downgrade_to_global_only_v4(path: &std::path::Path) {
          DROP TABLE redirect_cache;
          DROP TABLE source_status;
          DROP TABLE source_initial_policy;
-         DELETE FROM app_metadata WHERE key IN (
-           'tracking_initialized:giveeClub', 'tracking_initialized:gamesForFarm',
-           'tracking_initialized:zeros', 'tracking_initialized:freeSteamKeys');",
+         DELETE FROM app_metadata WHERE key GLOB 'tracking_initialized:*';",
         )
         .unwrap();
 }
@@ -63,6 +73,10 @@ fn first_check_of_each_source_is_independent_and_later_new_games_notify_once() {
             let mut database = Database::open_in_memory().unwrap();
             let mut settings = database.settings().unwrap();
             settings.zeros_enabled = true;
+            settings.gamer_power_enabled = true;
+            settings.epic_games_store_enabled = true;
+            settings.epic_games_country = Some("US".into());
+            settings.steam_db_enabled = true;
             settings.initial_sync_mode = Some(mode);
             database.update_settings(&settings).unwrap();
             let first_item = item(first, 1);
@@ -408,6 +422,10 @@ fn failed_new_source_does_not_gain_a_baseline_or_block_new_items_from_a_known_so
         let mut database = Database::open_in_memory().unwrap();
         let mut settings = database.settings().unwrap();
         settings.zeros_enabled = true;
+        settings.gamer_power_enabled = true;
+        settings.epic_games_store_enabled = true;
+        settings.epic_games_country = Some("US".into());
+        settings.steam_db_enabled = true;
         database.update_settings(&settings).unwrap();
         database
             .process_discovered_items(&[item(known, 1)], &[known])

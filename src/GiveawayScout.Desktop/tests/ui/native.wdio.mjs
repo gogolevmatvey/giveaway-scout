@@ -1,25 +1,27 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { before, after, afterEach, test } from 'node:test';
+import { promisify } from 'node:util';
 import { repository } from '../../scripts/windows-ui-toolchain.mjs';
 import { createProfile, launchApp, readEvents, setScenario, waitUntil, preserveProfile, verifiedArtifact, armAttentionRace } from './native-app.mjs';
 import { historyViewport, settledHistoryViewport, scrollHistory, walkHistory, historyAnchor } from './history-ui.mjs';
 
 const report = process.env.GIVEAWAY_SCOUT_UI_REPORT;
+const dotnet = process.env.GIVEAWAY_SCOUT_DOTNET ?? path.join(process.env.ProgramFiles,'dotnet/dotnet.exe');
 if(!report) throw new Error('Run pnpm test:ui:native, not the test file directly');
 let root;
 let app;
-const snapshot = () => app.browser.execute(() => window.__TAURI_INTERNALS__.invoke('get_storage_snapshot'));
-const loggingSnapshot = () => app.browser.execute(() => window.__TAURI_INTERNALS__.invoke('get_logging_state'));
+const snapshot = (target = app) => target.browser.execute(() => window.__TAURI_INTERNALS__.invoke('get_storage_snapshot'));
+const loggingSnapshot = target => target.browser.execute(() => window.__TAURI_INTERNALS__.invoke('get_logging_state'));
 const normalPath = value => path.normalize(value.replace(/^\\\\\?\\/,'')).replace(/[\\/]+$/,'').toLowerCase();
 const samePath = (actual, expected) => assert.equal(normalPath(actual),normalPath(expected));
 const logNames = async directory => (await fs.readdir(directory)).filter(name => /^Giveaway Scout(?:\.\d+)?\.log$/.test(name)).sort();
-async function flaui(mode, action, trigger) {
+async function flaui(target, profileRoot, evidence, mode, action, trigger) {
   const dll=path.join(repository,'tests/GiveawayScout.WindowsUi/bin/Debug/net10.0-windows/GiveawayScout.WindowsUi.dll');
-  const child=spawn(path.join(process.env.ProgramFiles,'dotnet/dotnet.exe'),[dll,mode,String(app.child.pid),action,root],{stdio:['ignore','pipe','pipe'],windowsHide:true,timeout:25_000});
+  const child=spawn(dotnet,[dll,mode,String(target.child.pid),action,profileRoot],{stdio:['ignore','pipe','pipe'],windowsHide:true,timeout:25_000});
   let output='';child.stdout.on('data',chunk=>output+=chunk);child.stderr.on('data',chunk=>output+=chunk);
   const exited=once(child,'exit');
   // Register rejection handling immediately while waiting for the ready signal.
@@ -35,15 +37,20 @@ async function flaui(mode, action, trigger) {
     const [code]=await exited;
     assert.equal(code,0,output);
   } finally {
-    await fs.appendFile(path.join(report,'flaui-logging.txt'),output);
+    await fs.appendFile(path.join(evidence,'flaui-logging.txt'),output);
     if(child.exitCode===null && child.signalCode===null) {child.kill();await exited.catch(()=>{});}
   }
 }
-async function openDiagnostics() {
-  await app.browser.$('.header-button').click();
-  await selectSettingsSection(app.browser,'diagnostics');
-  await app.browser.$('.logging-settings').scrollIntoView({block:'center'});
-  await openTechnicalDetails(app.browser);
+async function openDiagnostics(browser) {
+  await browser.$('.header-button').click();
+  await selectSettingsSection(browser,'diagnostics');
+  await browser.$('.logging-settings').scrollIntoView({block:'center'});
+  await openTechnicalDetails(browser);
+}
+async function captureLoggingFailure(target, evidence) {
+  await target.browser.saveScreenshot(path.join(evidence,'failure.png')).catch(()=>{});
+  const logging=await loggingSnapshot(target).catch(error=>({error:error.message}));
+  await fs.writeFile(path.join(evidence,'failure-logging.json'),JSON.stringify(logging,null,2)+'\n');
 }
 async function selectSettingsSection(browser, section) {
   const tab=browser.$(`[data-settings-section="${section}"]`);
@@ -59,11 +66,11 @@ async function openTechnicalDetails(browser) {
     await details.$('summary').click();
   }
 }
-async function saveSettings() {
-  const save=app.browser.$('.dialog-actions .primary-button');
+async function saveSettings(browser = app.browser) {
+  const save=browser.$('.settings-footer .dialog-actions .primary-button');
   if(await save.isEnabled()) await save.click();
-  else await app.browser.$('.dialog-actions .secondary-button').click();
-  await app.browser.$('[role="dialog"]').waitForExist({reverse:true});
+  else await browser.$('.settings-footer .dialog-actions .secondary-button').click();
+  await browser.$('[role="dialog"]').waitForExist({reverse:true});
 }
 async function clickCardArea(browser, selector, bottom = false) {
   const point=await browser.execute(({selector,bottom})=>{
@@ -76,12 +83,19 @@ async function clickCardArea(browser, selector, bottom = false) {
   ]}]);
   await browser.releaseActions();
 }
-const check = async () => {
-  await app.browser.$('.source-actions .primary-button').waitForEnabled();
-  const before=(await snapshot()).monitor.lastStartedAtUtc;
-  await app.browser.$('.source-actions .primary-button').click();
-  await waitUntil(async () => {const state=await snapshot();return !state.monitor.isChecking && state.monitor.lastStartedAtUtc!==before;},'new check complete');
-  await app.browser.$('.source-actions .primary-button').waitForEnabled();
+async function setClientSize(browser,width,height) {
+  const rect=await browser.getWindowRect();
+  const inner=await browser.execute(()=>({width:innerWidth,height:innerHeight}));
+  await browser.setWindowRect(rect.x,rect.y,width+rect.width-inner.width,height+rect.height-inner.height);
+  await waitUntil(()=>browser.execute(({width,height})=>innerWidth===width&&innerHeight===height,{width,height}),`${width} × ${height} client area`);
+}
+const check = async (target = app) => {
+  const button=target.browser.$('.source-actions .primary-button');
+  await button.waitForEnabled();
+  const before=(await snapshot(target)).monitor.lastStartedAtUtc;
+  await button.click();
+  await waitUntil(async () => {const state=await snapshot(target);return !state.monitor.isChecking && state.monitor.lastStartedAtUtc!==before;},'new check complete');
+  await button.waitForEnabled();
 };
 before(async () => {root=await createProfile();app=await launchApp(root);},{timeout:60_000});
 afterEach(async context => {
@@ -126,17 +140,21 @@ test('real Rust and SQLite: baseline, new giveaway, no duplicate, settings and h
     return {scrolling:list.scrollHeight>list.clientHeight,rightGap:bounds.right-parseFloat(getComputedStyle(list).borderRightWidth)-entry.right,
       rightPixelIsRow:row.contains(document.elementFromPoint(entry.right-2,entry.top+entry.height/2))};
   });
-  assert.equal(sourceEdge.scrolling,false,JSON.stringify(sourceEdge));
-  assert.ok(Math.abs(sourceEdge.rightGap)<=1,JSON.stringify(sourceEdge));
+  if(!sourceEdge.scrolling) assert.ok(Math.abs(sourceEdge.rightGap)<=1,JSON.stringify(sourceEdge));
   assert.equal(sourceEdge.rightPixelIsRow,true,JSON.stringify(sourceEdge));
   await app.browser.saveScreenshot(path.join(report,'startup-compact.png'));
-  assert.deepEqual((await snapshot()).settings.sourceCheckIntervals,{freeSteamKeys:60,giveeClub:60,gamesForFarm:60,zeros:60});
+  const initialSettings=(await snapshot()).settings;
+  assert.deepEqual(initialSettings.sourceCheckIntervals,{freeSteamKeys:60,giveeClub:60,gamesForFarm:60,zeros:60,gamerPower:60,epicGamesStore:60,steamDb:60});
+  assert.equal(initialSettings.gamerPowerEnabled,false);
+  assert.equal(initialSettings.epicGamesStoreEnabled,false);
+  assert.equal(initialSettings.epicGamesCountry,null);
+  assert.equal(initialSettings.steamDbEnabled,false);
   assert.equal((await snapshot()).counts.trackedGiveaways,2);
   assert.equal((await snapshot()).counts.notificationHistory,0);
   assert.equal((await readEvents(root)).filter(e=>e.kind==='notification').length,0);
 
   await app.browser.$('.header-button').click();
-  const expectedIntervals={freeSteamKeys:15,giveeClub:120,gamesForFarm:45,zeros:90};
+  const expectedIntervals={freeSteamKeys:15,giveeClub:120,gamesForFarm:45,zeros:90,gamerPower:35,epicGamesStore:50,steamDb:75};
   for(const [source, minutes] of Object.entries(expectedIntervals)) {
     await app.browser.$('#check-interval-'+source).setValue(String(minutes));
   }
@@ -187,7 +205,7 @@ test('source failure is visible, preserves data and recovers',async () => {
   await waitUntil(async () => (await app.browser.$('[data-source="giveeClub"] .source-phase').getText()).includes('Error'),'localized source error shown in UI');
   const details=app.browser.$('[data-source="giveeClub"] .source-details');
   await details.$('summary').click();
-  assert.equal(await details.$('.setting-error').getText(),'Could not connect to the source.');
+  assert.equal(await details.$('.setting-error').getText(),'Connection to the source failed.');
   assert.equal(await details.$$('p').length,1);
   assert.equal(await app.browser.execute(()=>document.body.textContent.includes('UI_TEST_SOURCE_UNAVAILABLE')),false);
   assert.equal((await app.browser.$('.status-panel').getText()).includes('UI_TEST_SOURCE_UNAVAILABLE'),false);
@@ -304,9 +322,16 @@ test('native settings footer stays visible; dirty draft is protected and localiz
       await app.browser.$('.dialog-actions .primary-button').click();await app.browser.$('[role="dialog"]').waitForExist({reverse:true});
       await app.browser.$('.header-button').click();
     }
-    for(const [width,height] of [[1100,740],[760,600]]) {
+    await waitUntil(()=>app.browser.execute(expected=>document.documentElement.lang===expected,language),'settings screenshot language '+language);
+    for(const [width,height] of [[1100,740],[960,600],[760,600]]) {
       await app.browser.setWindowRect(originalRect.x,originalRect.y,width+chromeWidth,height+chromeHeight);
       await waitUntil(async()=>await app.browser.execute(size=>innerWidth===size.width&&innerHeight===size.height,{width,height}),'exact settings control client size '+width+'x'+height);
+      if(width===960) {
+        for(const section of ['notifications','application','network','diagnostics','updatesData']) {
+          await selectSettingsSection(app.browser,section);
+          await app.browser.saveScreenshot(path.join(controlsReport,language+'-960x600-'+section+'-clean.png'));
+        }
+      }
       await selectSettingsSection(app.browser,'sources');
       await app.browser.saveScreenshot(path.join(controlsReport,language+'-'+width+'x'+height+'-sources-clean.png'));
       const zeros=app.browser.$('#source-enabled-zeros');
@@ -432,7 +457,7 @@ test('independent startup/close settings persist through Rust, SQLite and restar
 
 test('FlaUI invokes Settings and Close settings in this test process only',async () => {
   const dll=path.join(repository,'tests/GiveawayScout.WindowsUi/bin/Debug/net10.0-windows/GiveawayScout.WindowsUi.dll');
-  const child=spawn(path.join(process.env.ProgramFiles,'dotnet/dotnet.exe'),[dll,'--test-pid',String(app.child.pid)],{stdio:['ignore','pipe','pipe'],windowsHide:true,timeout:20_000});
+  const child=spawn(dotnet,[dll,'--test-pid',String(app.child.pid)],{stdio:['ignore','pipe','pipe'],windowsHide:true,timeout:20_000});
   let output='';child.stdout.on('data',chunk=>output+=chunk);child.stderr.on('data',chunk=>output+=chunk);
   const [code]=await once(child,'exit');
   await fs.writeFile(path.join(report,'flaui.txt'),output);
@@ -441,132 +466,166 @@ test('FlaUI invokes Settings and Close settings in this test process only',async
 },{timeout:30_000});
 
 test('native log folder dialog cancels without edits, selects a draft and applies saved policy after restart',async()=>{
-  await waitUntil(async()=>(await snapshot()).monitor.lastSuccessfulCheckUtc!==null,'initial baseline before log settings');
-  const defaultDirectory=path.join(root,'logs');
-  const defaultFile=path.join(defaultDirectory,'Giveaway Scout.log');
-  const customDirectory=path.join(root,'custom-logs');
-  await fs.mkdir(customDirectory);
-  await fs.writeFile(path.join(customDirectory,'notes.txt'),'Foreign file must survive log cleanup.');
-  const before=await snapshot();
-  const initial=await loggingSnapshot();
-  samePath(initial.activeFilePath,defaultFile);
-  assert.equal(initial.maxFileSizeMb,2);
-  assert.equal(initial.fileCount,1);
-  assert.equal(initial.restartRequired,false);
+  const folderRoot=await createProfile();
+  const folderReport=path.join(report,'log-folder');
+  await fs.mkdir(folderReport);
+  let folderApp;
+  try {
+    folderApp=await launchApp(folderRoot);
+    await waitUntil(async()=>(await snapshot(folderApp)).monitor.lastSuccessfulCheckUtc!==null,'initial baseline before log settings');
+    const defaultDirectory=path.join(folderRoot,'logs');
+    const defaultFile=path.join(defaultDirectory,'Giveaway Scout.log');
+    const customDirectory=path.join(folderRoot,'custom-logs');
+    await fs.mkdir(customDirectory);
+    const before=await snapshot(folderApp);
+    const initial=await loggingSnapshot(folderApp);
+    samePath(initial.activeFilePath,defaultFile);
+    assert.equal(initial.maxFileSizeMb,2);
+    assert.equal(initial.fileCount,1);
+    assert.equal(initial.restartRequired,false);
 
-  await openDiagnostics();
-  const draft=()=>app.browser.$('[data-testid="log-directory-draft"]');
-  const originalDraft=await draft().getText();
-  const choose=app.browser.$('[data-testid="choose-log-directory"]');
-  await choose.scrollIntoView({block:'center'});
-  await Promise.all([flaui('--folder-dialog','cancel'),choose.click()]);
-  await choose.waitForEnabled();
-  assert.equal(await draft().getText(),originalDraft);
-  assert.equal((await snapshot()).settings.logDirectory,null);
-  await Promise.all([flaui('--folder-dialog','select'),choose.click()]);
-  await choose.waitForEnabled();
-  samePath(await draft().getText(),customDirectory);
-  assert.match(await app.browser.$('.settings-draft-status').getText(),/unsaved/i);
-  assert.equal((await snapshot()).settings.logDirectory,null);
-  samePath((await loggingSnapshot()).activeFilePath,defaultFile);
-  await app.browser.$('#log-file-size').setValue('1');
-  await app.browser.$('#log-file-count').setValue('3');
-  const open=app.browser.$('[data-testid="open-log-directory"]');
-  await open.scrollIntoView({block:'center'});
-  await flaui('--watch-log-folder','default',()=>open.click());
-  await saveSettings();
-  const saved=await snapshot();
-  samePath(saved.settings.logDirectory,customDirectory);
-  assert.equal(saved.settings.logMaxFileSizeMb,1);
-  assert.equal(saved.settings.logFileCount,3);
-  assert.deepEqual(saved.counts,before.counts);
-  const pending=await loggingSnapshot();
-  assert.equal(pending.restartRequired,true);
-  assert.equal(pending.maxFileSizeMb,2);
-  assert.equal(pending.fileCount,1);
-  samePath(pending.activeFilePath,defaultFile);
-  await app.browser.$('.logging-status').waitForDisplayed();
-  await app.stop();app=null;
-  const oldLog=await fs.readFile(defaultFile);
-  app=await launchApp(root);
-  await waitUntil(async()=>(await snapshot()).monitor.lastSuccessfulCheckUtc!==null,'custom log directory restart');
-  const applied=await loggingSnapshot();
-  samePath(applied.activeFilePath,path.join(customDirectory,'Giveaway Scout.log'));
-  assert.equal(applied.maxFileSizeMb,1);
-  assert.equal(applied.fileCount,3);
-  assert.equal(applied.restartRequired,false);
-  assert.equal(applied.lastError,null);
-  assert.deepEqual(await fs.readFile(defaultFile),oldLog);
-  await fs.access(applied.activeFilePath);
-  await openDiagnostics();
-  await app.browser.$('[data-testid="default-log-directory"]').scrollIntoView({block:'center'});
-  await app.browser.$('[data-testid="default-log-directory"]').click();
-  assert.equal(await draft().getText(),originalDraft);
-  // A different unsaved folder must not affect what Open folder opens.
-  await flaui('--watch-log-folder','custom',()=>app.browser.$('[data-testid="open-log-directory"]').click());
-  await app.browser.keys('Escape');
-  await app.browser.$('.settings-close-prompt').waitForDisplayed();
-  await app.browser.$('button=Discard changes').click();
-  await app.browser.$('[role="dialog"]').waitForExist({reverse:true});
-  samePath((await snapshot()).settings.logDirectory,customDirectory);
-  await fs.writeFile(path.join(report,'native-logging-state.json'),JSON.stringify({initial,pending,applied},null,2)+'\n');
+    await openDiagnostics(folderApp.browser);
+    const draft=()=>folderApp.browser.$('[data-testid="log-directory-draft"]');
+    const originalDraft=await draft().getText();
+    const choose=folderApp.browser.$('[data-testid="choose-log-directory"]');
+    await choose.scrollIntoView({block:'center'});
+    await Promise.all([flaui(folderApp,folderRoot,folderReport,'--folder-dialog','cancel'),choose.click()]);
+    await choose.waitForEnabled();
+    assert.equal(await draft().getText(),originalDraft);
+    assert.equal((await snapshot(folderApp)).settings.logDirectory,null);
+    await Promise.all([flaui(folderApp,folderRoot,folderReport,'--folder-dialog','select'),choose.click()]);
+    await choose.waitForEnabled();
+    samePath(await draft().getText(),customDirectory);
+    assert.match(await folderApp.browser.$('.settings-draft-status').getText(),/unsaved/i);
+    assert.equal((await snapshot(folderApp)).settings.logDirectory,null);
+    samePath((await loggingSnapshot(folderApp)).activeFilePath,defaultFile);
+    await folderApp.browser.$('#log-file-size').setValue('1');
+    await folderApp.browser.$('#log-file-count').setValue('3');
+    const open=folderApp.browser.$('[data-testid="open-log-directory"]');
+    await open.scrollIntoView({block:'center'});
+    await flaui(folderApp,folderRoot,folderReport,'--watch-log-folder','default',()=>open.click());
+    await saveSettings(folderApp.browser);
+    const saved=await snapshot(folderApp);
+    samePath(saved.settings.logDirectory,customDirectory);
+    assert.equal(saved.settings.logMaxFileSizeMb,1);
+    assert.equal(saved.settings.logFileCount,3);
+    assert.deepEqual(saved.counts,before.counts);
+    const pending=await loggingSnapshot(folderApp);
+    assert.equal(pending.restartRequired,true);
+    assert.equal(pending.maxFileSizeMb,2);
+    assert.equal(pending.fileCount,1);
+    samePath(pending.activeFilePath,defaultFile);
+    await folderApp.browser.$('.logging-status').waitForDisplayed();
+    await folderApp.stop();folderApp=null;
+    const oldLog=await fs.readFile(defaultFile);
+    folderApp=await launchApp(folderRoot);
+    await waitUntil(async()=>(await snapshot(folderApp)).monitor.lastSuccessfulCheckUtc!==null,'custom log directory restart');
+    const applied=await loggingSnapshot(folderApp);
+    samePath(applied.activeFilePath,path.join(customDirectory,'Giveaway Scout.log'));
+    assert.equal(applied.maxFileSizeMb,1);
+    assert.equal(applied.fileCount,3);
+    assert.equal(applied.restartRequired,false);
+    assert.equal(applied.lastError,null);
+    assert.deepEqual(await fs.readFile(defaultFile),oldLog);
+    await fs.access(applied.activeFilePath);
+    await openDiagnostics(folderApp.browser);
+    await folderApp.browser.$('[data-testid="default-log-directory"]').scrollIntoView({block:'center'});
+    await folderApp.browser.$('[data-testid="default-log-directory"]').click();
+    assert.equal(await draft().getText(),originalDraft);
+    // A different unsaved folder must not affect what Open folder opens.
+    await flaui(folderApp,folderRoot,folderReport,'--watch-log-folder','custom',()=>folderApp.browser.$('[data-testid="open-log-directory"]').click());
+    await folderApp.browser.keys('Escape');
+    await folderApp.browser.$('.settings-close-prompt').waitForDisplayed();
+    await folderApp.browser.$('button=Discard changes').click();
+    await folderApp.browser.$('[role="dialog"]').waitForExist({reverse:true});
+    samePath((await snapshot(folderApp)).settings.logDirectory,customDirectory);
+    await fs.writeFile(path.join(folderReport,'native-logging-state.json'),JSON.stringify({initial,pending,applied},null,2)+'\n');
+  } catch(error) {
+    if(folderApp) await captureLoggingFailure(folderApp,folderReport);
+    throw error;
+  } finally {
+    try {if(folderApp) await folderApp.stop();}
+    finally {await preserveProfile(folderRoot,folderReport);}
+  }
 },{timeout:120_000});
 
 test('native Windows log rotation respects total file count and preserves other files and previous folders',async()=>{
-  const directory=path.join(root,'custom-logs');
-  const active=path.join(directory,'Giveaway Scout.log');
-  const foreign=path.join(directory,'Giveaway Scout.backup.log');
-  await fs.writeFile(foreign,'Foreign similarly-named file must remain.');
-  const prefixed=marker=>{
-    const data=Buffer.alloc(999_999,'.');data.write(marker);return data;
-  };
-  for(let cycle=1;cycle<=3;cycle++) {
-    await app.stop();app=null;
-    await fs.writeFile(active,prefixed(`NATIVE_ROTATION_${cycle}\n`));
-    app=await launchApp(root);
-    await waitUntil(async()=>{
-      try {return (await fs.readFile(path.join(directory,'Giveaway Scout.1.log'),'utf8')).startsWith(`NATIVE_ROTATION_${cycle}\n`);}
-      catch(error) {if(error.code==='ENOENT') return false;throw error;}
-    },'startup message rotates a native file at the configured decimal MB limit');
-    const state=await loggingSnapshot();
-    assert.equal(state.fileCount,3);
-    assert.equal(state.lastError,null);
-    assert.ok((await fs.stat(active)).size<1_000_000);
-  }
-  assert.deepEqual(await logNames(directory),['Giveaway Scout.1.log','Giveaway Scout.2.log','Giveaway Scout.log']);
-  assert.ok((await fs.readFile(path.join(directory,'Giveaway Scout.1.log'),'utf8')).startsWith('NATIVE_ROTATION_3\n'));
-  assert.ok((await fs.readFile(path.join(directory,'Giveaway Scout.2.log'),'utf8')).startsWith('NATIVE_ROTATION_2\n'));
-  await openDiagnostics();
-  await app.browser.$('#log-file-count').setValue('1');
-  await saveSettings();
-  assert.equal((await loggingSnapshot()).restartRequired,true);
-  await app.stop();app=null;
-  await fs.writeFile(active,prefixed('NATIVE_SINGLE_FILE\n'));
-  app=await launchApp(root);
-  await waitUntil(async()=>!(await fs.readFile(active,'utf8')).startsWith('NATIVE_SINGLE_FILE\n'),'single-file rotation without an archive');
-  assert.deepEqual(await logNames(directory),['Giveaway Scout.log']);
-  assert.equal((await loggingSnapshot()).fileCount,1);
-  assert.equal((await loggingSnapshot()).restartRequired,false);
-  assert.equal(await fs.readFile(foreign,'utf8'),'Foreign similarly-named file must remain.');
-  assert.equal(await fs.readFile(path.join(directory,'notes.txt'),'utf8'),'Foreign file must survive log cleanup.');
+  const rotationRoot=await createProfile();
+  const rotationReport=path.join(report,'log-rotation');
+  await fs.mkdir(rotationReport);
+  let rotationApp;
+  try {
+    rotationApp=await launchApp(rotationRoot);
+    const directory=path.join(rotationRoot,'custom-logs');
+    const active=path.join(directory,'Giveaway Scout.log');
+    const foreign=path.join(directory,'Giveaway Scout.backup.log');
+    await fs.mkdir(directory);
+    await fs.writeFile(foreign,'Foreign similarly-named file must remain.');
+    await fs.writeFile(path.join(directory,'notes.txt'),'Foreign file must survive log cleanup.');
+    const {settings}=await snapshot(rotationApp);
+    await rotationApp.browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings}), {
+      ...settings,logDirectory:directory,logMaxFileSizeMb:1,logFileCount:3,
+    });
+    const prefixed=marker=>{
+      const data=Buffer.alloc(999_999,'.');data.write(marker);return data;
+    };
+    for(let cycle=1;cycle<=3;cycle++) {
+      await rotationApp.stop();rotationApp=null;
+      await fs.writeFile(active,prefixed(`NATIVE_ROTATION_${cycle}\n`));
+      rotationApp=await launchApp(rotationRoot);
+      const state=await loggingSnapshot(rotationApp);
+      samePath(state.activeFilePath,active);
+      assert.equal(state.maxFileSizeMb,1);
+      assert.equal(state.fileCount,3);
+      assert.equal(state.restartRequired,false);
+      assert.equal(state.lastError,null);
+      await waitUntil(async()=>{
+        try {return (await fs.readFile(path.join(directory,'Giveaway Scout.1.log'),'utf8')).startsWith(`NATIVE_ROTATION_${cycle}\n`);}
+        catch(error) {if(error.code==='ENOENT') return false;throw error;}
+      },'startup message rotates a native file at the configured decimal MB limit');
+      assert.ok((await fs.stat(active)).size<1_000_000);
+    }
+    assert.deepEqual(await logNames(directory),['Giveaway Scout.1.log','Giveaway Scout.2.log','Giveaway Scout.log']);
+    assert.ok((await fs.readFile(path.join(directory,'Giveaway Scout.1.log'),'utf8')).startsWith('NATIVE_ROTATION_3\n'));
+    assert.ok((await fs.readFile(path.join(directory,'Giveaway Scout.2.log'),'utf8')).startsWith('NATIVE_ROTATION_2\n'));
+    await openDiagnostics(rotationApp.browser);
+    await rotationApp.browser.$('#log-file-count').setValue('1');
+    await saveSettings(rotationApp.browser);
+    assert.equal((await loggingSnapshot(rotationApp)).restartRequired,true);
+    await rotationApp.stop();rotationApp=null;
+    await fs.writeFile(active,prefixed('NATIVE_SINGLE_FILE\n'));
+    rotationApp=await launchApp(rotationRoot);
+    await waitUntil(async()=>!(await fs.readFile(active,'utf8')).startsWith('NATIVE_SINGLE_FILE\n'),'single-file rotation without an archive');
+    assert.deepEqual(await logNames(directory),['Giveaway Scout.log']);
+    assert.equal((await loggingSnapshot(rotationApp)).fileCount,1);
+    assert.equal((await loggingSnapshot(rotationApp)).restartRequired,false);
+    assert.equal(await fs.readFile(foreign,'utf8'),'Foreign similarly-named file must remain.');
+    assert.equal(await fs.readFile(path.join(directory,'notes.txt'),'utf8'),'Foreign file must survive log cleanup.');
 
-  await openDiagnostics();
-  await app.browser.$('#log-file-size').setValue('2');
-  await app.browser.$('[data-testid="default-log-directory"]').scrollIntoView({block:'center'});
-  await app.browser.$('[data-testid="default-log-directory"]').click();
-  await saveSettings();
-  await app.stop();app=null;
-  const previousFolderLog=await fs.readFile(active);
-  app=await launchApp(root);
-  await waitUntil(async()=>(await snapshot()).monitor.lastSuccessfulCheckUtc!==null,'standard log folder restored');
-  const restored=await loggingSnapshot();
-  samePath(restored.activeFilePath,path.join(root,'logs','Giveaway Scout.log'));
-  assert.equal(restored.maxFileSizeMb,2);
-  assert.equal(restored.fileCount,1);
-  assert.equal(restored.restartRequired,false);
-  assert.equal((await snapshot()).settings.logDirectory,null);
-  assert.deepEqual(await fs.readFile(active),previousFolderLog);
-  await fs.writeFile(path.join(report,'native-log-rotation.json'),JSON.stringify({files:await logNames(directory),restored},null,2)+'\n');
+    await openDiagnostics(rotationApp.browser);
+    await rotationApp.browser.$('#log-file-size').setValue('2');
+    await rotationApp.browser.$('[data-testid="default-log-directory"]').scrollIntoView({block:'center'});
+    await rotationApp.browser.$('[data-testid="default-log-directory"]').click();
+    await saveSettings(rotationApp.browser);
+    await rotationApp.stop();rotationApp=null;
+    const previousFolderLog=await fs.readFile(active);
+    rotationApp=await launchApp(rotationRoot);
+    await waitUntil(async()=>(await snapshot(rotationApp)).monitor.lastSuccessfulCheckUtc!==null,'standard log folder restored');
+    const restored=await loggingSnapshot(rotationApp);
+    samePath(restored.activeFilePath,path.join(rotationRoot,'logs','Giveaway Scout.log'));
+    assert.equal(restored.maxFileSizeMb,2);
+    assert.equal(restored.fileCount,1);
+    assert.equal(restored.restartRequired,false);
+    assert.equal((await snapshot(rotationApp)).settings.logDirectory,null);
+    assert.deepEqual(await fs.readFile(active),previousFolderLog);
+    await fs.writeFile(path.join(rotationReport,'native-log-rotation.json'),JSON.stringify({files:await logNames(directory),restored},null,2)+'\n');
+  } catch(error) {
+    if(rotationApp) await captureLoggingFailure(rotationApp,rotationReport);
+    throw error;
+  } finally {
+    try {if(rotationApp) await rotationApp.stop();}
+    finally {await preserveProfile(rotationRoot,rotationReport);}
+  }
 },{timeout:180_000});
 
 test('independent source batches preserve page order, reverse notification order and older history across restart',async()=>{
@@ -717,6 +776,392 @@ test('FreeSteamKeys uses the API parser, persists its toggle, reports failures a
   }
 },{timeout:150_000});
 
+test('GamerPower starts disabled and displays provider attribution at 960 px',async()=>{
+  const gamerPowerRoot=await createProfile();
+  const gamerPowerReport=path.join(report,'gamerpower-source');
+  await fs.mkdir(gamerPowerReport);
+  let gamerPowerApp;
+  const invoke=(command,args={})=>gamerPowerApp.browser.execute(({command,args})=>window.__TAURI_INTERNALS__.invoke(command,args),{command,args});
+  const state=()=>invoke('get_storage_snapshot');
+  const statusOf=snapshot=>snapshot.monitor.sourceStates.find(item=>item.source==='gamerPower');
+  async function checkGamerPower() {
+    const previous=statusOf(await state());
+    const started=await invoke('check_now');
+    assert.deepEqual([...started.startedSources,...started.alreadyRunningSources],['gamerPower']);
+    await waitUntil(async()=>{
+      const current=await state();
+      const status=statusOf(current);
+      return !current.monitor.isChecking&&status?.phase==='ok'&&status.lastCompletedAtUtc!==previous?.lastCompletedAtUtc;
+    },'GamerPower feed checked successfully');
+  }
+  try {
+    gamerPowerApp=await launchApp(gamerPowerRoot);
+    const browser=gamerPowerApp.browser;
+    await waitUntil(async()=>{const current=await state();return !current.monitor.isChecking&&current.monitor.lastSuccessfulCheckUtc!==null;},'GamerPower profile initial baseline');
+    const before=(await state()).settings;
+    const row=browser.$('[data-source="gamerPower"] .source-row');
+    assert.equal(before.gamerPowerEnabled,false);
+    assert.equal(before.sourceCheckIntervals.gamerPower,60);
+    assert.equal(await row.getAttribute('aria-checked'),'false');
+    const rect=await browser.getWindowRect();
+    const inner=await browser.execute(()=>({width:innerWidth,height:innerHeight}));
+    const chromeWidth=rect.width-inner.width;
+    const chromeHeight=rect.height-inner.height;
+
+    await invoke('update_settings',{settings:{...before,freeSteamKeysEnabled:false,giveeClubEnabled:false,gamesForFarmEnabled:false,zerosEnabled:false,gamerPowerEnabled:true}});
+    await checkGamerPower();
+    assert.equal((await state()).counts.notificationHistory,0);
+    await setScenario(gamerPowerRoot,'gamerPowerGiveaways');
+    await checkGamerPower();
+    const records=await invoke('get_notification_history');
+    assert.equal(records.length,2);
+    assert.ok(records.every(record=>record.source==='gamerPower'&&record.detectedSources.includes('gamerPower')));
+    assert.ok(records.every(record=>new URL(record.url).hostname==='www.gamerpower.com'));
+    await waitUntil(()=>browser.execute(()=>document.querySelectorAll('.history-item').length===2),'two GamerPower cards displayed');
+    const historyDetails=await browser.execute(()=>Object.fromEntries([...document.querySelectorAll('.history-item')].map(row=>[
+      row.querySelector('strong').textContent,row.querySelector('small').textContent,
+    ])));
+    assert.deepEqual(historyDetails,{
+      'GamerPower fixture game':'Steam · GamerPower · Giveaway',
+      'GamerPower Epic fixture':'Epic Games · GamerPower · Giveaway',
+    });
+    await checkGamerPower();
+    assert.equal((await invoke('get_notification_history')).length,2);
+    for(const [width,height] of [[1100,740],[960,600]]) {
+      await browser.setWindowRect(rect.x,rect.y,width+chromeWidth,height+chromeHeight);
+      await waitUntil(()=>browser.execute(({width,height})=>innerWidth===width&&innerHeight===height,{width,height}),`${width} × ${height} client area`);
+      await row.scrollIntoView({block:'nearest'});
+      await waitUntil(()=>browser.execute(()=>document.querySelector('[data-source="gamerPower"] .source-row')?.getAttribute('aria-checked')==='true'),'GamerPower row enabled');
+      await browser.saveScreenshot(path.join(gamerPowerReport,`en-${width}x${height}-history.png`));
+      await browser.$('.header-button').click();
+      await waitUntil(()=>browser.execute(()=>{
+        const interval=document.querySelector('#settings-panel-sources:not([hidden]) [data-source-setting="gamerPower"] #check-interval-gamerPower');
+        return interval instanceof HTMLInputElement&&interval.getClientRects().length>0&&!interval.disabled;
+      }),`GamerPower settings ready at ${width} px`);
+      const settings=await browser.execute(()=>{
+        const source=document.querySelector('#settings-panel-sources:not([hidden]) [data-source-setting="gamerPower"]');
+        source.scrollIntoView({block:'end'});
+        const credit=source.querySelector('a');
+        const bounds=credit?.getBoundingClientRect();
+        const viewport=document.querySelector('.settings-content').getBoundingClientRect();
+        return {href:credit?.href,text:credit?.textContent.trim(),target:credit?.target,
+          interval:source.querySelector('#check-interval-gamerPower')?.value,
+          checked:source.querySelector('#source-enabled-gamerPower')?.checked,
+          visible:bounds&&bounds.top>=viewport.top-1&&bounds.bottom<=viewport.bottom+1};
+      });
+      assert.equal(settings.interval,'60');
+      assert.equal(settings.checked,true);
+      assert.equal(settings.href,'https://www.gamerpower.com/');
+      assert.match(settings.text,/GamerPower\.com/);
+      assert.equal(settings.target,'_blank');
+      assert.equal(settings.visible,true,JSON.stringify(settings));
+      await browser.saveScreenshot(path.join(gamerPowerReport,`en-${width}x${height}-source-settings.png`));
+      if(width===960) {
+        await browser.execute(()=>{
+          const interval=document.querySelector('#settings-panel-sources:not([hidden]) [data-source-setting="gamerPower"] #check-interval-gamerPower');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(interval,'65');
+          interval.dispatchEvent(new Event('input',{bubbles:true}));
+        });
+        await waitUntil(()=>browser.execute(()=>{
+          const interval=document.querySelector('#settings-panel-sources:not([hidden]) #check-interval-gamerPower');
+          const save=document.querySelector('.settings-dialog .dialog-actions button.primary-button');
+          return interval?.value==='65'&&save instanceof HTMLButtonElement&&!save.disabled;
+        }),'GamerPower interval edit is ready to save');
+        await browser.execute(()=>document.querySelector('.settings-dialog .dialog-actions button.primary-button').click());
+      } else {
+        await browser.execute(()=>document.querySelector('.settings-dialog .dialog-actions button.secondary-button').click());
+      }
+      await waitUntil(()=>browser.execute(()=>document.querySelector('.settings-dialog')===null),'GamerPower settings closed');
+    }
+    const saved=(await state()).settings;
+    assert.deepEqual(saved.sourceCheckIntervals,{...before.sourceCheckIntervals,gamerPower:65});
+  } catch(error) {
+    if(gamerPowerApp) await gamerPowerApp.browser.saveScreenshot(path.join(gamerPowerReport,'failure.png')).catch(()=>{});
+    throw error;
+  } finally {
+    try {if(gamerPowerApp) await gamerPowerApp.stop();}
+    finally {await preserveProfile(gamerPowerRoot,gamerPowerReport);}
+  }
+},{timeout:120_000});
+
+test('Epic Games Store and SteamDB load verified offers',async()=>{
+  const offersRoot=await createProfile();
+  const offersReport=path.join(report,'epic-steam-sources');
+  await fs.mkdir(offersReport);
+  let offersApp;
+  const invoke=(command,args={})=>offersApp.browser.execute(({command,args})=>window.__TAURI_INTERNALS__.invoke(command,args),{command,args});
+  const state=()=>invoke('get_storage_snapshot');
+  const click=selector=>offersApp.browser.execute(selector=>document.querySelector(selector)?.click(),selector);
+  const sourceIds=['epicGamesStore','steamDb'];
+  async function checkScenario(scenario) {
+    await setScenario(offersRoot,scenario);
+    const before=(await state()).monitor.sourceStates;
+    const result=await invoke('check_now');
+    assert.deepEqual(new Set([...result.startedSources,...result.alreadyRunningSources]),new Set(sourceIds));
+    await waitUntil(async()=>{
+      const current=(await state()).monitor;
+      return !current.isChecking&&sourceIds.every(source=>current.sourceStates.some(item=>item.source===source&&item.phase==='ok'&&item.lastCompletedAtUtc!==before.find(previous=>previous.source===source)?.lastCompletedAtUtc));
+    },`both store sources checked successfully in ${scenario}`);
+  }
+  try {
+    offersApp=await launchApp(offersRoot);
+    const browser=offersApp.browser;
+    await waitUntil(async()=>{const current=await state();return !current.monitor.isChecking&&current.monitor.lastSuccessfulCheckUtc!==null;},'store sources profile initial baseline');
+    const before=(await state()).settings;
+    assert.equal(before.epicGamesStoreEnabled,false);
+    assert.equal(before.epicGamesCountry,null);
+    assert.equal(before.steamDbEnabled,false);
+    await invoke('update_settings',{settings:{...before,freeSteamKeysEnabled:false,giveeClubEnabled:false,gamesForFarmEnabled:false,zerosEnabled:false,gamerPowerEnabled:false}});
+
+    await click('[data-source="epicGamesStore"] .source-row');
+    await waitUntil(()=>browser.execute(()=>document.activeElement?.id==='epic-games-country'),'required country receives focus from Epic toggle');
+    await click('#source-enabled-epicGamesStore');
+    await waitUntil(()=>browser.execute(()=>document.querySelector('#epic-games-country')?.getAttribute('aria-invalid')==='true'&&document.querySelector('.settings-dialog .primary-button')?.disabled),'missing country prevents save');
+    await click('#epic-games-country');
+    await waitUntil(()=>browser.execute(()=>document.querySelector('[role="option"][data-value="US"]')!==null),'country options displayed');
+    await click('[role="option"][data-value="US"]');
+    await click('#source-enabled-steamDb');
+    await waitUntil(()=>browser.execute(()=>{
+      const save=document.querySelector('.settings-dialog .primary-button');
+      return save&&!save.disabled&&document.querySelector('#epic-games-country')?.dataset.value==='US'&&document.querySelector('#source-enabled-steamDb')?.checked;
+    }),'store settings ready to save');
+    await click('.settings-dialog .primary-button');
+    await waitUntil(()=>browser.execute(()=>document.querySelector('.settings-dialog')===null),'store settings saved');
+    const saved=(await state()).settings;
+    assert.equal(saved.epicGamesStoreEnabled,true);
+    assert.equal(saved.epicGamesCountry,'US');
+    assert.equal(saved.steamDbEnabled,true);
+    assert.equal(saved.sourceCheckIntervals.epicGamesStore,60);
+    assert.equal(saved.sourceCheckIntervals.steamDb,60);
+
+    await checkScenario('baseline');
+    assert.equal((await state()).counts.notificationHistory,0);
+    await checkScenario('epicGamesStoreGiveaways');
+    await checkScenario('steamDbGiveaways');
+    const records=await invoke('get_notification_history');
+    assert.equal(records.length,2);
+    const epic=records.find(record=>record.title==='Bread and Fred');
+    const steam=records.find(record=>record.title==='Hexologic');
+    assert.equal(epic?.store,'epicGames');
+    assert.equal(epic?.url,'https://store.epicgames.com/p/bread-and-fred-1db362');
+    assert.ok(epic?.detectedSources.includes('epicGamesStore'));
+    assert.ok(Date.parse(epic.expiresAtUtc)>Date.now());
+    assert.equal(steam?.store,'steam');
+    assert.equal(steam?.url,'https://store.steampowered.com/app/785890/');
+    assert.ok(steam?.detectedSources.includes('steamDb'));
+    await waitUntil(()=>browser.execute(()=>[...document.querySelectorAll('.history-item')].some(row=>row.querySelector('strong')?.textContent==='Bread and Fred'&&row.querySelector('.history-expiry')?.textContent.startsWith('Until '))),'Epic history shows localized deadline');
+    await checkScenario('steamDbGiveaways');
+    assert.equal((await state()).counts.notificationHistory,2);
+
+    for(const [width,height] of [[1100,740],[960,600]]) {
+      await setClientSize(browser,width,height);
+      await browser.execute(()=>document.querySelector('[data-source="steamDb"]').scrollIntoView({block:'end'}));
+      await browser.saveScreenshot(path.join(offersReport,`en-${width}x${height}-history.png`));
+      await click('.header-button');
+      await waitUntil(()=>browser.execute(()=>document.querySelector('#settings-panel-sources:not([hidden]) #epic-games-country')?.dataset.value==='US'),'stored Epic country visible');
+      await browser.execute(()=>document.querySelector('[data-source-setting="steamDb"]').scrollIntoView({block:'end'}));
+      await browser.saveScreenshot(path.join(offersReport,`en-${width}x${height}-source-settings.png`));
+      await click('.settings-dialog .dialog-actions .secondary-button');
+      await waitUntil(()=>browser.execute(()=>document.querySelector('.settings-dialog')===null),'settings closed after the screenshot');
+    }
+  } catch(error) {
+    if(offersApp) await offersApp.browser.saveScreenshot(path.join(offersReport,'failure.png')).catch(()=>{});
+    throw error;
+  } finally {
+    try {if(offersApp) await offersApp.stop();}
+    finally {await preserveProfile(offersRoot,offersReport);}
+  }
+},{timeout:150_000});
+
+test('main header only opens settings while real checks and history remain usable',async()=>{
+  const headerRoot=await createProfile();
+  const headerReport=path.join(report,'main-header');
+  await fs.mkdir(headerReport);
+  let headerApp;
+  try {
+    headerApp=await launchApp(headerRoot);
+    const {browser}=headerApp;
+    await waitUntil(async()=>{
+      const {monitor}=await snapshot(headerApp);
+      return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc!==null;
+    },'main header profile initial baseline');
+    await setScenario(headerRoot,'newGiveaway');
+    await check(headerApp);
+    const historyAction=()=>browser.$('.history-item.unread .history-open');
+    await historyAction().waitForDisplayed();
+    assert.match(await historyAction().getText(),/E2E new Steam game/);
+    assert.equal((await snapshot(headerApp)).counts.notificationHistory,1);
+    for(const language of ['en','ru']) {
+      const {settings}=await snapshot(headerApp);
+      await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings}),{...settings,languageCode:language});
+      await waitUntil(()=>browser.execute(expected=>document.documentElement.lang===expected,language),'main header language '+language);
+      for(const [width,height] of [[1100,740],[960,600]]) {
+        await setClientSize(browser,width,height);
+        assert.equal(await browser.execute(()=>document.documentElement.scrollWidth>innerWidth),false);
+        assert.deepEqual(await browser.$$('.status-actions button').map(button=>button.getText()),[language==='ru'?'Настройки':'Settings']);
+        const sources=await browser.execute(()=>[...document.querySelectorAll('.source-row strong')].map(element=>element.textContent));
+        assert.deepEqual(sources,['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Epic Games Store','Zeros']);
+        assert.equal(await browser.$('.source-actions .primary-button').isEnabled(),true);
+        assert.equal(await historyAction().isDisplayed(),true);
+        await browser.saveScreenshot(path.join(headerReport,`${language}-${width}x${height}-main.png`));
+        await browser.$('.status-actions .header-button').click();
+        await selectSettingsSection(browser,'sources');
+        assert.equal(await browser.$$('[role="tab"][data-settings-section]').length,6);
+        await browser.$('.settings-footer .dialog-actions .secondary-button').click();
+        await browser.$('.settings-dialog').waitForExist({reverse:true});
+      }
+    }
+    await historyAction().click();
+    await waitUntil(async()=>(await snapshot(headerApp)).counts.unreadNotifications===0,'opened history entry is marked as read');
+    assert.deepEqual((await readEvents(headerRoot)).filter(event=>event.kind==='openUrl').map(event=>event.url),['https://givee.club/event/900003']);
+    assert.equal((await snapshot(headerApp)).counts.notificationHistory,1);
+  } catch(error) {
+    if(headerApp) await headerApp.browser.saveScreenshot(path.join(headerReport,'failure.png')).catch(()=>{});
+    throw error;
+  } finally {
+    try {if(headerApp) await headerApp.stop();}
+    finally {await preserveProfile(headerRoot,headerReport);}
+  }
+},{timeout:120_000});
+
+test('native source display order supports mouse dragging and survives restart',async()=>{
+  const orderRoot=await createProfile();
+  const orderReport=path.join(report,'source-display-order');
+  await fs.mkdir(orderReport);
+  const defaultOrder=['steamDb','freeSteamKeys','gamerPower','giveeClub','gamesForFarm','epicGamesStore','zeros'];
+  const movedOrder=[...defaultOrder.slice(1),defaultOrder[0]];
+  let orderApp;
+  let browser;
+  const mainOrder=()=>browser.$$('.source-list [data-source]').map(row=>row.getAttribute('data-source'));
+  const settingsOrder=()=>browser.$$('#settings-panel-sources [data-source-setting]').map(row=>row.getAttribute('data-source-setting'));
+  const editorOrder=()=>browser.$$('[data-testid="source-order-list"] [data-source-order-item]').map(row=>row.getAttribute('data-source-order-item'));
+  const editOrder=()=>browser.$('[data-testid="edit-source-order"]');
+  const finishOrder=()=>browser.$('[data-testid="finish-source-order"]');
+  const orderList=()=>browser.$('[data-testid="source-order-list"]');
+  const interval=()=>browser.$('[data-source-setting="steamDb"] #check-interval-steamDb');
+  try {
+    orderApp=await launchApp(orderRoot);
+    browser=orderApp.browser;
+    await waitUntil(async()=>(await snapshot(orderApp)).monitor.lastSuccessfulCheckUtc!==null,'source order startup');
+    assert.deepEqual((await snapshot(orderApp)).settings.sourceDisplayOrder,[]);
+
+    for(const language of ['en','ru']) {
+      const {settings}=await snapshot(orderApp);
+      await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings}),{...settings,languageCode:language});
+      await waitUntil(()=>browser.execute(expected=>document.documentElement.lang===expected,language),'source order language '+language);
+      for(const width of [760,960]) {
+        const size=`${width}x600`;
+        await setClientSize(browser,width,600);
+        assert.deepEqual(await mainOrder(),defaultOrder);
+        await browser.saveScreenshot(path.join(orderReport,`${language}-${size}-main.png`));
+        await browser.$('.header-button').click();
+        await selectSettingsSection(browser,'sources');
+        assert.deepEqual(await settingsOrder(),defaultOrder);
+        assert.equal(await editOrder().getText(),language==='ru'?'Изменить порядок':'Change order');
+        await browser.saveScreenshot(path.join(orderReport,`${language}-${size}-settings.png`));
+        await editOrder().click();
+        await orderList().waitForDisplayed();
+        assert.deepEqual(await editorOrder(),defaultOrder);
+        assert.equal(await interval().isDisplayed(),false);
+        assert.equal(await browser.execute(()=>document.documentElement.scrollWidth>innerWidth),false);
+        const actionsFit=await browser.execute(()=>{
+          const content=document.querySelector('.settings-content').getBoundingClientRect();
+          return Array.from(document.querySelectorAll('.source-order-actions button')).every(button=>{
+            const action=button.getBoundingClientRect();
+            return action.top>=content.top&&action.bottom<=content.bottom;
+          });
+        });
+        assert.equal(actionsFit,true,'order actions fit without scrolling at '+size+' ('+language+')');
+        await browser.saveScreenshot(path.join(orderReport,`${language}-${size}-reorder.png`));
+        await finishOrder().click();
+        await orderList().waitForDisplayed({reverse:true});
+        assert.equal(await browser.$('.settings-footer .dialog-actions .primary-button').isEnabled(),false);
+        await saveSettings(browser);
+      }
+    }
+
+    const before=await snapshot(orderApp);
+    await browser.$('.header-button').click();
+    await selectSettingsSection(browser,'sources');
+    assert.equal(await browser.$('#source-enabled-steamDb').isSelected(),false);
+    await interval().setValue('47');
+    await editOrder().click();
+    await orderList().waitForDisplayed();
+    const points=await browser.execute(()=>{
+      const handle=document.querySelector('[data-source-order-item="steamDb"] [data-testid="source-order-handle"]');
+      const lastRow=document.querySelector('[data-source-order-item="zeros"]');
+      const source=handle.getBoundingClientRect(),target=lastRow.getBoundingClientRect();
+      const from={x:Math.round(source.left+source.width/2),y:Math.round(source.top+source.height/2)};
+      const to={x:Math.round(target.left+target.width/2),y:Math.floor(target.bottom-6)};
+      return {
+        from,to,
+        width:innerWidth,height:innerHeight,dpr:devicePixelRatio,
+        visible:handle.contains(document.elementFromPoint(from.x,from.y))&&lastRow.contains(document.elementFromPoint(to.x,to.y)),
+      };
+    });
+    assert.equal(points.visible,true,JSON.stringify(points));
+    await browser.execute(()=>{
+      window.sourceOrderPointerEvents=[];
+      for(const type of ['pointerdown','pointermove','pointerup','pointercancel','gotpointercapture','lostpointercapture']){
+        window.addEventListener(type,event=>window.sourceOrderPointerEvents.push({
+          type,x:event.clientX,y:event.clientY,isTrusted:event.isTrusted,
+          source:event.target.closest?.('[data-source-order-item]')?.dataset.sourceOrderItem,
+        }),true);
+      }
+    });
+    const helper=path.join(repository,'tests/GiveawayScout.WindowsUi/bin/Debug/net10.0-windows/GiveawayScout.WindowsUi.dll');
+    let events;
+    try {
+      await promisify(execFile)(dotnet,[helper,'--drag-source-order',String(orderApp.child.pid),orderRoot,JSON.stringify(points)],
+        {windowsHide:true,timeout:15_000});
+    } finally {
+      events=await browser.execute(()=>window.sourceOrderPointerEvents);
+      await fs.writeFile(path.join(orderReport,'mouse-drag.json'),JSON.stringify({points,events},null,2)+'\n');
+    }
+    assert.ok(events.some(event=>event.type==='pointerdown'&&event.isTrusted&&event.source==='steamDb'));
+    assert.ok(events.some(event=>event.type==='pointerup'&&event.isTrusted));
+    await waitUntil(async()=>(await editorOrder()).at(-1)==='steamDb',
+      'dragging the first grip below the last source: '+JSON.stringify({points,events}));
+    assert.deepEqual(await editorOrder(),movedOrder);
+    await finishOrder().click();
+    await orderList().waitForDisplayed({reverse:true});
+    assert.deepEqual(await settingsOrder(),movedOrder);
+    assert.deepEqual(await mainOrder(),defaultOrder);
+    assert.equal(await interval().getValue(),'47');
+    assert.equal(await browser.$('#source-enabled-steamDb').isSelected(),false);
+    assert.deepEqual((await snapshot(orderApp)).settings.sourceDisplayOrder,[]);
+    await saveSettings(browser);
+    await waitUntil(async()=>(await mainOrder()).at(-1)==='steamDb','saved display order');
+    assert.deepEqual(await mainOrder(),movedOrder);
+    assert.equal(await browser.$('[data-source="steamDb"] .source-row').getAttribute('aria-checked'),'false');
+    const saved=(await snapshot(orderApp)).settings;
+    assert.deepEqual(saved.sourceDisplayOrder,movedOrder);
+    assert.deepEqual(saved.sourceCheckIntervals,{...before.settings.sourceCheckIntervals,steamDb:47});
+
+    await orderApp.stop();orderApp=null;
+    orderApp=await launchApp(orderRoot);
+    browser=orderApp.browser;
+    await browser.$('.header-button').waitForEnabled();
+    const restarted=await snapshot(orderApp);
+    assert.deepEqual(restarted.settings.sourceDisplayOrder,movedOrder);
+    assert.deepEqual(restarted.settings.sourceCheckIntervals,saved.sourceCheckIntervals);
+    assert.equal(restarted.settings.steamDbEnabled,false);
+    assert.deepEqual(restarted.monitor.sourceStates.map(state=>state.source),before.monitor.sourceStates.map(state=>state.source));
+    assert.deepEqual(await mainOrder(),movedOrder);
+    await browser.$('.header-button').click();
+    await selectSettingsSection(browser,'sources');
+    assert.deepEqual(await settingsOrder(),movedOrder);
+    assert.equal(await interval().getValue(),'47');
+    assert.equal(await browser.$('#source-enabled-steamDb').isSelected(),false);
+  } catch(error) {
+    if(orderApp) await orderApp.browser.saveScreenshot(path.join(orderReport,'failure.png')).catch(()=>{});
+    throw error;
+  } finally {
+    try {if(orderApp) await orderApp.stop();}
+    finally {await preserveProfile(orderRoot,orderReport);}
+  }
+},{timeout:120_000});
+
 test('cross-source campaigns stay visible after reading and open from the date or card padding',async()=>{
   const campaignRoot=await createProfile();
   const campaignReport=path.join(report,'cross-source-history');
@@ -744,7 +1189,7 @@ test('cross-source campaigns stay visible after reading and open from the date o
     assert.equal(new URL(first.url).hostname,'givee.club');
     assert.ok(new URL(first.url).pathname.endsWith('/event/900003'));
     assert.equal((await state()).settings.giveeClubEnabled,false);
-    assert.match(await campaignApp.browser.$('.history-item small').getText(),/Givee Club.*FreeSteamKeys/);
+    assert.equal(await campaignApp.browser.$('.history-item small').getText(),'Steam · Givee Club · Giveaway');
     assert.equal(await campaignApp.browser.$('input[type="search"]').isExisting(),false);
     assert.equal(await campaignApp.browser.$('.history-filters, .history-unread-filter, .history-filter-summary, .filter-reset').isExisting(),false);
     assert.equal(await campaignApp.browser.$('.history-card [role="combobox"], .history-card input').isExisting(),false);
@@ -769,6 +1214,7 @@ test('cross-source campaigns stay visible after reading and open from the date o
     assert.equal(combined.length,1);
     assert.equal(combined[0].title,'E2E new Steam game');
     assert.deepEqual(new Set(combined[0].detectedSources),new Set(['freeSteamKeys','giveeClub']));
+    assert.equal(await campaignApp.browser.$('.history-item small').getText(),'Steam · Givee Club · Giveaway');
     assert.equal(combined[0].readAtUtc,readAt);
     assert.equal((await readEvents(campaignRoot)).filter(event=>event.kind==='notification').length,1);
     await clickCardArea(campaignApp.browser,'.history-item time');
@@ -780,6 +1226,18 @@ test('cross-source campaigns stay visible after reading and open from the date o
     assert.equal((await readEvents(campaignRoot)).filter(event=>event.kind==='openUrl').at(-1).url,combined[0].url);
     assert.equal((await history())[0].readAtUtc,readAt,'opening an already read card preserves its original read timestamp');
     await campaignApp.browser.saveScreenshot(path.join(campaignReport,'history.png'));
+    const browser=campaignApp.browser;
+    await invoke('update_settings',{settings:{...(await state()).settings,languageCode:'ru'}});
+    await waitUntil(async()=>await browser.execute(()=>document.documentElement.lang)==='ru','Russian campaign history labels');
+    const original=await browser.getWindowRect();
+    const inner=await browser.execute(()=>({width:innerWidth,height:innerHeight}));
+    const height=600;
+    for(const width of [960,760]) {
+      await browser.setWindowRect(original.x,original.y,width+original.width-inner.width,height+original.height-inner.height);
+      await waitUntil(async()=>await browser.execute(({width,height})=>innerWidth===width&&innerHeight===height,{width,height}),'exact campaign history client size '+width+'x'+height);
+      assert.equal(await browser.$('.history-item small').getText(),'Steam · Givee Club · Раздача');
+      await browser.saveScreenshot(path.join(campaignReport,`ru-${width}x${height}.png`));
+    }
     await fs.writeFile(path.join(campaignReport,'result.json'),JSON.stringify({first,combined,events:await readEvents(campaignRoot)},null,2)+'\n');
   } finally {
     try {if(campaignApp) await campaignApp.stop();}
@@ -841,7 +1299,7 @@ test('native WebView2 layout keeps source and history controls reachable at orig
     await waitUntil(async()=>{const snapshot=await state();return !snapshot.monitor.isChecking&&snapshot.monitor.lastSuccessfulCheckUtc;},'layout baseline');
     const initial=await state();
     await invoke('update_settings',{settings:{...initial.settings,zerosEnabled:true}});
-    await waitUntil(async()=>!(await state()).monitor.isChecking,'all four layout sources settled');
+    await waitUntil(async()=>!(await state()).monitor.isChecking,'enabled layout sources settled');
     await setScenario(layoutRoot,'orderSecond');
     await invoke('check_now');
     await waitUntil(async()=>{const snapshot=await state();return !snapshot.monitor.isChecking&&snapshot.counts.notificationHistory>0;},'layout history from real source fixtures');
@@ -868,7 +1326,7 @@ test('native WebView2 layout keeps source and history controls reachable at orig
           const bounds=element=>{const rect=element.getBoundingClientRect();return{top:rect.top,bottom:rect.bottom,left:rect.left,right:rect.right,width:rect.width,height:rect.height};};
           const controls=['.update-banner','.status-panel','.source-actions','.history-toolbar','.update-banner-action','.update-banner-dismiss'].map(selector=>({selector,...bounds(document.querySelector(selector))}));
           const sourceList=document.querySelector('.source-list');sourceList.scrollTop=sourceList.scrollHeight;
-          const lastSource=bounds(document.querySelector('[data-source="zeros"] .source-row'));
+          const lastSource=bounds(sourceList.lastElementChild.querySelector('.source-row'));
           const sourceBounds=bounds(sourceList);
           const historyList=document.querySelector('.history-list');historyList.scrollTop=historyList.scrollHeight;
           const lastHistory=bounds(historyList.lastElementChild);
@@ -887,7 +1345,7 @@ test('native WebView2 layout keeps source and history controls reachable at orig
         assert.equal(geometry.height,height);
         assert.equal(geometry.pageScroll,false,JSON.stringify(geometry));
         assert.equal(geometry.horizontalScroll,false,JSON.stringify(geometry));
-        assert.deepEqual(geometry.sourceNames,['FreeSteamKeys','Givee Club','Games for Farm','Zeros']);
+        assert.deepEqual(geometry.sourceNames,['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Epic Games Store','Zeros']);
         assert.ok(geometry.controls.every(rect=>rect.top>=0&&rect.bottom<=geometry.height&&rect.left>=0&&rect.right<=geometry.width),JSON.stringify(geometry));
         assert.ok(geometry.controls[0].bottom<=geometry.controls[1].top,JSON.stringify(geometry));
         assert.ok(geometry.controls[4].right<=geometry.controls[5].left,JSON.stringify(geometry));
@@ -901,8 +1359,34 @@ test('native WebView2 layout keeps source and history controls reachable at orig
         assert.equal(await layoutApp.browser.$('.source-actions .primary-button').isEnabled(),true);
         assert.equal(await layoutApp.browser.$('.sources-card .test-notification-button').isExisting(),false);
         await layoutApp.browser.$('.header-button').click();await selectSettingsSection(layoutApp.browser,'updatesData');
+        await layoutApp.browser.$('.update-notes').waitForDisplayed();
+        const notes = await layoutApp.browser.execute(() => {
+          const panel = document.querySelector('.update-notes');
+          return {
+            heading: panel.querySelector('h1')?.textContent,
+            code: panel.querySelector('li code')?.textContent,
+            scrolls: panel.scrollHeight > panel.clientHeight,
+            buttonDisplay: getComputedStyle(panel, '::-webkit-scrollbar-button').display,
+          };
+        });
+        assert.equal(notes.heading,'Giveaway Scout 2.0.0');
+        assert.equal(notes.code,'check');
+        assert.equal(notes.scrolls,true);
+        assert.equal(notes.buttonDisplay,'none');
         await layoutApp.browser.saveScreenshot(path.join(layoutReport,language+'-'+width+'x'+height+'-updates-settings.png'));
-        await layoutApp.browser.$('.dialog-actions .secondary-button').click();
+        if(width!==760) {
+          await layoutApp.browser.$('.update-candidate .primary-button').click();
+          const confirmation=layoutApp.browser.$('dialog.update-confirmation[open]');
+          await confirmation.waitForDisplayed();
+          assert.match(await confirmation.getText(),/2\.0\.0/);
+          assert.equal(await layoutApp.browser.execute(() => document.activeElement.matches('[data-update-install-cancel]')),true);
+          await layoutApp.browser.saveScreenshot(path.join(layoutReport,language+'-'+width+'x'+height+'-update-confirmation.png'));
+          await confirmation.$('[data-update-install-cancel]').click();
+          await confirmation.waitForExist({reverse:true});
+          assert.equal((await invoke('get_update_state')).phase,'available');
+          assert.equal(await layoutApp.browser.$('#settings-panel-updatesData').isDisplayed(),true);
+        }
+        await layoutApp.browser.$('.settings-footer .dialog-actions .secondary-button').click();
         await layoutApp.browser.$('[role="dialog"]').waitForExist({reverse:true});
       }
     }
@@ -918,7 +1402,9 @@ test('native WebView2 layout keeps source and history controls reachable at orig
     await layoutApp.browser.$('.update-banner').waitForExist({reverse:true});
     assert.equal((await invoke('get_update_state')).bannerDismissed,true);
     await layoutApp.browser.$('.header-button').click();await selectSettingsSection(layoutApp.browser,'updatesData');
-    assert.equal(await layoutApp.browser.$('.update-notes').getText(),update.candidate.notes);
+    const notesHeading=layoutApp.browser.$('.update-notes h1');
+    await notesHeading.waitForDisplayed();
+    assert.equal(await notesHeading.getText(),'Giveaway Scout 2.0.0');
     assert.equal(await layoutApp.browser.$('.update-candidate .primary-button').isEnabled(),true);
     await layoutApp.browser.saveScreenshot(path.join(layoutReport,'ru-dismissed-updates-settings.png'));
     await layoutApp.stop();layoutApp=null;
@@ -972,7 +1458,7 @@ test('polished native layout and one localized Games for Farm error work in both
         await details.scrollIntoView({block:'center'});
         if(await details.getAttribute('open')===null) await details.$('summary').click();
         const text=await details.$('.setting-error').getText();
-        assert.equal(text,language==='ru'?'Не удалось подключиться к источнику.':'Could not connect to the source.');
+        assert.equal(text,language==='ru'?'Ошибка соединения с источником.':'Connection to the source failed.');
         assert.equal(await details.$$('p').length,1);
         assert.equal(await details.$('.source-diagnostic').isExisting(),false);
         assert.equal(await polish.browser.execute(()=>document.body.textContent.includes('connection reset by peer')),false);
@@ -1016,7 +1502,7 @@ test('polished native layout and one localized Games for Farm error work in both
           assert.equal(new Set(item.borders).size,1,'native unread state uses no thicker left stripe');
         }
         assert.equal(geometry.intervals.length,0);
-        assert.equal(geometry.phases.length,4);
+        assert.equal(geometry.phases.length,7);
         assert.ok(geometry.phases.includes(language==='ru'?'Ошибка':'Error'),JSON.stringify(geometry));
         if(width===1100) {
           assert.ok(geometry.sourceShare>=0.28&&geometry.sourceShare<=0.35,JSON.stringify(geometry));
@@ -1199,7 +1685,7 @@ test('native paged history virtualizes 240 parsed campaigns and preserves an old
     await browser.$('.header-button').click();await selectSettingsSection(browser,'updatesData');
     await browser.execute(()=>{window.confirm=()=>true;});await browser.$('.danger-button').scrollIntoView({block:'center'});await browser.$('.danger-button').click();
     await waitUntil(async()=>(await state()).counts.notificationHistory===0,'clear all paged native history');
-    await browser.$('.dialog-actions .secondary-button').click();await browser.$('[role="dialog"]').waitForExist({reverse:true});
+    await browser.$('.settings-footer .dialog-actions .secondary-button').click();await browser.$('[role="dialog"]').waitForExist({reverse:true});
     await waitUntil(async()=>await browser.$$('.history-item').length===0,'cleared virtual rows disappear');
     assert.equal(await browser.$('.history-toolbar > span').getText(),'Непрочитанных: 0');
     await fs.writeFile(path.join(historyReport,'result.json'),JSON.stringify({pages,records:expected.map(item=>({id:item.id,title:item.title})),largestDom:walked.largestDom,heights:walked.heights,anchor,compact,measurements},null,2)+'\n');
@@ -1213,6 +1699,93 @@ test('native paged history virtualizes 240 parsed campaigns and preserves an old
   }
 },{timeout:180_000});
 
+test('hidden Games for Farm giveaways use a neutral history label and open the list',async () => {
+  const adultRoot=await createProfile();
+  const adultReport=path.join(report,'games-for-farm-hidden-adult');
+  await fs.mkdir(adultReport);
+  let adultApp;
+  const invoke=(command,args={})=>adultApp.browser.execute(({command,args})=>window.__TAURI_INTERNALS__.invoke(command,args),{command,args});
+  const state=()=>invoke('get_storage_snapshot');
+  const source=async()=>(await state()).monitor.sourceStates.find(item=>item.source==='gamesForFarm');
+  const checkAdultSource=async()=>{
+    const previous=(await source()).lastCompletedAtUtc;
+    await invoke('check_now');
+    await waitUntil(async()=>{
+      const current=await source();
+      return current.phase==='ok' && current.lastCompletedAtUtc!==previous;
+    },'Games for Farm check completed');
+  };
+  try {
+    adultApp=await launchApp(adultRoot);
+    await waitUntil(async()=>(await source()).phase==='ok','Games for Farm baseline');
+    const browser=adultApp.browser;
+    const optionSelector='#settings-panel-notifications #notifications-hidden-adult-gff';
+    const captionSelector=optionSelector+' + span strong';
+    await browser.$('.header-button').click();
+    await selectSettingsSection(browser,'notifications');
+    const option=browser.$(optionSelector);
+    const caption=browser.$(captionSelector);
+    await caption.waitForDisplayed();
+    assert.equal(await option.isSelected(),false);
+    assert.equal(await caption.getText(),'Hidden 18+ giveaways from Games for Farm');
+    await option.click();
+    assert.equal((await state()).settings.gamesForFarmAdultNotificationsEnabled,false);
+    await browser.$('.dialog-actions .primary-button').click();
+    await browser.$('[role="dialog"]').waitForExist({reverse:true});
+    assert.equal((await state()).settings.gamesForFarmAdultNotificationsEnabled,true);
+    await checkAdultSource();
+    assert.equal((await state()).counts.notificationHistory,0);
+    await setScenario(adultRoot,'gamesForFarmHiddenAdult');
+    await checkAdultSource();
+    await waitUntil(async()=>(await state()).counts.notificationHistory===1,'one hidden giveaway');
+    const {items}=await invoke('get_notification_history_page',{cursor:null});
+    assert.deepEqual(items.map(({title,url,source})=>({title,url,source})),[
+      {title:'New 18+ giveaway',url:'https://give.gamesforfarm.com/',source:'gamesForFarm'},
+    ]);
+    await waitUntil(async()=>(await readEvents(adultRoot)).some(event=>event.kind==='notification'&&event.title==='New 18+ giveaway'),'neutral notification');
+    const open=browser.$('.history-item .history-open');
+    await open.waitForDisplayed();
+    assert.equal(await open.getAttribute('title'),'Open giveaway list');
+    const {settings}=await state();
+    await invoke('update_settings',{settings:{...settings,languageCode:'ru'}});
+    await waitUntil(async()=>await browser.execute(()=>document.documentElement.lang)==='ru','Russian history labels');
+    assert.equal(await open.$('strong').getText(),'Новая раздача 18+');
+    assert.match(await open.$('small').getText(),/Games for Farm · Открыть список раздач/);
+    assert.equal(await open.getAttribute('title'),'Открыть список раздач');
+
+    const original=await browser.getWindowRect();
+    const inner=await browser.execute(()=>({width:innerWidth,height:innerHeight}));
+    for(const [width,height] of [[1100,740],[760,600]]) {
+      await browser.setWindowRect(original.x,original.y,width+original.width-inner.width,height+original.height-inner.height);
+      await waitUntil(async()=>await browser.execute(({width,height})=>innerWidth===width&&innerHeight===height,{width,height}),'history window size');
+      await browser.saveScreenshot(path.join(adultReport,width+'x'+height+'-history.png'));
+      await browser.$('.header-button').click();
+      await selectSettingsSection(browser,'notifications');
+      await browser.$(captionSelector).waitForDisplayed();
+      await browser.$(optionSelector).scrollIntoView({block:'center'});
+      const label='Скрытые раздачи 18+ от Games for Farm';
+      await waitUntil(() => browser.execute(({option,caption,expected}) =>
+        document.querySelector(option)?.checked === true &&
+        document.querySelector(caption)?.textContent?.trim() === expected,
+      {option:optionSelector,caption:captionSelector,expected:label}), 'saved Games for Farm setting and label');
+      await browser.saveScreenshot(path.join(adultReport,width+'x'+height+'-settings.png'));
+      await browser.$('.settings-footer .dialog-actions .secondary-button').click();
+      await browser.$('[role="dialog"]').waitForExist({reverse:true});
+    }
+    await browser.$('.history-item .history-open').click();
+    await waitUntil(async()=>(await readEvents(adultRoot)).some(event=>event.kind==='openUrl'),'intercepted opening of the giveaway list');
+    assert.deepEqual((await readEvents(adultRoot)).filter(event=>event.kind==='openUrl').map(event=>event.url),['https://give.gamesforfarm.com/']);
+    await checkAdultSource();
+    assert.equal((await state()).counts.notificationHistory,1);
+  } catch(error) {
+    if(adultApp) await adultApp.browser.saveScreenshot(path.join(adultReport,'failure.png')).catch(()=>{});
+    throw error;
+  } finally {
+    try {if(adultApp) await adultApp.stop();}
+    finally {await preserveProfile(adultRoot,adultReport);}
+  }
+},{timeout:120_000});
+
 test('test executable refuses startup without an owned temp profile',async () => {
   const env={...process.env};delete env.GIVEAWAY_SCOUT_UI_ROOT;
   const child=spawn(await verifiedArtifact(),[],{env,stdio:['ignore','ignore','pipe'],windowsHide:true,timeout:5_000});
@@ -1221,3 +1794,124 @@ test('test executable refuses startup without an owned temp profile',async () =>
   assert.equal(code,2,output);
   assert.match(output,/missing GIVEAWAY_SCOUT_UI_ROOT/);
 },{timeout:10_000});
+
+test('restore defaults keeps the native profile until saving and persists Rust defaults after restart',async()=>{
+  const resetReport=path.join(report,'restore-default-settings');
+  await fs.mkdir(resetReport);
+  const resetRoot=await createProfile();
+  const customLogs=path.join(resetRoot,'custom-logs');
+  let resetApp;
+  const invoke=(command,args={})=>resetApp.browser.execute(({command,args})=>window.__TAURI_INTERNALS__.invoke(command,args),{command,args});
+  const state=()=>invoke('get_storage_snapshot');
+  const history=async()=>{
+    const {items}=await invoke('get_notification_history_page',{cursor:null});
+    return items.map(({id,title,url,readAtUtc})=>({id,title,url,readAtUtc}));
+  };
+  try {
+    resetApp=await launchApp(resetRoot);
+    await waitUntil(async()=>{
+      const {monitor}=await state();
+      return !monitor.isChecking && monitor.lastSuccessfulCheckUtc!==null;
+    },'reset defaults baseline');
+    const defaults=await invoke('get_default_settings');
+    assert.equal(defaults.languageCode,null);
+    assert.equal(defaults.initialSyncMode,null);
+    assert.equal(defaults.logDirectory,null);
+    assert.equal(defaults.gamerPowerEnabled,false);
+    await setScenario(resetRoot,'newGiveaway');
+    await invoke('check_now');
+    await waitUntil(async()=>(await state()).counts.notificationHistory===1,'history entry before reset');
+    const [entry]=await history();
+    await invoke('mark_notification_read',{notificationId:entry.id});
+    const originalHistory=await history();
+    assert.ok(originalHistory[0].readAtUtc);
+
+    await fs.mkdir(customLogs);
+    const initial=(await state()).settings;
+    assert.equal(initial.initialSyncMode,'silent');
+    await invoke('update_settings',{settings:{
+      ...initial,
+      sourceCheckIntervals:{...initial.sourceCheckIntervals,freeSteamKeys:15,giveeClub:45},
+      httpTimeoutSeconds:60,httpRetryCount:4,epicGamesCountry:'DE',gamerPowerEnabled:true,
+      automaticUpdateChecks:false,logMaxFileSizeMb:7,logFileCount:3,logDirectory:customLogs,
+    }});
+    await resetApp.stop();resetApp=null;
+    resetApp=await launchApp(resetRoot);
+    const browser=resetApp.browser;
+    const customLog=path.join(customLogs,'Giveaway Scout.log');
+    await fs.access(customLog);
+    const capture=[];
+
+    for(const language of ['en','ru']) {
+      const settings=(await state()).settings;
+      await invoke('update_settings',{settings:{...settings,languageCode:language}});
+      await waitUntil(async()=>await browser.execute(()=>document.documentElement.lang)===language,'reset UI language '+language);
+      const stored=(await state()).settings;
+      await browser.$('.header-button').click();
+      const reset=()=>browser.$('[data-testid="restore-default-settings"]');
+      const save=()=>browser.$('.settings-footer .dialog-actions .primary-button');
+      await reset().waitForEnabled();
+      assert.equal(await reset().getText(),language==='ru'?'По умолчанию':'Restore defaults');
+      assert.equal(await browser.$('#check-interval-freeSteamKeys').getValue(),'15');
+      await reset().click();
+      await save().waitForEnabled();
+      assert.equal(await browser.$('#check-interval-freeSteamKeys').getValue(),String(defaults.sourceCheckIntervals.freeSteamKeys));
+      assert.equal(await browser.$('#source-enabled-gamerPower').isSelected(),false);
+      assert.equal(await browser.execute(()=>document.documentElement.lang),language);
+      assert.deepEqual((await state()).settings,stored);
+      assert.deepEqual(await history(),originalHistory);
+
+      for(const [width,height] of [[960,600],[760,600]]) {
+        await setClientSize(browser,width,height);
+        const geometry=await browser.execute(()=>{
+          const footer=document.querySelector('.settings-footer').getBoundingClientRect();
+          const buttons=[...document.querySelectorAll('[data-testid="restore-default-settings"], .settings-footer .dialog-actions button')];
+          return {
+            overflow:document.documentElement.scrollWidth>innerWidth||document.documentElement.scrollHeight>innerHeight,
+            inFooter:buttons.map(button=>{
+              const bounds=button.getBoundingClientRect();
+              return bounds.width>0&&bounds.height>0&&bounds.left>=footer.left&&bounds.right<=footer.right&&bounds.top>=footer.top&&bounds.bottom<=footer.bottom;
+            }),
+          };
+        });
+        assert.deepEqual(geometry,{overflow:false,inFooter:[true,true,true]});
+        const image=`${language}-${width}x${height}-draft.png`;
+        await browser.saveScreenshot(path.join(resetReport,image));
+        capture.push({language,width,height,image});
+      }
+
+      if(language==='en') {
+        await browser.$('.settings-footer .dialog-actions .secondary-button').click();
+        await browser.$('button=Discard changes').click();
+        await browser.$('.settings-dialog').waitForExist({reverse:true});
+        assert.deepEqual((await state()).settings,stored);
+      } else {
+        await save().click();
+        await browser.$('.settings-dialog').waitForExist({reverse:true});
+      }
+    }
+
+    const expected={...defaults,
+      initialSyncMode:initial.initialSyncMode,
+      languageCode:await browser.execute(()=>navigator.language.toLowerCase().startsWith('ru')?'ru':'en'),
+    };
+    assert.deepEqual((await state()).settings,expected);
+    assert.equal((await invoke('get_logging_state')).restartRequired,true);
+    assert.deepEqual(await history(),originalHistory);
+    await resetApp.stop();resetApp=null;
+    resetApp=await launchApp(resetRoot);
+    assert.deepEqual((await state()).settings,expected);
+    assert.deepEqual(await history(),originalHistory);
+    const logging=await invoke('get_logging_state');
+    assert.equal(logging.restartRequired,false);
+    samePath(logging.effectiveDirectory,path.join(resetRoot,'logs'));
+    assert.ok((await fs.stat(customLog)).size>0);
+    await fs.writeFile(path.join(resetReport,'result.json'),JSON.stringify({capture,settings:expected,history:originalHistory,logging},null,2)+'\n');
+  } catch(error) {
+    if(resetApp) await resetApp.browser.saveScreenshot(path.join(resetReport,'failure.png')).catch(()=>{});
+    throw error;
+  } finally {
+    try {if(resetApp) await resetApp.stop();}
+    finally {await preserveProfile(resetRoot,resetReport);}
+  }
+},{timeout:120_000});

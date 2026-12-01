@@ -64,6 +64,52 @@ fn assert_only_read_changed(before: &NotificationRecord, after: &NotificationRec
 }
 
 #[test]
+fn hidden_games_for_farm_records_use_the_current_language_in_cli_output() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let mut database = notifying_database(profile);
+    let mut settings = database.settings().unwrap();
+    settings.games_for_farm_adult_notifications_enabled = true;
+    settings.language_code = Some("en".to_owned());
+    database.update_settings(&settings).unwrap();
+    database
+        .process_discovered_items(&[], &[GiveawaySource::GamesForFarm])
+        .unwrap();
+    let record = discover(
+        &mut database,
+        &item(
+            GiveawaySource::GamesForFarm,
+            "hidden18:giveaway:1077410",
+            GameStore::Steam,
+            "https://give.gamesforfarm.com/",
+        ),
+    );
+    assert_eq!(record.title, "New 18+ giveaway");
+    drop(database);
+
+    document(&cli(profile, &["config", "set", "languageCode", "ru"]));
+    let output = cli(profile, &["history"]);
+    let history = document(&output);
+    let entry = &history["items"][0];
+    assert_eq!(entry["title"], "Новая раздача 18+");
+    assert_eq!(entry["url"], "https://give.gamesforfarm.com/");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("1077410"));
+    let plain = Command::new(env!("CARGO_BIN_EXE_giveaway-scout-cli"))
+        .arg("--data-dir")
+        .arg(profile)
+        .arg("history")
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    let plain = String::from_utf8(plain.stdout).unwrap();
+    assert!(plain.contains("Новая раздача 18+ (Steam, Games for Farm)"));
+    assert_eq!(
+        document(&cli(profile, &["read", &record.id]))["title"],
+        "Новая раздача 18+"
+    );
+}
+
+#[test]
 fn help_version_and_errors_do_not_open_a_profile() {
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("не созданный профиль");
@@ -110,7 +156,10 @@ fn settings_round_trip_utf8_nested_intervals_and_validation() {
         &profile,
         &["config", "set", "checkIntervalMinutes", "30"],
     ));
-    for source in ["freeSteamKeys", "giveeClub", "gamesForFarm", "zeros"] {
+    for source in [
+        "freeSteamKeys", "giveeClub", "gamesForFarm", "zeros", "gamerPower",
+        "epicGamesStore", "steamDb",
+    ] {
         assert_eq!(all["sourceCheckIntervals"][source], 30);
     }
     assert_eq!(
@@ -136,6 +185,47 @@ fn settings_round_trip_utf8_nested_intervals_and_validation() {
             .code(),
         Some(2)
     );
+}
+
+#[test]
+fn source_display_order_is_shared_and_survives_unrelated_cli_settings_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let expected = serde_json::json!(["steamDb", "freeSteamKeys"]);
+    let saved = document(&cli(
+        profile,
+        &[
+            "config",
+            "set",
+            "sourceDisplayOrder",
+            r#"["steamDb","freeSteamKeys","steamDb"]"#,
+        ],
+    ));
+    assert_eq!(saved["sourceDisplayOrder"], expected);
+
+    let rejected = cli(profile, &["config", "set", "sourceDisplayOrder", "null"]);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("expects a JSON array. Use [] to reset.")
+    );
+    assert_eq!(
+        document(&cli(profile, &["config", "show"]))["sourceDisplayOrder"],
+        expected
+    );
+
+    let saved = document(&cli(profile, &["config", "set", "languageCode", "ru"]));
+    assert_eq!(saved["sourceDisplayOrder"], expected);
+    let database = Database::open(profile.join("giveaway-scout.db")).unwrap();
+    let settings = database.settings().unwrap();
+    assert_eq!(
+        settings.source_display_order,
+        Some(vec![GiveawaySource::SteamDb, GiveawaySource::FreeSteamKeys])
+    );
+    assert_eq!(settings.language_code.as_deref(), Some("ru"));
+    drop(database);
+
+    let reset = document(&cli(profile, &["config", "set", "sourceDisplayOrder", "[]"]));
+    assert_eq!(reset["sourceDisplayOrder"], serde_json::json!([]));
 }
 
 #[test]

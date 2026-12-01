@@ -1,5 +1,6 @@
 use giveaway_scout_core::{
-    DataCounts, Database, GiveawaySource, InitialSyncMode, StorageError, parse_givee_club,
+    AppSettings, DataCounts, Database, GiveawaySource, InitialSyncMode, StorageError,
+    parse_givee_club,
 };
 use rusqlite::Connection;
 
@@ -16,7 +17,9 @@ fn marks_all_notifications_read() {
 #[test]
 fn clearing_giveaway_data_keeps_settings_and_allows_a_fresh_baseline() {
     let (_directory, mut database) = populated_database();
-    let settings_before = database.settings().unwrap();
+    let mut settings_before = database.settings().unwrap();
+    settings_before.source_display_order = Some(vec![GiveawaySource::SteamDb]);
+    database.update_settings(&settings_before).unwrap();
     assert!(database.data_size_bytes().unwrap() > 0);
 
     database.clear_giveaway_data().unwrap();
@@ -25,6 +28,93 @@ fn clearing_giveaway_data_keeps_settings_and_allows_a_fresh_baseline() {
     assert_eq!(database.settings().unwrap(), settings_before);
     assert!(database.data_size_bytes().unwrap() > 0);
     assert!(!database.initial_sync_choice_required().unwrap());
+}
+
+#[test]
+fn source_display_order_survives_reopen_and_settings_updates_without_the_field() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("giveaway-scout.db");
+    let database = Database::open(&path).unwrap();
+    let mut settings = database.settings().unwrap();
+    assert_eq!(settings.source_display_order, Some(Vec::new()));
+
+    let order = vec![GiveawaySource::SteamDb, GiveawaySource::FreeSteamKeys];
+    let mut with_duplicate = order.clone();
+    with_duplicate.push(GiveawaySource::SteamDb);
+    settings.source_display_order = Some(with_duplicate);
+    settings.source_check_intervals.givee_club = 47;
+    database.update_settings(&settings).unwrap();
+    drop(database);
+
+    let database = Database::open(&path).unwrap();
+    let saved = database.settings().unwrap();
+    assert_eq!(saved.source_display_order, Some(order.clone()));
+    assert_eq!(saved.source_check_intervals.givee_club, 47);
+
+    let mut legacy_json = serde_json::to_value(&saved).unwrap();
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("sourceDisplayOrder");
+    legacy_json["languageCode"] = "en".into();
+    let legacy: AppSettings = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(legacy.source_display_order, None);
+    database.update_settings(&legacy).unwrap();
+    let mut saved = database.settings().unwrap();
+    assert_eq!(saved.source_display_order, Some(order));
+    assert_eq!(saved.language_code.as_deref(), Some("en"));
+
+    saved.source_display_order = Some(Vec::new());
+    database.update_settings(&saved).unwrap();
+    drop(database);
+    let connection = Connection::open(&path).unwrap();
+    let has_saved_order: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key = 'source_display_order')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!has_saved_order);
+    let reopened = Database::open(&path).unwrap();
+    assert_eq!(reopened.settings().unwrap(), saved);
+}
+
+#[test]
+fn source_display_order_ignores_invalid_entries_in_existing_profiles() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("giveaway-scout.db");
+    let database = Database::open(&path).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    for (raw, expected) in [
+        (
+            r#"["steamDb","retiredSource",false,"freeSteamKeys","steamDb"]"#,
+            vec![GiveawaySource::SteamDb, GiveawaySource::FreeSteamKeys],
+        ),
+        (r#"{"steamDb":1}"#, Vec::new()),
+        ("[", Vec::new()),
+    ] {
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO app_metadata(key,value) VALUES ('source_display_order', ?1)",
+                [raw],
+            )
+            .unwrap();
+        assert_eq!(
+            database.settings().unwrap().source_display_order,
+            Some(expected)
+        );
+    }
+    connection
+        .execute(
+            "UPDATE app_metadata SET value = X'FF' WHERE key = 'source_display_order'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        database.settings().unwrap().source_display_order,
+        Some(Vec::new())
+    );
 }
 
 fn populated_database() -> (tempfile::TempDir, Database) {
@@ -107,6 +197,7 @@ fn migrates_existing_settings_to_network_policy_defaults() {
     let database = Database::open(&database_path).unwrap();
     let settings = database.settings().unwrap();
     assert_eq!(settings.check_interval_minutes, 45);
+    assert_eq!(settings.source_display_order, Some(Vec::new()));
     assert_eq!(settings.http_timeout_seconds, 30);
     assert_eq!(settings.http_retry_count, 2);
     assert!(settings.givee_club_enabled);

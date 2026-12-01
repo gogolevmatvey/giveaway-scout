@@ -22,8 +22,8 @@ it.each([
   ["en", { code: "zerosConnectionLimit" }, "one connection per public IP"],
   ["ru", { code: "timeout" }, "не ответил вовремя"],
   ["en", { code: "timeout" }, "did not respond in time"],
-  ["ru", { code: "connection" }, "Не удалось подключиться"],
-  ["en", { code: "connection" }, "Could not connect"],
+  ["ru", { code: "connection" }, "Ошибка соединения с источником"],
+  ["en", { code: "connection" }, "Connection to the source failed"],
   ["ru", { code: "invalidFeed" }, "Не удалось распознать список раздач."],
   ["en", { code: "invalidFeed" }, "The giveaway list could not be recognized."],
   ["ru", { code: "http", status: 503 }, "ошибку HTTP 503"],
@@ -47,8 +47,13 @@ it.each(["ru", "en"] as const)("unknown and incomplete failure summaries in %s d
   }
 });
 
-it.each(["freeSteamKeys", "FreeSteamKeys"])("displays the FreeSteamKeys name for %s records", source => {
-  expect(sourceName(source)).toBe("FreeSteamKeys");
+it.each([
+  ["freeSteamKeys", "FreeSteamKeys"], ["FreeSteamKeys", "FreeSteamKeys"],
+  ["gamerPower", "GamerPower"], ["GamerPower", "GamerPower"],
+  ["epicGamesStore", "Epic Games Store"], ["EpicGamesStore", "Epic Games Store"],
+  ["steamDb", "SteamDB"], ["SteamDB", "SteamDB"],
+])("displays the source name for %s records", (source, expected) => {
+  expect(sourceName(source)).toBe(expected);
 });
 
 it.each(["ru", "en"] as const)("FreeSteamKeys failures in %s use the localized structured reason", lng => {

@@ -278,6 +278,9 @@ pub fn settings_with_value(
             givee_club: interval,
             games_for_farm: interval,
             zeros: interval,
+            gamer_power: interval,
+            epic_games_store: interval,
+            steam_db: interval,
         };
     }
     Database::validate_settings(&settings)?;

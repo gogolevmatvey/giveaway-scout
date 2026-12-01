@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { previewDiagnostic, previewDiagnosticsActive } from "./preview-diagnostics";
 
 export function notificationErrorKey(error: unknown) {
   const code = error instanceof Error ? error.message : String(error);
@@ -43,12 +44,18 @@ export interface AppState {
 export interface AppSettings {
   checkIntervalMinutes: number;
   sourceCheckIntervals: SourceCheckIntervals;
+  sourceDisplayOrder?: GiveawaySource[];
   httpTimeoutSeconds: number;
   httpRetryCount: number;
   giveeClubEnabled: boolean;
   gamesForFarmEnabled: boolean;
+  gamesForFarmAdultNotificationsEnabled: boolean;
   zerosEnabled: boolean;
   freeSteamKeysEnabled: boolean;
+  gamerPowerEnabled: boolean;
+  epicGamesStoreEnabled: boolean;
+  epicGamesCountry: string | null;
+  steamDbEnabled: boolean;
   steamNotificationsEnabled: boolean;
   epicGamesNotificationsEnabled: boolean;
   gogNotificationsEnabled: boolean;
@@ -129,7 +136,7 @@ export interface MonitorSnapshot {
   sourceStates: SourceStatus[];
 }
 
-export type GiveawaySource = "giveeClub" | "gamesForFarm" | "zeros" | "freeSteamKeys";
+export type GiveawaySource = "giveeClub" | "gamesForFarm" | "zeros" | "freeSteamKeys" | "gamerPower" | "epicGamesStore" | "steamDb";
 export type SourceCheckIntervals = Record<GiveawaySource, number>;
 export type SourcePhase = "disabled" | "waiting" | "checking" | "ok" | "error";
 
@@ -189,6 +196,7 @@ export interface NotificationRecord {
   title: string;
   url: string;
   receivedAtUtc: string;
+  expiresAtUtc?: string | null;
   readAtUtc: string | null;
   deliveryState: string;
   deliveryAttempts: number;
@@ -201,7 +209,20 @@ export interface NotificationHistoryPage {
 }
 
 export function getNotificationHistoryPage(cursor: string | null = null): Promise<NotificationHistoryPage> {
-  return invoke<NotificationHistoryPage>("get_notification_history_page", { cursor });
+  if (!previewDiagnosticsActive()) {
+    return invoke<NotificationHistoryPage>("get_notification_history_page", { cursor });
+  }
+  previewDiagnostic("frontend-history-load-start", { cursor });
+  return invoke<NotificationHistoryPage>("get_notification_history_page", { cursor }).then(page => {
+    previewDiagnostic("frontend-history-load-end", {
+      cursor, count: page.items.length, firstId: page.items[0]?.id ?? null,
+      firstTitle: page.items[0]?.title ?? null,
+    });
+    return page;
+  }, error => {
+    previewDiagnostic("frontend-history-load-error", { cursor, error: String(error) });
+    throw error;
+  });
 }
 
 export function getAppState(): Promise<AppState> {
@@ -210,6 +231,10 @@ export function getAppState(): Promise<AppState> {
 
 export function getStorageSnapshot(): Promise<StorageSnapshot> {
   return invoke<StorageSnapshot>("get_storage_snapshot");
+}
+
+export function getDefaultSettings(): Promise<AppSettings> {
+  return invoke<AppSettings>("get_default_settings");
 }
 
 export function updateSettings(settings: AppSettings): Promise<void> {

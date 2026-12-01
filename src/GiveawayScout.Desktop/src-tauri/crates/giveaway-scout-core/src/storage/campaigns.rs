@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
     store TEXT NOT NULL,
     origin_source TEXT,
     origin_name TEXT,
+    expires_at_utc TEXT,
     direct_metadata INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS campaign_members (
@@ -156,7 +157,10 @@ pub(super) fn migrate(transaction: &Transaction<'_>) -> Result<(), StorageError>
                 source_id.trim_start_matches('/')
             ),
             GiveawaySource::Zeros => "http://zeros.group/free/".to_owned(),
-            GiveawaySource::FreeSteamKeys => String::new(),
+            GiveawaySource::FreeSteamKeys
+            | GiveawaySource::GamerPower
+            | GiveawaySource::EpicGamesStore
+            | GiveawaySource::SteamDb => String::new(),
         };
         let inferred = GiveawayItem {
             source,
@@ -227,6 +231,8 @@ pub(super) fn upsert_member(
     };
     if let (Some(campaign_id), Some(previous), Some(next)) =
         (&existing, &previous_identity, &identity)
+        // The GamerPower API ID identifies the offer even when its slug changes.
+        && item.source != GiveawaySource::GamerPower
         && !previous.starts_with("local:")
         && previous != &next.key
     {
@@ -302,15 +308,22 @@ pub(super) fn upsert_member(
         .unwrap_or(effective_url);
     let direct = origin_source == Some(item.source)
         || (origin_source.is_none() && item.source != GiveawaySource::FreeSteamKeys);
+    // Only the two store-verified connectors place a UTC deadline in details.
+    let expires_at = match item.source {
+        GiveawaySource::EpicGamesStore | GiveawaySource::SteamDb => item.details.as_deref(),
+        _ => None,
+    };
     transaction.execute(
         "UPDATE campaigns SET
-             url=CASE WHEN ?9 OR origin_name IS NULL THEN ?1 ELSE url END,
+             url=CASE WHEN ?2='gamerPower' AND NOT ?4 AND direct_metadata=1 THEN url
+                      WHEN ?9 OR origin_name IS NULL THEN ?1 ELSE url END,
              origin_source=CASE WHEN ?9 THEN ?2 ELSE origin_source END,
              origin_name=CASE WHEN ?9 THEN ?3 ELSE origin_name END,
              title=CASE WHEN ?4 OR direct_metadata=0 THEN ?5 ELSE title END,
              kind=CASE WHEN ?4 OR direct_metadata=0 THEN ?6 ELSE kind END,
              store=CASE WHEN ?4 OR direct_metadata=0 THEN ?7 ELSE store END,
-             direct_metadata=MAX(direct_metadata,?4)
+             direct_metadata=MAX(direct_metadata,?4),
+             expires_at_utc=COALESCE(?10,expires_at_utc)
          WHERE id=?8",
         params![
             url,
@@ -321,7 +334,8 @@ pub(super) fn upsert_member(
             item.kind.storage_name(),
             item.store.storage_name(),
             campaign_id,
-            identity.is_some()
+            identity.is_some(),
+            expires_at
         ],
     )?;
     synchronize(transaction, &campaign_id)?;
@@ -348,6 +362,7 @@ fn merge(transaction: &Transaction<'_>, first: &str, second: &str) -> Result<Str
         kind=CASE WHEN direct_metadata=0 AND (SELECT direct_metadata FROM campaigns WHERE id=?2)=1 THEN (SELECT kind FROM campaigns WHERE id=?2) ELSE kind END,
         store=CASE WHEN direct_metadata=0 AND (SELECT direct_metadata FROM campaigns WHERE id=?2)=1 THEN (SELECT store FROM campaigns WHERE id=?2) ELSE store END,
         direct_metadata=MAX(direct_metadata,(SELECT direct_metadata FROM campaigns WHERE id=?2)),
+        expires_at_utc=COALESCE(expires_at_utc,(SELECT expires_at_utc FROM campaigns WHERE id=?2)),
         anchor_history_id=COALESCE(anchor_history_id,(SELECT anchor_history_id FROM campaigns WHERE id=?2)) WHERE id=?1",params![keep,remove])?;
     transaction.execute(
         "UPDATE campaign_members SET campaign_id=?1 WHERE campaign_id=?2",
@@ -379,11 +394,17 @@ pub(super) fn enrich(
     connection: &Connection,
     mut record: NotificationRecord,
 ) -> Result<NotificationRecord, StorageError> {
-    let campaign: Option<(String,Option<String>,Option<String>)>=connection.query_row("SELECT c.id,c.origin_source,c.origin_name FROM campaigns c JOIN notification_campaigns n ON n.campaign_id=c.id WHERE n.notification_id=?1",[&record.id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
-    if let Some((id, source, name)) = campaign {
+    let campaign = connection.query_row(
+        "SELECT c.id,c.origin_source,c.origin_name,c.expires_at_utc FROM campaigns c
+         JOIN notification_campaigns n ON n.campaign_id=c.id WHERE n.notification_id=?1",
+        [&record.id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?;
+    if let Some((id, source, name, expires_at)) = campaign {
         record.campaign_id = Some(id.clone());
         record.origin_source = source.as_deref().and_then(parse_source);
         record.origin_name = name;
+        record.expires_at_utc = expires_at;
         let mut statement = connection
             .prepare("SELECT DISTINCT source FROM campaign_members WHERE campaign_id=?1")?;
         let sources = statement

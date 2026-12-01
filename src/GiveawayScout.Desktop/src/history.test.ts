@@ -12,18 +12,42 @@ const other: NotificationRecord = { ...merged, id: "other", title: "Different ON
 
 describe("campaign history", () => {
   it("lists sources in the product priority order", () => {
-    expect(sourceCatalog.map(source => source.source)).toEqual(["freeSteamKeys", "giveeClub", "gamesForFarm", "zeros"]);
+    expect(sourceCatalog.map(source => source.source)).toEqual(["freeSteamKeys", "giveeClub", "gamesForFarm", "zeros", "gamerPower", "epicGamesStore", "steamDb"]);
   });
-  it("places the origin first and preserves all attribution without repeating a single origin", () => {
+  it("shows the known campaign origin and omits attribution to detectors", () => {
     expect(notificationOriginName(merged)).toBe("Givee Club");
-    expect(notificationDetectorNames(merged)).toBe("FreeSteamKeys, Givee Club");
+    expect(notificationDetectorNames(merged)).toBeNull();
+    expect(notificationDetectorNames({ ...merged, detectedSources: ["freeSteamKeys"] })).toBeNull();
+    expect(notificationDetectorNames({ ...merged, originSource: null })).toBeNull();
+    expect(detectedSources(merged)).toEqual(["freeSteamKeys", "giveeClub"]);
     expect(notificationDetectorNames(other)).toBeNull();
-    expect(notificationOriginName({ ...merged, originSource: null, originName: "Gleam" })).toBe("Gleam");
+  });
+  it("shows detector attribution for an external campaign origin", () => {
+    const external = { ...merged, originSource: null, originName: "Gleam" };
+    expect(notificationOriginName(external)).toBe("Gleam");
+    expect(notificationDetectorNames(external)).toBe("FreeSteamKeys, Givee Club");
+  });
+  it("preserves an external origin and ignores unrecognized historical detectors", () => {
+    const record = { ...merged, originSource: null, originName: "Gleam",
+      detectedSources: ["retiredFeed", "gamerPower"] as NotificationRecord["detectedSources"] };
+    expect(notificationOriginName(record)).toBe("Gleam");
+    expect(detectedSources(record)).toEqual(["gamerPower"]);
+    expect(notificationDetectorNames(record)).toBe("GamerPower");
+  });
+  it("leaves an unrecognized source-only historical row without an origin label", () => {
+    const legacy = { ...merged, source: "retiredFeed", originSource: null, originName: null, detectedSources: undefined };
+    expect(notificationOriginName(legacy)).toBeNull();
+    expect(notificationDetectorNames(legacy)).toBeNull();
   });
   it("supports older PascalCase source-only notification records", () => {
     const legacy = { ...merged, source: "FreeSteamKeys", originName: undefined, originSource: undefined, detectedSources: undefined };
     expect(detectedSources(legacy)).toEqual(["freeSteamKeys"]);
     expect(notificationDetectorNames(legacy)).toBeNull();
     expect(notificationOriginName(legacy)).toBe("FreeSteamKeys");
+  });
+  it("shows GamerPower when a giveaway has no other identified origin", () => {
+    const gamerPower = { ...merged, source: "gamerPower", originSource: null, originName: null, detectedSources: ["gamerPower"] } satisfies NotificationRecord;
+    expect(notificationOriginName(gamerPower)).toBe("GamerPower");
+    expect(notificationDetectorNames(gamerPower)).toBeNull();
   });
 });

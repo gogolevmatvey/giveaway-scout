@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
+using FlaUI.Core.Input;
 using FlaUI.UIA3;
 
 // Bootstrap deliberately does not launch, close or click the user's application.
@@ -15,6 +17,9 @@ if (!OperatingSystem.IsWindows())
 
 try
 {
+    if (args is ["--preview-diagnostic", _, _])
+        return PreviewDiagnostics.Run(args[1], args[2]);
+
     using var automation = new UIA3Automation();
     if (args is ["--self-check"])
     {
@@ -25,11 +30,12 @@ try
 
     var validArguments = args is ["--inspect-pid" or "--test-pid", _]
         or ["--folder-dialog", _, "cancel" or "select", _]
-        or ["--watch-log-folder", _, "default" or "custom", _];
+        or ["--watch-log-folder", _, "default" or "custom", _]
+        or ["--drag-source-order", _, _, _];
     if (!validArguments
         || !int.TryParse(args[1], out var pid) || pid <= 0)
     {
-        Console.Error.WriteLine("Usage: --self-check | --inspect-pid <PID> | --test-pid <TEST PID> | --folder-dialog <TEST PID> cancel|select <owned root> | --watch-log-folder <TEST PID> default|custom <owned root>");
+        Console.Error.WriteLine("Usage: --self-check | --inspect-pid <PID> | --test-pid <TEST PID> | --folder-dialog <TEST PID> cancel|select <owned root> | --watch-log-folder <TEST PID> default|custom <owned root> | --drag-source-order <TEST PID> <owned root> <viewport JSON>");
         return 2;
     }
 
@@ -47,6 +53,11 @@ try
         var window = UniqueOwnedVisibleWindow(automation, windows, pid,
             name => name == "Giveaway Scout [TEST]", "isolated TEST main window")
             ?? throw new InvalidOperationException("Refusing actions: selected process is not the isolated TEST window.");
+        if (args[0] == "--drag-source-order")
+        {
+            DragSourceOrder(window, pid, OwnedRoot(args[2]), args[3]);
+            return 0;
+        }
         if (args[0] is "--folder-dialog" or "--watch-log-folder")
         {
             var root = OwnedRoot(args[3]);
@@ -149,6 +160,95 @@ static bool IsOwnedVisibleHandle(nint handle, int pid)
     return handle != 0 && OwnedWindowsApi.IsWindowVisible(handle)
         && OwnedWindowsApi.GetWindowThreadProcessId(handle, out var ownerPid) != 0
         && ownerPid == (uint)pid;
+}
+
+static void DragSourceOrder(Window ownedWindow, int pid, string root, string viewportJson)
+{
+    var vmRuns = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "GiveawayScoutVmTests", "runs");
+    var vmTemp = Directory.GetParent(root);
+    var vmRun = vmTemp?.Parent;
+    if (vmTemp?.Name != "temp" || vmRun is null || !Guid.TryParseExact(vmRun.Name, "N", out _)
+        || !string.Equals(vmRun.Parent?.FullName, vmRuns, StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("Real pointer gestures require an owned Windows VM test run.");
+
+    using var document = JsonDocument.Parse(viewportJson);
+    var viewport = document.RootElement;
+    var ratio = viewport.GetProperty("dpr").GetDouble();
+    var width = viewport.GetProperty("width").GetInt32();
+    var height = viewport.GetProperty("height").GetInt32();
+    if (!double.IsFinite(ratio) || ratio <= 0 || width <= 0 || height <= 0)
+        throw new InvalidOperationException("The measured WebView2 viewport is invalid.");
+
+    var window = NativeHandle(ownedWindow);
+    if (OwnedWindowsApi.GetForegroundWindow() != window)
+    {
+        ownedWindow.Focus();
+        if (!SpinWait.SpinUntil(() => OwnedWindowsApi.GetForegroundWindow() == window, 750))
+            throw new InvalidOperationException("The owned TEST window could not be brought to the foreground.");
+    }
+    var previousDpi = OwnedWindowsApi.SetThreadDpiAwarenessContext(new nint(-4));
+    if (previousDpi == 0) throw new InvalidOperationException("Could not use physical screen coordinates.");
+    try
+    {
+        var origin = new OwnedWindowsApi.Point();
+        if (!OwnedWindowsApi.GetClientRect(window, out var client) || !OwnedWindowsApi.ClientToScreen(window, ref origin))
+            throw new InvalidOperationException("Could not measure the owned window client area.");
+        if (client.Left != 0 || client.Top != 0 ||
+            Math.Abs(client.Right - width * ratio) > 2 || Math.Abs(client.Bottom - height * ratio) > 2)
+            throw new InvalidOperationException($"Viewport does not match owned client pixels: {width}×{height} at {ratio}, client {client.Right}×{client.Bottom}.");
+
+        OwnedWindowsApi.Point ScreenPoint(string property)
+        {
+            var point = viewport.GetProperty(property);
+            var x = point.GetProperty("x").GetInt32();
+            var y = point.GetProperty("y").GetInt32();
+            if (x < 0 || x >= width || y < 0 || y >= height)
+                throw new InvalidOperationException("Drag point is outside the WebView2 viewport.");
+            return new OwnedWindowsApi.Point
+            {
+                X = origin.X + (int)Math.Round(x * ratio),
+                Y = origin.Y + (int)Math.Round(y * ratio)
+            };
+        }
+
+        void RequireOwnedHit(OwnedWindowsApi.Point point)
+        {
+            if (point.X < origin.X || point.X >= origin.X + client.Right ||
+                point.Y < origin.Y || point.Y >= origin.Y + client.Bottom ||
+                !IsOwnedVisibleHandle(window, pid) || OwnedWindowsApi.GetForegroundWindow() != window ||
+                OwnedWindowsApi.GetAncestor(OwnedWindowsApi.WindowFromPoint(point), 2) != window)
+                throw new InvalidOperationException($"Drag point ({point.X},{point.Y}) does not hit the foreground TEST client.");
+        }
+
+        var from = ScreenPoint("from");
+        var to = ScreenPoint("to");
+        RequireOwnedHit(from);
+        RequireOwnedHit(to);
+        Mouse.MoveTo(from.X, from.Y);
+        RequireOwnedHit(from);
+        try
+        {
+            Mouse.Down(MouseButton.Left);
+            const int steps = 16;
+            for (var step = 1; step <= steps; step++)
+            {
+                Thread.Sleep(24);
+                var point = new OwnedWindowsApi.Point
+                {
+                    X = from.X + (to.X - from.X) * step / steps,
+                    Y = from.Y + (to.Y - from.Y) * step / steps
+                };
+                RequireOwnedHit(point);
+                Mouse.MoveTo(point.X, point.Y);
+            }
+            Thread.Sleep(80);
+            RequireOwnedHit(to);
+        }
+        finally { Mouse.Up(MouseButton.Left); }
+        Console.WriteLine($"PASS: dragged in TEST PID {pid} from ({from.X},{from.Y}) to ({to.X},{to.Y}).");
+    }
+    finally { _ = OwnedWindowsApi.SetThreadDpiAwarenessContext(previousDpi); }
 }
 
 static Window? UniqueOwnedVisibleWindow(UIA3Automation automation,
@@ -391,10 +491,36 @@ static void CloseNewShellFolder(dynamic shell, long handle, string expected)
 
 static class OwnedWindowsApi
 {
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Point { internal int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Rect { internal int Left, Top, Right, Bottom; }
+
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool IsWindowVisible(nint handle);
 
     [DllImport("user32.dll")]
     internal static extern uint GetWindowThreadProcessId(nint handle, out uint processId);
+
+    [DllImport("user32.dll")]
+    internal static extern nint SetThreadDpiAwarenessContext(nint context);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool GetClientRect(nint window, out Rect rect);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool ClientToScreen(nint window, ref Point point);
+
+    [DllImport("user32.dll")]
+    internal static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    internal static extern nint WindowFromPoint(Point point);
+
+    [DllImport("user32.dll")]
+    internal static extern nint GetAncestor(nint window, uint flags);
 }

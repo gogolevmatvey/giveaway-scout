@@ -11,7 +11,7 @@ struct FixtureFetcher {
 }
 
 impl PageFetcher for FixtureFetcher {
-    async fn get_text(&self, url: &'static str) -> Result<String, PageFetchError> {
+    async fn get_text(&self, url: &str) -> Result<String, PageFetchError> {
         match self.responses.get(url).expect("fixture URL should exist") {
             Ok(html) => Ok((*html).to_owned()),
             Err(message) => Err(PageFetchError::Message((*message).to_owned())),
@@ -42,6 +42,51 @@ async fn checks_enabled_sources_and_combines_items() {
 }
 
 #[tokio::test]
+async fn games_for_farm_hidden_card_reaches_history_through_the_feed_fetch() {
+    let mut database = Database::open_in_memory().unwrap();
+    let mut settings = database.settings().unwrap();
+    settings.games_for_farm_adult_notifications_enabled = true;
+    settings.language_code = Some("ru".to_owned());
+    database.update_settings(&settings).unwrap();
+
+    let baseline = FixtureFetcher {
+        responses: HashMap::from([(
+            GAMES_FOR_FARM_FEED_URL,
+            Ok(include_str!("fixtures/html/games-for-farm.html")),
+        )]),
+    };
+    let first = check_sources(&baseline, false, true, false, false).await;
+    assert!(
+        apply_source_check(&mut database, first)
+            .unwrap()
+            .new_items
+            .is_empty()
+    );
+
+    let hidden = FixtureFetcher {
+        responses: HashMap::from([(
+            GAMES_FOR_FARM_FEED_URL,
+            Ok(r#"<div class="razdachi__card">
+                <div class="razdachi__card-image adult">
+                    <img src="https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1077410/header.jpg">
+                </div>
+                <a class="card-content__title" href="/user#settings">Content 18+</a>
+            </div>"#),
+        )]),
+    };
+    let updated = check_sources(&hidden, false, true, false, false).await;
+    let outcome = apply_source_check(&mut database, updated).unwrap();
+    assert!(outcome.failures.is_empty());
+    assert_eq!(outcome.new_items.len(), 1);
+    let records = database.notifications().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].title, "Новая раздача 18+");
+    assert_eq!(records[0].url, "https://give.gamesforfarm.com/");
+    assert!(!serde_json::to_string(&outcome).unwrap().contains("1077410"));
+    assert!(!serde_json::to_string(&records).unwrap().contains("1077410"));
+}
+
+#[tokio::test]
 async fn free_steam_keys_is_first_without_reordering_each_feed() {
     let fetcher = FixtureFetcher {
         responses: HashMap::from([
@@ -62,7 +107,15 @@ async fn free_steam_keys_is_first_without_reordering_each_feed() {
     };
     let result = check_sources(&fetcher, true, true, true, true).await;
     assert!(result.failures.is_empty());
-    assert_eq!(result.checked_sources, GiveawaySource::ALL);
+    assert_eq!(
+        result.checked_sources,
+        [
+            GiveawaySource::FreeSteamKeys,
+            GiveawaySource::GiveeClub,
+            GiveawaySource::GamesForFarm,
+            GiveawaySource::Zeros
+        ]
+    );
     assert_eq!(result.items.len(), 6);
     assert_eq!(result.items[0].source, GiveawaySource::FreeSteamKeys);
     assert_eq!(result.items[2].source, GiveawaySource::GiveeClub);

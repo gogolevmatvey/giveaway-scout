@@ -467,17 +467,17 @@ h2 {
   font-size: 12px;
 }
 
-:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .update-notes, .app-scrollbar)::-webkit-scrollbar {
+:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .app-scrollbar)::-webkit-scrollbar {
   width: 12px;
   height: 12px;
 }
 
-:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .update-notes, .app-scrollbar)::-webkit-scrollbar-track,
-:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .update-notes, .app-scrollbar)::-webkit-scrollbar-corner {
+:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .app-scrollbar)::-webkit-scrollbar-track,
+:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .app-scrollbar)::-webkit-scrollbar-corner {
   background: transparent;
 }
 
-:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .update-notes, .app-scrollbar)::-webkit-scrollbar-thumb {
+:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .app-scrollbar)::-webkit-scrollbar-thumb {
   min-height: 32px;
   border: 2px solid transparent;
   border-radius: 999px;
@@ -485,22 +485,22 @@ h2 {
   background-clip: padding-box;
 }
 
-:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .update-notes, .app-scrollbar)::-webkit-scrollbar-thumb:hover {
+:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .app-scrollbar)::-webkit-scrollbar-thumb:hover {
   background-color: #7888a6;
 }
 
-:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .update-notes, .app-scrollbar)::-webkit-scrollbar-thumb:active {
+:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .app-scrollbar)::-webkit-scrollbar-thumb:active {
   background-color: #94a4c2;
 }
 
-:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .update-notes, .app-scrollbar)::-webkit-scrollbar-button {
+:is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .app-scrollbar)::-webkit-scrollbar-button {
   display: none;
   width: 0;
   height: 0;
 }
 
 @supports not selector(::-webkit-scrollbar) {
-  :is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .update-notes, .app-scrollbar) {
+  :is(.source-list, .history-list, .settings-dialog-scrollable .settings-content, .app-scrollbar) {
     scrollbar-width: thin;
     scrollbar-color: #59667e transparent;
   }
@@ -1143,6 +1143,28 @@ h2 {
   margin-top: 18px;
 }
 
+.update-confirmation[open] {
+  position: fixed;
+  inset: 0;
+  width: min(480px, calc(100vw - 32px));
+  height: fit-content;
+  max-height: calc(100vh - 32px);
+  margin: auto;
+}
+
+.update-confirmation::backdrop {
+  background: rgb(18 25 42 / 48%);
+  backdrop-filter: blur(3px);
+}
+
+.update-confirmation p {
+  margin-top: 12px;
+  color: #c6cedf;
+  line-height: 1.5;
+}
+
+.update-confirmation .dialog-actions { flex-wrap: wrap; }
+
 .test-notification-button {
   display: flex;
   align-items: center;
@@ -1203,6 +1225,7 @@ h2 {
 
 .settings-footer-main { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; }
 .settings-footer-status { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+.settings-footer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; max-width: 100%; margin-inline-start: auto; }
 .settings-footer .dialog-actions { flex: 0 0 auto; margin: 0 0 0 auto; }
 .settings-footer .dialog-error { margin: 0; text-align: left; overflow-wrap: anywhere; }
 .settings-draft-status { margin: 0; font-size: 12px; }
@@ -1348,6 +1371,7 @@ h2 {
 .history-item-main { flex: 1; }
 .history-open:disabled { cursor: wait; opacity: .7; }
 .history-item small { line-height: 1.5; overflow-wrap: anywhere; }
+.history-item .history-expiry { display: block; color: #bfcaff; }
 .history-item-actions { display: grid; justify-items: end; gap: 8px; padding-top: 1px; }
 .mark-read-button { position: relative; z-index: 1; padding: 4px 7px; flex-shrink: 0; }
 .empty-state { min-height: 80px; }
@@ -1511,6 +1535,63 @@ body:has(.settings-backdrop) { overflow: hidden; }
 .settings-panel .input-setting .app-select { width: 230px; max-width: 100%; }
 .source-setting.setting-card { grid-template-columns: minmax(0, 1fr); min-height: 62px; }
 
+.source-order-toolbar,
+.source-order-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.source-order-toolbar > .setting-hint {
+  flex: 1 1 220px;
+  margin: 0;
+}
+
+.source-order-toolbar > button,
+.source-order-actions > button { width: auto; }
+
+.source-order-editor {
+  display: grid;
+  gap: 8px;
+}
+
+.source-order-list {
+  display: grid;
+  gap: 5px;
+}
+
+.source-order-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 3px 8px;
+  border: 1px solid #343d50;
+  border-radius: 9px;
+  background: #222938;
+}
+
+.source-order-item[data-insert="before"] { box-shadow: 0 -3px #7889db; }
+.source-order-item[data-insert="after"] { box-shadow: 0 3px #7889db; }
+.source-order-item .icon-button { width: 32px; height: 32px; }
+.source-order-name { font-weight: 600; overflow-wrap: anywhere; }
+.source-order-handle { touch-action: none; user-select: none; }
+.source-order-handle:not(:disabled) { cursor: grab; }
+.source-order-handle:not(:disabled):active { cursor: grabbing; }
+.source-order-item .icon-button[aria-disabled="true"] { opacity: .45; cursor: default; }
+.source-order-actions { justify-content: flex-end; }
+
+.source-order-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* The complete label remains clickable; the checkbox is the row's right action. */
 .setting-card.check-setting-details > span { grid-column: 1; grid-row: 1; min-width: 0; }
 .setting-card.check-setting-details > input[type="checkbox"] {
@@ -1555,6 +1636,10 @@ body:has(.settings-backdrop) { overflow: hidden; }
   gap: 5px;
   margin: 7px 0 0 26px;
 }
+
+.source-setting-note a { color: #c7d0ff; }
+.epic-country-setting .app-select { min-width: 0; }
+.epic-country-setting .app-select-trigger[aria-invalid="true"] { border-color: #d96a73; }
 
 .source-interval-settings > .source-setting + .source-setting {
   margin-top: 0;
@@ -1658,9 +1743,53 @@ body:has(.settings-backdrop) { overflow: hidden; }
 }
 
 .update-notes {
-  font: inherit;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
   max-height: 180px;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: 2px 8px 2px 2px;
+  scrollbar-gutter: stable;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.update-notes:focus-visible {
+  outline: 2px solid #7889db;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.update-notes :is(h1, h2, h3, h4, h5, h6, p, ul, ol, pre, blockquote) {
+  margin: 0 0 8px;
+}
+
+.update-notes > :last-child { margin-bottom: 0; }
+.update-notes h1 { font-size: 16px; line-height: 1.35; }
+.update-notes h2 { font-size: 14px; }
+.update-notes :is(h3, h4, h5, h6) { font-size: 13px; }
+.update-notes :is(ul, ol) { padding-inline-start: 20px; }
+.update-notes li + li { margin-top: 4px; }
+.update-notes li > :is(ul, ol) { margin-block: 4px 0; }
+
+.update-notes :is(code, pre) {
+  border-radius: 4px;
+  background: #30394f;
+  color: #e2e9fa;
+}
+
+.update-notes code {
+  padding: 1px 4px;
+  font-family: Consolas, ui-monospace, monospace;
+  font-size: 0.92em;
+}
+
+.update-notes pre {
+  padding: 8px;
+  white-space: pre-wrap;
+}
+
+.update-notes pre code { padding: 0; }
+
+.update-notes blockquote {
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid #59667e;
 }

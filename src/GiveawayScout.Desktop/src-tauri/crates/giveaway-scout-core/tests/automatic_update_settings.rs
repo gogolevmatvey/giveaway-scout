@@ -58,9 +58,11 @@ fn schema_15_migration_preserves_preferences_and_round_trips_both_choices() {
     let connection = Connection::open(&path).unwrap();
     assert_eq!(
         connection
-            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
-                row.get::<_, i64>(0)
-            })
+            .query_row(
+                "SELECT MAX(version) FROM schema_migrations WHERE version<=16",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
             .unwrap(),
         16
     );
@@ -90,9 +92,11 @@ fn failed_schema_16_migration_rolls_back_and_can_retry() {
     assert!(!connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('settings') WHERE name='automatic_update_checks')", [], |row| row.get::<_, bool>(0)).unwrap());
     assert_eq!(
         connection
-            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
-                row.get::<_, i64>(0)
-            })
+            .query_row(
+                "SELECT MAX(version) FROM schema_migrations WHERE version<=16",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
             .unwrap(),
         15
     );

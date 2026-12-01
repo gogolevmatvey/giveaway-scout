@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { verifyComponentInstallerScript, verifyComponentInstallerTranslations, verifyInstallerScript } from './check-installer-bundle.mjs';
-import { windowsComponentsOverlay } from './prepare-windows-components.mjs';
+import { verifyWindowsCliImports, windowsComponentsOverlay } from './prepare-windows-components.mjs';
 
 const repository=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const tauri=path.join(repository,'src/GiveawayScout.Desktop/src-tauri');
@@ -27,6 +27,41 @@ test('Windows x64 uses a project-owned component template only at packaging time
   assert.deepEqual(overlay.bundle.resources,{[executable]:'giveaway-scout-cli.exe'});
   assert.equal(overlay.bundle.windows.nsis.template,windows.bundle.windows.nsis.template);
   assert.equal(config.bundle.resources,undefined,'Plain cargo tests must not require a CLI payload');
+});
+
+test('Windows CLI packaging rejects imports that need the Visual C++ Redistributable',()=>{
+  const cliWithImports = (dlls) => {
+    const bytes = Buffer.alloc(0x400);
+    const pe = 0x80, optional = pe + 24, section = optional + 0xf0;
+    const rva = 0x1000, start = 0x200;
+    bytes.write('MZ');
+    bytes.writeUInt32LE(pe, 0x3c);
+    bytes.write('PE\0\0', pe);
+    bytes.writeUInt16LE(0x8664, pe + 4);
+    bytes.writeUInt16LE(1, pe + 6);
+    bytes.writeUInt16LE(0xf0, pe + 20);
+    bytes.writeUInt16LE(0x20b, optional);
+    bytes.writeUInt32LE(16, optional + 108);
+    bytes.writeUInt32LE(rva, optional + 120);
+    bytes.writeUInt32LE((dlls.length + 1) * 20, optional + 124);
+    bytes.writeUInt32LE(rva, section + 12);
+    bytes.writeUInt32LE(0x200, section + 16);
+    bytes.writeUInt32LE(start, section + 20);
+    let name = 0x300;
+    for (const [index, dll] of dlls.entries()) {
+      bytes.writeUInt32LE(rva + name - start, start + index * 20 + 12);
+      name += bytes.write(`${dll}\0`, name);
+    }
+    return bytes;
+  };
+  const system = ['KERNEL32.dll', 'ucrtbase.dll', 'api-ms-win-crt-runtime-l1-1-0.dll'];
+  verifyWindowsCliImports(cliWithImports(system));
+  for (const dll of ['VCRUNTIME140.dll', 'vcruntime140_1.DLL', 'MSVCP140.dll']) {
+    assert.throws(() => verifyWindowsCliImports(cliWithImports([...system, dll])),
+      { message: `CLI and installer helper require ${dll}. Build with a static Visual C++ runtime.` });
+  }
+  assert.throws(() => verifyWindowsCliImports(cliWithImports(system).subarray(0, 0x220)),
+    /Truncated CLI PE section contents/);
 });
 
 test('component setup keeps GUI optional, CLI opt-in, safe process checks and preserved update selection',()=>{
@@ -96,6 +131,20 @@ test('updater handoff captures the native open error and accepts only exited or 
   assert.match(wait,/\$ScoutWaitPath != "\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe"\r?\n\s*\$\{AndIf\} \$ScoutWaitPath != "\$INSTDIR\\giveaway-scout-cli\.exe"/);
   assert.match(wait,/WaitForSingleObject\(p \$ScoutWaitHandle, i30000\)i\.r0'\r?\n\s*StrCpy \$ScoutWaitResult \$0\r?\n\s*System::Call 'kernel32::CloseHandle\(p \$ScoutWaitHandle\)'/);
   assert.doesNotMatch(wait,/TerminateProcess|RmShutdown/);
+});
+
+test('legacy updater without a parent PID retries only busy installed executables',()=>{
+  const source=fs.readFileSync(path.join(tauri,'installer/components.nsi'),'utf8');
+  const init=source.match(/^Function \.onInit\r?\n([\s\S]*?)^FunctionEnd/m)?.[1];
+  const wait=source.match(/^Function ScoutWaitForParent\r?\n([\s\S]*?)^FunctionEnd/m)?.[1];
+  const check=source.match(/^Function \$\{Prefix\}ScoutCheckProcesses\r?\n([\s\S]*?)^FunctionEnd/m)?.[1];
+  assert(init && wait && check);
+  const legacy=wait.slice(wait.indexOf('"/WAITPID="'),wait.indexOf('  ; Never wait on'));
+  assert.match(legacy,/\$\{If\} \$\{Errors\}[\s\S]*\$\{If\} \$UpdateMode = 1[\s\S]*GetTickCount\(\)i\.s'\r?\n\s*Pop \$ScoutLegacyWaitStarted/);
+  assert.match(init,/Call ScoutWaitForParent\r?\n\s*Call ScoutCheckProcesses\r?\n\s*StrCpy \$ScoutLegacyWaitStarted ""/);
+  assert.match(check,/scout_process_retry:\r?\n\s*!insertmacro RestartManager_StartSession/);
+  assert.match(check,/RestartManager_EndSession[^\r\n]*\r?\n\s*\$\{IfThen\} \$0 = 0[^\r\n]*\r?\n\s*\$\{If\} \$0 != 234[\s\S]*?Call \$\{Prefix\}ScoutFail[\s\S]*?\$\{EndIf\}\r?\n\s*!if "\$\{Prefix\}" == ""\r?\n\s*\$\{If\} \$ScoutLegacyWaitStarted != ""/);
+  assert.match(check,/IntOp \$1 \$1 - \$ScoutLegacyWaitStarted\r?\n\s*\$\{If\} \$1 >= 0\r?\n\s*\$\{AndIf\} \$1 < 10000\r?\n\s*Sleep 200\r?\n\s*Goto scout_process_retry/);
 });
 
 test('component instructions and descriptions are localized and Russian uses guillemets',()=>{

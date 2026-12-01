@@ -17,7 +17,7 @@ impl RedirectResolver for NoResolver {
 
 struct StaticFetcher(Vec<GiveawayItem>);
 impl SourceFetcher for StaticFetcher {
-    fn check(&self, source: GiveawaySource) -> SourceFuture<'_> {
+    fn check(&self, source: GiveawaySource, _: Option<String>) -> SourceFuture<'_> {
         Box::pin(async move {
             SourceCheckResult {
                 checked_sources: vec![source],
@@ -161,7 +161,7 @@ struct SlowFetcher {
     active: Arc<AtomicUsize>,
 }
 impl SourceFetcher for SlowFetcher {
-    fn check(&self, source: GiveawaySource) -> SourceFuture<'_> {
+    fn check(&self, source: GiveawaySource, _: Option<String>) -> SourceFuture<'_> {
         Box::pin(async move {
             if source == GiveawaySource::GiveeClub {
                 self.active.fetch_add(1, Ordering::SeqCst);
@@ -350,7 +350,7 @@ struct BlockingResolver {
 
 struct SignallingFetcher(Arc<Notify>);
 impl SourceFetcher for SignallingFetcher {
-    fn check(&self, source: GiveawaySource) -> SourceFuture<'_> {
+    fn check(&self, source: GiveawaySource, _: Option<String>) -> SourceFuture<'_> {
         Box::pin(async move {
             self.0.notify_one();
             SourceCheckResult {

@@ -37,7 +37,9 @@ Examples:
 Copy the full record ID from history or a console notification.
 read marks a record after successful output; open after the browser launcher succeeds.
 read --all affects the entire history and accepts no filters.
-Source names: freeSteamKeys, giveeClub, gamesForFarm, zeros
+Source names: freeSteamKeys, giveeClub, gamesForFarm, zeros, gamerPower, epicGamesStore, steamDb
+Set epicGamesCountry to your Epic store country (e.g. US) before enabling epicGamesStoreEnabled.
+GamerPower data provided by https://www.gamerpower.com/
 Stores: steam, epicGames, gog, unknown
 Current items are silently remembered on the first run unless notify-current is selected.
 GUI and CLI use the same profile in turn; quit the other program first.

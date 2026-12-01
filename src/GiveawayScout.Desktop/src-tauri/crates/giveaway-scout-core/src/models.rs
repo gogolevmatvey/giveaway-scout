@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+pub(crate) const HIDDEN_GAMES_FOR_FARM_ID_PREFIX: &str = "hidden18:";
+pub(crate) const GAMES_FOR_FARM_GIVEAWAYS_URL: &str = "https://give.gamesforfarm.com/";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GiveawaySource {
@@ -7,14 +10,20 @@ pub enum GiveawaySource {
     GamesForFarm,
     Zeros,
     FreeSteamKeys,
+    GamerPower,
+    EpicGamesStore,
+    SteamDb,
 }
 
 impl GiveawaySource {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::FreeSteamKeys,
         Self::GiveeClub,
         Self::GamesForFarm,
         Self::Zeros,
+        Self::GamerPower,
+        Self::EpicGamesStore,
+        Self::SteamDb,
     ];
 
     pub const fn tracking_prefix(self) -> &'static str {
@@ -23,6 +32,9 @@ impl GiveawaySource {
             Self::GamesForFarm => "GamesForFarm",
             Self::Zeros => "Zeros",
             Self::FreeSteamKeys => "FreeSteamKeys",
+            Self::GamerPower => "GamerPower",
+            Self::EpicGamesStore => "EpicGamesStore",
+            Self::SteamDb => "SteamDb",
         }
     }
 
@@ -32,6 +44,9 @@ impl GiveawaySource {
             Self::GamesForFarm => "gamesForFarm",
             Self::Zeros => "zeros",
             Self::FreeSteamKeys => "freeSteamKeys",
+            Self::GamerPower => "gamerPower",
+            Self::EpicGamesStore => "epicGamesStore",
+            Self::SteamDb => "steamDb",
         }
     }
 }
@@ -113,6 +128,15 @@ impl GiveawayKind {
             Self::Raffle => "raffle",
         }
     }
+
+    pub const fn hidden_games_for_farm_title(self, russian: bool) -> &'static str {
+        match (self, russian) {
+            (Self::Giveaway, true) => "Новая раздача 18+",
+            (Self::Raffle, true) => "Новый розыгрыш 18+",
+            (Self::Giveaway, false) => "New 18+ giveaway",
+            (Self::Raffle, false) => "New 18+ raffle",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +156,11 @@ impl GiveawayItem {
     pub fn tracking_key(&self) -> String {
         format!("{}:{}", self.source.tracking_prefix(), self.source_id)
     }
+
+    pub fn is_hidden_games_for_farm_adult(&self) -> bool {
+        self.source == GiveawaySource::GamesForFarm
+            && self.source_id.starts_with(HIDDEN_GAMES_FOR_FARM_ID_PREFIX)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,15 +177,28 @@ pub struct AppSettings {
     pub check_interval_minutes: u32,
     #[serde(default)]
     pub source_check_intervals: SourceCheckIntervals,
+    /// An empty list uses the default display order. Older updates may omit this field.
+    #[serde(default)]
+    pub source_display_order: Option<Vec<GiveawaySource>>,
     pub http_timeout_seconds: u32,
     pub http_retry_count: u32,
     pub givee_club_enabled: bool,
     pub games_for_farm_enabled: bool,
+    #[serde(default)]
+    pub games_for_farm_adult_notifications_enabled: bool,
     /// Opt-in: this source does not provide an encrypted connection.
     #[serde(default)]
     pub zeros_enabled: bool,
     #[serde(default = "enabled_by_default")]
     pub free_steam_keys_enabled: bool,
+    #[serde(default)]
+    pub gamer_power_enabled: bool,
+    #[serde(default)]
+    pub epic_games_store_enabled: bool,
+    #[serde(default)]
+    pub epic_games_country: Option<String>,
+    #[serde(default)]
+    pub steam_db_enabled: bool,
     #[serde(default = "enabled_by_default")]
     pub steam_notifications_enabled: bool,
     #[serde(default = "enabled_by_default")]
@@ -194,6 +236,9 @@ pub struct SourceCheckIntervals {
     pub givee_club: u32,
     pub games_for_farm: u32,
     pub zeros: u32,
+    pub gamer_power: u32,
+    pub epic_games_store: u32,
+    pub steam_db: u32,
 }
 
 impl SourceCheckIntervals {
@@ -203,6 +248,9 @@ impl SourceCheckIntervals {
             GiveawaySource::GiveeClub => self.givee_club,
             GiveawaySource::GamesForFarm => self.games_for_farm,
             GiveawaySource::Zeros => self.zeros,
+            GiveawaySource::GamerPower => self.gamer_power,
+            GiveawaySource::EpicGamesStore => self.epic_games_store,
+            GiveawaySource::SteamDb => self.steam_db,
         }
     }
 }
@@ -214,6 +262,9 @@ impl Default for SourceCheckIntervals {
             givee_club: 60,
             games_for_farm: 60,
             zeros: 60,
+            gamer_power: 60,
+            epic_games_store: 60,
+            steam_db: 60,
         }
     }
 }
@@ -231,6 +282,12 @@ fn default_log_file_count() -> u32 {
 }
 
 impl AppSettings {
+    pub(crate) const fn allows_hidden_games_for_farm_adult(&self) -> bool {
+        self.games_for_farm_enabled
+            && self.steam_notifications_enabled
+            && self.games_for_farm_adult_notifications_enabled
+    }
+
     pub const fn check_interval_for(&self, source: GiveawaySource) -> u32 {
         self.source_check_intervals.for_source(source)
     }
@@ -241,6 +298,11 @@ impl AppSettings {
             GiveawaySource::GamesForFarm => self.games_for_farm_enabled,
             GiveawaySource::Zeros => self.zeros_enabled,
             GiveawaySource::FreeSteamKeys => self.free_steam_keys_enabled,
+            GiveawaySource::GamerPower => self.gamer_power_enabled,
+            GiveawaySource::EpicGamesStore => {
+                self.epic_games_store_enabled && self.epic_games_country.is_some()
+            }
+            GiveawaySource::SteamDb => self.steam_db_enabled,
         }
     }
 
@@ -259,12 +321,18 @@ impl Default for AppSettings {
         Self {
             check_interval_minutes: 60,
             source_check_intervals: SourceCheckIntervals::default(),
+            source_display_order: Some(Vec::new()),
             http_timeout_seconds: 30,
             http_retry_count: 2,
             givee_club_enabled: true,
             games_for_farm_enabled: true,
+            games_for_farm_adult_notifications_enabled: false,
             zeros_enabled: false,
             free_steam_keys_enabled: true,
+            gamer_power_enabled: false,
+            epic_games_store_enabled: false,
+            epic_games_country: None,
+            steam_db_enabled: false,
             steam_notifications_enabled: true,
             epic_games_notifications_enabled: true,
             gog_notifications_enabled: true,
@@ -333,6 +401,29 @@ pub struct NotificationRecord {
     pub delivery_state: String,
     pub delivery_attempts: u32,
     pub last_delivery_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_utc: Option<String>,
+}
+
+impl NotificationRecord {
+    pub fn is_hidden_games_for_farm_adult(&self) -> bool {
+        self.source == GiveawaySource::GamesForFarm.storage_name()
+            && self.tracking_key.as_deref().is_some_and(|key| {
+                key.strip_prefix("GamesForFarm:")
+                    .is_some_and(|id| id.starts_with(HIDDEN_GAMES_FOR_FARM_ID_PREFIX))
+            })
+    }
+
+    pub fn hidden_games_for_farm_title(&self, russian: bool) -> Option<&'static str> {
+        self.is_hidden_games_for_farm_adult().then(|| {
+            let kind = if self.kind == GiveawayKind::Raffle.storage_name() {
+                GiveawayKind::Raffle
+            } else {
+                GiveawayKind::Giveaway
+            };
+            kind.hidden_games_for_farm_title(russian)
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

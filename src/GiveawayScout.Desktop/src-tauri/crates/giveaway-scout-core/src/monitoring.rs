@@ -1,20 +1,24 @@
-use std::{cell::RefCell, error::Error as _, future::Future, time::Duration};
+use std::{cell::RefCell, error::Error as _, future::Future, io, time::Duration};
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use thiserror::Error;
 
 tokio::task_local! {
     /// Each send future owns its redirect state, even when a shared client is
     /// polled concurrently or several requests run inside the same Tokio task.
-    static REDIRECT_TARGET: RefCell<Option<url::Url>>;
+    static REDIRECT_STATE: (bool, RefCell<Option<url::Url>>);
 }
 
 use crate::{
     Database, GiveawayItem, GiveawaySource, StorageError, parse_free_steam_keys,
     parse_games_for_farm, parse_givee_club, parse_zeros,
     sources::{
-        FREE_STEAM_KEYS_FEED_URL, GAMES_FOR_FARM_FEED_URL, GIVEE_CLUB_FEED_URL, ZEROS_FEED_URL,
-        fetch_zeros,
+        EPIC_GAMES_STORE_FEED_ENDPOINT, FREE_STEAM_KEYS_FEED_URL, GAMER_POWER_FEED_URL,
+        GAMES_FOR_FARM_FEED_URL, GIVEE_CLUB_FEED_URL, STEAM_DB_FEED_URL, STEAM_DB_STORE_REGION_URL,
+        ZEROS_FEED_URL,
+        epic_games_store_feed_url, fetch_zeros, parse_epic_games_store, parse_gamer_power,
+        parse_steam_db_feed, parse_steam_db_store_page, parse_steam_db_store_region,
     },
 };
 
@@ -37,7 +41,7 @@ pub enum PageFetchError {
 pub trait PageFetcher: Sync {
     fn get_text(
         &self,
-        url: &'static str,
+        url: &str,
     ) -> impl Future<Output = Result<String, PageFetchError>> + Send;
 }
 
@@ -69,10 +73,19 @@ impl HttpPageFetcher {
 }
 
 impl PageFetcher for HttpPageFetcher {
-    async fn get_text(&self, url: &'static str) -> Result<String, PageFetchError> {
+    async fn get_text(&self, url: &str) -> Result<String, PageFetchError> {
         if url == ZEROS_FEED_URL {
             // No immediate retry: Zeros permits only one connection per public IP.
             return fetch_zeros(self.timeout).await;
+        }
+        if url == GAMER_POWER_FEED_URL {
+            return self.get_http_text_with_redirects(url, false).await;
+        }
+        if url.starts_with(EPIC_GAMES_STORE_FEED_ENDPOINT)
+            || url == STEAM_DB_FEED_URL
+            || url.starts_with("https://api.steampowered.com/IStoreBrowseService/GetItems/")
+        {
+            return self.get_http_text_with_redirects(url, false).await;
         }
         self.get_http_text(url).await
     }
@@ -80,9 +93,17 @@ impl PageFetcher for HttpPageFetcher {
 
 impl HttpPageFetcher {
     async fn get_http_text(&self, url: &str) -> Result<String, PageFetchError> {
+        self.get_http_text_with_redirects(url, true).await
+    }
+
+    async fn get_http_text_with_redirects(
+        &self,
+        url: &str,
+        follow_redirects: bool,
+    ) -> Result<String, PageFetchError> {
         for attempt in 0..=self.retry_count {
-            let response = REDIRECT_TARGET
-                .scope(RefCell::new(None), async {
+            let response = REDIRECT_STATE
+                .scope((follow_redirects, RefCell::new(None)), async {
                     self.client.get(url).send().await.map_err(|error| {
                         // reqwest may attach the initial URL to connection and
                         // timeout errors after a redirect. The callback records
@@ -90,7 +111,7 @@ impl HttpPageFetcher {
                         if error.is_redirect() {
                             return error;
                         }
-                        let target = REDIRECT_TARGET.with(|target| target.borrow().clone());
+                        let target = REDIRECT_STATE.with(|(_, target)| target.borrow().clone());
                         match target {
                             Some(target) => error.with_url(target),
                             None => error,
@@ -101,6 +122,12 @@ impl HttpPageFetcher {
             match response {
                 Ok(response) => {
                     let status = response.status();
+                    if !follow_redirects && status.is_redirection() {
+                        return Err(PageFetchError::Http {
+                            status: status.as_u16(),
+                            message: format!("the source endpoint redirected the request: {url}"),
+                        });
+                    }
                     if should_retry_status(status) && attempt < self.retry_count {
                         wait_before_retry(attempt).await;
                         continue;
@@ -146,10 +173,15 @@ fn tracked_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         // The default policy still decides whether to follow or reject the
         // redirect. Rejected redirects retain reqwest's own error URL above.
-        let _ = REDIRECT_TARGET.try_with(|target| {
+        let follow = REDIRECT_STATE.try_with(|(follow, target)| {
             *target.borrow_mut() = Some(attempt.url().clone());
+            *follow
         });
-        reqwest::redirect::Policy::default().redirect(attempt)
+        if follow == Ok(false) {
+            attempt.stop()
+        } else {
+            reqwest::redirect::Policy::default().redirect(attempt)
+        }
     })
 }
 
@@ -166,7 +198,18 @@ fn is_empty_free_steam_keys_response(url: &str, status: reqwest::StatusCode) -> 
 }
 
 fn should_retry_error(error: &reqwest::Error) -> bool {
-    error.is_timeout() || error.is_connect() || error.is_body()
+    error.is_timeout() || is_connection_error(error)
+}
+
+fn is_connection_error(error: &reqwest::Error) -> bool {
+    error.is_connect()
+        || error.is_body()
+        // A socket reset while sending a request can happen after connect.
+        || std::iter::successors(error.source(), |&cause| cause.source()).any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::ConnectionReset)
+        })
 }
 
 async fn wait_before_retry(attempt: u32) {
@@ -211,7 +254,7 @@ impl SourceFailure {
                     status: error.status().expect("checked HTTP status").as_u16(),
                 }
             }
-            PageFetchError::Request(error) if error.is_connect() || error.is_body() => {
+            PageFetchError::Request(error) if is_connection_error(error) => {
                 SourceFailureReason::Connection
             }
             _ => SourceFailureReason::Unknown,
@@ -243,6 +286,9 @@ fn fetch_error_details(source: GiveawaySource, error: PageFetchError) -> String 
             GiveawaySource::FreeSteamKeys => Some(FREE_STEAM_KEYS_FEED_URL),
             GiveawaySource::GiveeClub => Some(GIVEE_CLUB_FEED_URL),
             GiveawaySource::GamesForFarm => Some(GAMES_FOR_FARM_FEED_URL),
+            GiveawaySource::GamerPower => Some(GAMER_POWER_FEED_URL),
+            GiveawaySource::EpicGamesStore => Some(EPIC_GAMES_STORE_FEED_ENDPOINT),
+            GiveawaySource::SteamDb => Some(STEAM_DB_FEED_URL),
             GiveawaySource::Zeros => None,
         }
         .map(str::to_owned)
@@ -285,29 +331,83 @@ pub struct MonitoringOutcome {
 }
 
 pub async fn check_source(fetcher: &impl PageFetcher, source: GiveawaySource) -> SourceCheckResult {
-    type SourceParser = fn(&str) -> Result<Vec<GiveawayItem>, crate::SourceParseError>;
-    let (url, parser): (&str, SourceParser) = match source {
-        GiveawaySource::FreeSteamKeys => (FREE_STEAM_KEYS_FEED_URL, parse_free_steam_keys),
-        GiveawaySource::GiveeClub => (GIVEE_CLUB_FEED_URL, parse_givee_club),
-        GiveawaySource::GamesForFarm => (GAMES_FOR_FARM_FEED_URL, parse_games_for_farm),
-        GiveawaySource::Zeros => (ZEROS_FEED_URL, parse_zeros),
-    };
+    check_source_in_region(fetcher, source, None).await
+}
+
+pub async fn check_source_in_region(
+    fetcher: &impl PageFetcher,
+    source: GiveawaySource,
+    epic_country: Option<&str>,
+) -> SourceCheckResult {
+    let parsed = source_items(fetcher, source, epic_country).await;
     let mut result = SourceCheckResult {
         checked_sources: vec![source],
         ..Default::default()
     };
-    match fetcher.get_text(url).await {
-        Ok(body) => match parser(&body) {
-            Ok(items) => result.items = items,
-            Err(error) => result
-                .failures
-                .push(SourceFailure::from_parse(source, error)),
-        },
-        Err(error) => result
-            .failures
-            .push(SourceFailure::from_fetch(source, error)),
+    match parsed {
+        Ok(items) => result.items = items,
+        Err(failure) => result.failures.push(failure),
     }
     result
+}
+
+async fn source_items(
+    fetcher: &impl PageFetcher,
+    source: GiveawaySource,
+    epic_country: Option<&str>,
+) -> Result<Vec<GiveawayItem>, SourceFailure> {
+    type Parser = fn(&str) -> Result<Vec<GiveawayItem>, crate::SourceParseError>;
+    let (url, parse): (&str, Parser) = match source {
+        GiveawaySource::FreeSteamKeys => (FREE_STEAM_KEYS_FEED_URL, parse_free_steam_keys),
+        GiveawaySource::GiveeClub => (GIVEE_CLUB_FEED_URL, parse_givee_club),
+        GiveawaySource::GamesForFarm => (GAMES_FOR_FARM_FEED_URL, parse_games_for_farm),
+        GiveawaySource::Zeros => (ZEROS_FEED_URL, parse_zeros),
+        GiveawaySource::GamerPower => (GAMER_POWER_FEED_URL, parse_gamer_power),
+        GiveawaySource::EpicGamesStore => {
+            let country = epic_country.ok_or_else(|| SourceFailure {
+                source,
+                message: "select an Epic Games Store country in settings".into(),
+                reason: SourceFailureReason::Unknown,
+            })?;
+            let url = epic_games_store_feed_url(country);
+            return fetch_parsed(fetcher, &url, source, |page| {
+                parse_epic_games_store(page, OffsetDateTime::now_utc())
+            }).await;
+        }
+        GiveawaySource::SteamDb => {
+            let candidates = fetch_parsed(fetcher, STEAM_DB_FEED_URL, source, |page| {
+                parse_steam_db_feed(page, OffsetDateTime::now_utc())
+            }).await?;
+            if candidates.is_empty() {
+                return Ok(Vec::new());
+            }
+            let country = fetch_parsed(fetcher, STEAM_DB_STORE_REGION_URL, source, parse_steam_db_store_region).await?;
+            let mut items = Vec::new();
+            for candidate in candidates {
+                let url = candidate.verification_url(&country);
+                if let Some(item) = fetch_parsed(fetcher, &url, source, |page| {
+                    parse_steam_db_store_page(&candidate, page, OffsetDateTime::now_utc())
+                }).await? {
+                    items.push(item);
+                }
+            }
+            return Ok(items);
+        }
+    };
+    fetch_parsed(fetcher, url, source, parse).await
+}
+
+async fn fetch_parsed<T>(
+    fetcher: &impl PageFetcher,
+    url: &str,
+    source: GiveawaySource,
+    parse: impl FnOnce(&str) -> Result<T, crate::SourceParseError>,
+) -> Result<T, SourceFailure> {
+    fetcher
+        .get_text(url)
+        .await
+        .map_err(|error| SourceFailure::from_fetch(source, error))
+        .and_then(|body| parse(&body).map_err(|error| SourceFailure::from_parse(source, error)))
 }
 
 /// Compatibility helper for diagnostics and fixtures. The desktop coordinator
@@ -326,6 +426,7 @@ pub async fn check_sources(
             GiveawaySource::GiveeClub => givee_club_enabled,
             GiveawaySource::GamesForFarm => games_for_farm_enabled,
             GiveawaySource::Zeros => zeros_enabled,
+            GiveawaySource::GamerPower | GiveawaySource::EpicGamesStore | GiveawaySource::SteamDb => false,
         };
         if enabled {
             let checked = check_source(fetcher, source).await;
@@ -492,7 +593,7 @@ mod tests {
         assert_ne!(cause, request_error.to_string());
         let failure = SourceFailure::from_fetch(GiveawaySource::GamesForFarm, error);
         assert_eq!(failure.reason, SourceFailureReason::Connection);
-        assert!(failure.message.starts_with(&url));
+        assert!(failure.message.starts_with(&url), "{failure:?}");
         assert!(failure.message.contains(&cause));
     }
 
@@ -598,6 +699,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reset_after_request_headers_is_classified_and_retried() {
+        for retry_count in [0, 1] {
+            let runtime = tokio::runtime::Handle::current();
+            let (url, server) = local_server(move |listener| {
+                let stream = accept_request(&listener);
+                stream.set_nonblocking(true).unwrap();
+                let _runtime = runtime.enter();
+                let stream = tokio::net::TcpStream::from_std(stream).unwrap();
+                stream.set_zero_linger().unwrap();
+                drop(stream);
+                if retry_count > 0 {
+                    accept_request(&listener)
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                        )
+                        .unwrap();
+                }
+            });
+            let mut fetcher = local_fetcher(Duration::from_secs(2));
+            fetcher.retry_count = retry_count;
+            let result = fetcher.get_http_text(&url).await;
+            server.join().unwrap();
+
+            if retry_count == 0 {
+                let error = result.unwrap_err();
+                let PageFetchError::Request(request_error) = &error else {
+                    panic!("expected a real HTTP request error");
+                };
+                assert!(!request_error.is_connect());
+                assert!(!request_error.is_body());
+                let cause = last_cause(request_error);
+                let failure = SourceFailure::from_fetch(GiveawaySource::GiveeClub, error);
+                assert_eq!(failure.reason, SourceFailureReason::Connection);
+                assert!(failure.message.starts_with(&url));
+                assert!(failure.message.contains(&cause));
+            } else {
+                assert_eq!(result.unwrap(), "[]");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn timeout_retains_the_actual_transport_cause() {
         let (release_server, wait_for_client) = mpsc::channel::<()>();
         let (url, server) = local_server(move |listener| {
@@ -674,7 +817,10 @@ mod tests {
         let cause = last_cause(request_error);
         let failure = SourceFailure::from_fetch(GiveawaySource::GamesForFarm, error);
         assert_eq!(failure.reason, SourceFailureReason::Connection);
-        assert!(failure.message.starts_with(&format!("{target}:")));
+        assert!(
+            failure.message.starts_with(&format!("{target}:")),
+            "{failure:?}"
+        );
         assert!(failure.message.contains(&cause));
         assert!(!failure.message.contains(&url));
     }

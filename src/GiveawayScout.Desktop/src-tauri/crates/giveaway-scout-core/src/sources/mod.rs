@@ -1,11 +1,22 @@
+mod epic_games_store;
 mod free_steam_keys;
+mod gamer_power;
 mod games_for_farm;
 mod givee_club;
+mod steam_db;
 mod zeros;
 
+pub use epic_games_store::{
+    EPIC_GAMES_STORE_FEED_ENDPOINT, epic_games_store_feed_url, parse_epic_games_store,
+};
 pub use free_steam_keys::{FREE_STEAM_KEYS_FEED_URL, parse_free_steam_keys};
+pub use gamer_power::{GAMER_POWER_FEED_URL, parse_gamer_power};
 pub use games_for_farm::{GAMES_FOR_FARM_FEED_URL, parse_games_for_farm};
 pub use givee_club::{GIVEE_CLUB_FEED_URL, parse_givee_club};
+pub use steam_db::{
+    STEAM_DB_FEED_URL, STEAM_DB_STORE_REGION_URL, SteamDbCandidate, parse_steam_db_feed,
+    parse_steam_db_store_page, parse_steam_db_store_region,
+};
 pub(crate) use zeros::fetch_zeros;
 pub use zeros::{ZEROS_FEED_URL, parse_zeros};
 

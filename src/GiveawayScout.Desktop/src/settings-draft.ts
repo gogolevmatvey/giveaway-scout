@@ -1,5 +1,6 @@
 import type { AppSettings, GiveawaySource, SourceCheckIntervals } from "./api";
 import { sourceCatalog } from "./history";
+import { sourceOrderHasChanges } from "./source-display-order";
 
 export type SourceIntervalDraft = Record<GiveawaySource, string>;
 
@@ -13,6 +14,7 @@ export function settingsHaveChanges(
   numbers: { intervals: SourceIntervalDraft; timeout: string; retries: string; logSize: string; logFiles: string },
 ): boolean {
   if (!baseline || !draft) return false;
+  if (sourceOrderHasChanges(baseline.sourceDisplayOrder, draft.sourceDisplayOrder)) return true;
   if ([...Object.values(numbers.intervals), numbers.timeout, numbers.retries, numbers.logSize, numbers.logFiles]
     .some(value => value.trim() === "")) return true;
   const candidate: AppSettings = {
@@ -24,12 +26,19 @@ export function settingsHaveChanges(
     logFileCount: Number(numbers.logFiles),
   };
   return (Object.keys(baseline) as (keyof AppSettings)[])
-    .some((key) => key === "sourceCheckIntervals"
-      ? sourceCatalog.some(({ source }) => baseline.sourceCheckIntervals[source] !== candidate.sourceCheckIntervals[source])
-      : baseline[key] !== candidate[key]);
+    .some((key) => {
+      if (key === "sourceDisplayOrder") return false;
+      return key === "sourceCheckIntervals"
+        ? sourceCatalog.some(({ source }) => baseline.sourceCheckIntervals[source] !== candidate.sourceCheckIntervals[source])
+        : baseline[key] !== candidate[key];
+    });
 }
 
 export function isIntegerInRange(value: string, minimum: number, maximum: number): boolean {
   const number = Number(value);
   return value.trim() !== "" && Number.isInteger(number) && number >= minimum && number <= maximum;
+}
+
+export function detectedLanguage(): "ru" | "en" {
+  return navigator.language.toLowerCase().startsWith("ru") ? "ru" : "en";
 }

@@ -10,9 +10,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const root = path.join(project, 'src/GiveawayScout.Desktop/dist');
+const releaseNotes = [
+  '# Giveaway Scout 0.2.0', '', '## Changes', '',
+  '- Added `check`.', '',
+  '<img src=x onerror="window.__noteExecuted=true">', '',
+  '[Untrusted link](javascript:alert%281%29)',
+].join('\n');
 const bridge = `
-window.__smoke = { confirmed:false, calls:[], language:'ru', update:{mode:'enabled',phase:'available',currentVersion:'0.1.0',candidate:{token:'test-candidate',version:'0.2.0',notes:'<img src=x onerror="window.__noteExecuted=true">'},downloadedBytes:0,totalBytes:null,lastCheckedAtUtc:null,lastError:null} };
-window.confirm = message => { window.__smoke.calls.push({command:'confirm',message}); return window.__smoke.confirmed; };
+window.__smoke = { calls:[], language:'ru', update:{mode:'enabled',phase:'available',currentVersion:'0.1.0',candidate:{token:'test-candidate',version:'0.2.0',notes:${JSON.stringify(releaseNotes)}},downloadedBytes:0,totalBytes:null,lastCheckedAtUtc:null,lastError:null} };
+window.confirm = () => { throw new Error('Update confirmation must use the app dialog'); };
 window.__TAURI_INTERNALS__ = { transformCallback:()=>1, unregisterCallback:()=>{}, invoke:async (command,args)=>{
  const state=window.__smoke;
  if(command==='get_update_state') return structuredClone(state.update);
@@ -92,32 +98,38 @@ try {
       const content=document.querySelector('.content-grid').getBoundingClientRect();
       const sources=document.querySelector('.sources-card').getBoundingClientRect();
       const actions=document.querySelector('.source-actions').getBoundingClientRect();
-      return {statusBottom:status.bottom,bannerTop:banner.top,bannerBottom:banner.bottom,contentTop:content.top,
+      return {statusTop:status.top,statusBottom:status.bottom,bannerBottom:banner.bottom,contentTop:content.top,
         contentBottom:content.bottom,sourcesBottom:sources.bottom,actionsBottom:actions.bottom,
         sourceCount:document.querySelectorAll('.source-row').length,
         scrolls:document.documentElement.scrollHeight>innerHeight};
     })()`);
-    assert.ok(layout.statusBottom <= layout.bannerTop, JSON.stringify(layout));
-    assert.ok(layout.bannerBottom <= layout.contentTop, JSON.stringify(layout));
-    assert.equal(layout.sourceCount, 4, JSON.stringify(layout));
+    assert.ok(layout.bannerBottom <= layout.statusTop, JSON.stringify(layout));
+    assert.ok(layout.statusBottom <= layout.contentTop, JSON.stringify(layout));
+    assert.equal(layout.sourceCount, 7, JSON.stringify(layout));
     assert.ok(layout.actionsBottom < layout.sourcesBottom, JSON.stringify(layout));
     assert.ok(layout.sourcesBottom <= layout.contentBottom + 1, JSON.stringify(layout));
     assert.equal(layout.scrolls, false, JSON.stringify(layout));
   }
   await evaluate(`document.querySelector('.update-banner button').click()`);
-  assert.equal(await evaluate(`window.__smoke.calls.filter(call=>call.command==='confirm').length`), 1);
+  await waitFor(`!!document.querySelector('dialog.update-confirmation[open]')`, 'update confirmation from banner');
+  assert.equal(await evaluate(`document.activeElement.matches('[data-update-install-cancel]')`), true);
   assert.equal(await evaluate(`window.__smoke.calls.filter(call=>call.command==='install_update').length`), 0);
+  await evaluate(`document.querySelector('[data-update-install-cancel]').click()`);
+  await waitFor(`!document.querySelector('dialog.update-confirmation[open]')`, 'cancelled confirmation from banner');
   await evaluate(`document.querySelector('.header-button').click()`);
   await waitFor(`!!document.querySelector('#settings-tab-updatesData')`, 'settings navigation');
   await evaluate(`document.querySelector('#settings-tab-updatesData').click()`);
   await waitFor(`!!document.querySelector('.app-updates .update-candidate .primary-button')?.offsetParent`, 'update settings from banner');
+  await waitFor(`!!document.querySelector('.update-notes h1')`, 'rendered Markdown notes');
   assert.equal(await evaluate(`window.__smoke.calls.filter(call=>call.command==='install_update').length`), 0);
-  assert.equal(await evaluate(`document.querySelector('.update-notes').childElementCount`), 0);
+  assert.equal(await evaluate(`document.querySelector('.update-notes h1').textContent`), 'Giveaway Scout 0.2.0');
+  assert.equal(await evaluate(`document.querySelector('.update-notes ul li code').textContent`), 'check');
+  assert.equal(await evaluate(`document.querySelectorAll('.update-notes img, .update-notes a, .update-notes script, .update-notes iframe').length`), 0);
   assert.equal(await evaluate(`window.__noteExecuted===true`), false);
   await evaluate(`document.querySelector('.update-candidate .primary-button').click()`);
-  assert.equal(await evaluate(`window.__smoke.calls.filter(call=>call.command==='confirm').length`), 2);
+  await waitFor(`!!document.querySelector('dialog.update-confirmation[open]')`, 'update confirmation from settings');
   assert.equal(await evaluate(`window.__smoke.calls.filter(call=>call.command==='install_update').length`), 0);
-  await evaluate(`window.__smoke.confirmed=true; document.querySelector('.update-candidate .primary-button').click()`);
+  await evaluate(`document.querySelector('[data-update-install-confirm]').click()`);
   await waitFor(`window.__smoke.calls.some(call=>call.command==='install_update')`, 'confirmed install');
   assert.deepEqual(await evaluate(`window.__smoke.calls.find(call=>call.command==='install_update').args`), {token:'test-candidate',confirmed:true});
   await waitFor(`document.querySelector('.danger-button').disabled && document.querySelector('.source-actions .primary-button').disabled`, 'data operations blocked');
@@ -138,7 +150,7 @@ try {
   await evaluate(`window.__smoke.update.mode='notConfigured'`);
   await waitFor(`document.querySelector('.app-updates').textContent.includes('not configured')`, 'unconfigured signing message');
   assert.equal(await evaluate(`document.querySelectorAll('.app-updates button').length`), 0);
-  console.log('PASS: prominent banner below status at 950x600 and 1100x900, no startup dialog, direct update action, plain release notes, cancel/confirm token, progress and data lock UI, English APT and unconfigured mode. Mock Tauri only; no real updater, browser URLs or user database used.');
+  console.log('PASS: update banner at 950x600 and 1100x900, safe Markdown, app confirmation, cancel/confirm token, progress and data lock UI, English APT and unconfigured mode.');
 } finally {
   websocket?.close();
   // A failed spawn has no PID and never emits 'exit'. Do not wait forever in

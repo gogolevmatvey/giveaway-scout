@@ -14,6 +14,7 @@ export interface SelectProps<T extends string = string> {
   value: T;
   options: readonly SelectOption<T>[];
   disabled?: boolean;
+  invalid?: boolean;
   onValueChange: (value: T) => void;
   className?: string;
   describedBy?: string;
@@ -31,7 +32,7 @@ let closeOpenSelect: (() => void) | null = null;
 
 /** A select-only combobox: focus stays on its trigger while its options are open. */
 export function Select<T extends string>({
-  id, label, value, options, disabled = false, onValueChange, className, describedBy,
+  id, label, value, options, disabled = false, invalid = false, onValueChange, className, describedBy,
 }: SelectProps<T>) {
   const generatedId = useId();
   const triggerId = id ?? `${generatedId}-trigger`;
@@ -243,6 +244,7 @@ export function Select<T extends string>({
         role="combobox"
         aria-label={label}
         aria-describedby={describedBy}
+        aria-invalid={invalid || undefined}
         aria-expanded={isOpen}
         aria-haspopup="listbox"
         aria-controls={isOpen ? listboxId : undefined}

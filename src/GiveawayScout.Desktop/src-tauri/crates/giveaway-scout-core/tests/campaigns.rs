@@ -31,6 +31,37 @@ fn discover(database: &mut Database, item: &GiveawayItem) -> usize {
 }
 
 #[test]
+fn a_verified_offer_keeps_its_card_and_updates_the_deadline_without_retrying_after_expiry() {
+    let mut database = Database::open_in_memory().unwrap();
+    let mut settings = database.settings().unwrap();
+    settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    settings.epic_games_store_enabled = true;
+    settings.epic_games_country = Some("US".into());
+    database.update_settings(&settings).unwrap();
+
+    let mut offer = item(
+        GiveawaySource::EpicGamesStore,
+        "fixture:offer:1700000000",
+        "https://store.epicgames.com/p/fixture",
+        "Verified game",
+    );
+    offer.store = GameStore::EpicGames;
+    offer.details = Some("2099-01-01T00:00:00Z".into());
+    assert_eq!(discover(&mut database, &offer), 1);
+    let original = database.notifications().unwrap().remove(0);
+    assert_eq!(original.expires_at_utc, offer.details);
+    assert_eq!(database.pending_notifications().unwrap().len(), 1);
+
+    offer.details = Some("2020-01-01T00:00:00Z".into());
+    assert_eq!(discover(&mut database, &offer), 0);
+    let records = database.notifications().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].id, original.id);
+    assert_eq!(records[0].expires_at_utc, offer.details);
+    assert!(database.pending_notifications().unwrap().is_empty());
+}
+
+#[test]
 fn confirmed_duplicates_choose_origin_and_one_queue_in_both_arrival_orders() {
     let origin = item(
         GiveawaySource::GiveeClub,
@@ -70,6 +101,59 @@ fn confirmed_duplicates_choose_origin_and_one_queue_in_both_arrival_orders() {
         assert_eq!(database.pending_notifications().unwrap().len(), 1);
         database.record_notification_delivered(&old_id).unwrap();
         assert!(database.pending_notifications().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn gamer_power_wrappers_and_renamed_offers_keep_the_original_card_and_claim_url() {
+    let origin = item(
+        GiveawaySource::GamerPower,
+        "42",
+        "https://www.gamerpower.com/open/test_game-giveaway",
+        "Original game",
+    );
+    let aggregate = item(
+        GiveawaySource::FreeSteamKeys,
+        "100",
+        "https://gamerpower.com/test_game-giveaway",
+        "Aggregator title",
+    );
+    for origin_first in [false, true] {
+        let mut database = notifying_database();
+        let mut settings = database.settings().unwrap();
+        settings.gamer_power_enabled = true;
+        database.update_settings(&settings).unwrap();
+        let sources = [GiveawaySource::GamerPower, GiveawaySource::FreeSteamKeys];
+        database.process_discovered_items(&[], &sources).unwrap();
+
+        let (first, second) = if origin_first {
+            (&origin, &aggregate)
+        } else {
+            (&aggregate, &origin)
+        };
+        assert_eq!(discover(&mut database, first), 1);
+        let original_id = database.notifications().unwrap()[0].id.clone();
+        assert_eq!(discover(&mut database, second), 0);
+        let cards = database.notifications().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, original_id);
+        assert_eq!(cards[0].title, origin.title);
+        assert_eq!(cards[0].url, origin.url);
+        assert_eq!(cards[0].origin_source, Some(GiveawaySource::GamerPower));
+        assert_eq!(
+            cards[0].detected_sources,
+            [GiveawaySource::FreeSteamKeys, GiveawaySource::GamerPower]
+        );
+
+        let mut renamed = origin.clone();
+        renamed.title = "Updated title".into();
+        renamed.url = "https://www.gamerpower.com/open/another-slug-giveaway".into();
+        assert_eq!(discover(&mut database, &renamed), 0);
+        let cards = database.notifications().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, original_id);
+        assert_eq!(cards[0].title, renamed.title);
+        assert_eq!(cards[0].url, renamed.url);
     }
 }
 

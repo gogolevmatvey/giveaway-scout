@@ -1,7 +1,10 @@
 use scraper::{ElementRef, Html, Selector};
 use url::Url;
 
-use crate::models::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource};
+use crate::models::{
+    GAMES_FOR_FARM_GIVEAWAYS_URL, GameStore, GiveawayItem, GiveawayKind, GiveawaySource,
+    HIDDEN_GAMES_FOR_FARM_ID_PREFIX,
+};
 
 use super::{SourceParseError, item_url, normalize_text};
 
@@ -21,6 +24,8 @@ pub fn parse_games_for_farm(html: &str) -> Result<Vec<GiveawayItem>, SourceParse
     let base_url =
         Url::parse(GAMES_FOR_FARM_FEED_URL).expect("Games for Farm embedded feed URL is valid");
     let title_selector = selector("a.card-content__title");
+    let adult_image_selector =
+        selector(".razdachi__card-image.adult img[src], .rozygryshi__card-image.adult img[src]");
     let details_selector = selector(".card-content__feature");
     let platform_selector = selector(".card-content__platforms img[alt]");
     let mut items = Vec::new();
@@ -40,7 +45,21 @@ pub fn parse_games_for_farm(html: &str) -> Result<Vec<GiveawayItem>, SourceParse
             .filter(|href| !href.trim().is_empty())
             .ok_or_else(|| incomplete("link"))?;
         let url = item_url(&base_url, relative_url, "Games for Farm")?;
-        if url.origin() == base_url.origin() && url.path().to_ascii_lowercase().starts_with("/user")
+        let kind = if card
+            .value()
+            .classes()
+            .any(|class| class == "rozygryshi__card")
+        {
+            GiveawayKind::Raffle
+        } else {
+            GiveawayKind::Giveaway
+        };
+        if url.path() == "/user" && url.fragment() == Some("settings") {
+            items.extend(hidden_item(card, &adult_image_selector, &url, kind));
+            continue;
+        }
+        if (url.origin() == base_url.origin() || url.host_str() == Some("give.gamesforfarm.com"))
+            && url.path().to_ascii_lowercase().starts_with("/user")
         {
             continue;
         }
@@ -64,15 +83,7 @@ pub fn parse_games_for_farm(html: &str) -> Result<Vec<GiveawayItem>, SourceParse
                 .unwrap_or_default(),
             title,
             url: url.to_string(),
-            kind: if card
-                .value()
-                .classes()
-                .any(|class| class == "rozygryshi__card")
-            {
-                GiveawayKind::Raffle
-            } else {
-                GiveawayKind::Giveaway
-            },
+            kind,
             details: card
                 .select(&details_selector)
                 .next()
@@ -81,6 +92,62 @@ pub fn parse_games_for_farm(html: &str) -> Result<Vec<GiveawayItem>, SourceParse
     }
 
     Ok(items)
+}
+
+fn hidden_item(
+    card: ElementRef<'_>,
+    image_selector: &Selector,
+    url: &Url,
+    kind: GiveawayKind,
+) -> Option<GiveawayItem> {
+    if !matches!(
+        url.host_str(),
+        Some("freeanywhere.net" | "give.gamesforfarm.com")
+    ) || url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+    {
+        return None;
+    }
+    let image_url = card.select(image_selector).next()?.value().attr("src")?;
+    let app_id = steam_app_id(image_url)?;
+    Some(GiveawayItem {
+        source: GiveawaySource::GamesForFarm,
+        source_id: format!(
+            "{HIDDEN_GAMES_FOR_FARM_ID_PREFIX}{}:{app_id}",
+            kind.storage_name()
+        ),
+        store: GameStore::Steam,
+        title: kind.hidden_games_for_farm_title(false).to_owned(),
+        url: GAMES_FOR_FARM_GIVEAWAYS_URL.to_owned(),
+        kind,
+        details: None,
+    })
+}
+
+fn steam_app_id(image_url: &str) -> Option<u32> {
+    let url = Url::parse(image_url).ok()?;
+    if url.scheme() != "https"
+        || !matches!(
+            url.host_str(),
+            Some("shared.akamai.steamstatic.com" | "shared.fastly.steamstatic.com")
+        )
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let (app_id, asset) = url
+        .path()
+        .strip_prefix("/store_item_assets/steam/apps/")?
+        .split_once('/')?;
+    if asset.is_empty() || !app_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    app_id.parse().ok().filter(|&id| id > 0)
 }
 
 // The site's home page omits both active lists when they are empty. Do not
@@ -184,7 +251,7 @@ fn is_known_empty_home(html: &str, document: &Html) -> bool {
     let Ok(base_url) = Url::parse(canonical) else {
         return false;
     };
-    if canonicals.next().is_some() || base_url.as_str() != "https://give.gamesforfarm.com/" {
+    if canonicals.next().is_some() || base_url.as_str() != GAMES_FOR_FARM_GIVEAWAYS_URL {
         return false;
     }
     let content_selector = selector("html > body.page-index > .page_content");

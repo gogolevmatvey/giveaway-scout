@@ -1,0 +1,103 @@
+import { useTranslation } from "react-i18next";
+import type { AppSettings } from "../../api";
+import { Select } from "../Select";
+import { SettingCard } from "../SettingCard";
+
+interface ApplicationSettingsProps {
+  hidden: boolean;
+  isDevelopment: boolean;
+  settingsDraft: AppSettings;
+  onDraftChange: (changes: Partial<AppSettings>) => void;
+}
+
+export function ApplicationSettings({ hidden, isDevelopment, settingsDraft, onDraftChange }: ApplicationSettingsProps) {
+  const { t } = useTranslation();
+  return (
+    <section className="settings-panel" role="tabpanel" id="settings-panel-application"
+      aria-labelledby="settings-tab-application" hidden={hidden}>
+      <fieldset className="settings-group setting-card-block">
+        <legend>{t("language")}</legend>
+        <div className="segmented-control">
+          {(["ru", "en"] as const).map((language) => (
+            <button
+              className={settingsDraft.languageCode === language ? "active" : ""}
+              key={language}
+              onClick={() =>
+                onDraftChange({ languageCode: language })
+              }
+              type="button"
+            >
+              {t(`languageName.${language}`)}
+            </button>
+          ))}
+        </div>
+        <small className="setting-hint">{t("languageHint")}</small>
+      </fieldset>
+
+      <fieldset className="settings-group">
+        <legend>{t("systemBehavior")}</legend>
+        <label
+          className={`setting-card check-setting check-setting-details ${isDevelopment ? "disabled" : ""}`}
+        >
+          <input
+            id="start-at-login"
+            checked={settingsDraft.startAtLogin}
+            disabled={isDevelopment}
+            onChange={event => onDraftChange({ startAtLogin: event.target.checked })}
+            type="checkbox"
+          />
+          <span>
+            <strong>{t("startAtLogin")}</strong>
+            <small>
+              {t(
+                isDevelopment
+                  ? "startAtLoginDevelopmentDescription"
+                  : "startAtLoginDescription",
+              )}
+            </small>
+          </span>
+        </label>
+        <SettingCard controlId="autostart-target" title={t("autostartTarget")}
+          description={<small id="autostart-target-hint" className="setting-hint">{t("autostartTargetHint")}</small>}>
+          <Select<"gui" | "cli">
+            id="autostart-target"
+            label={t("autostartTarget")}
+            describedBy="autostart-target-hint"
+            disabled={isDevelopment}
+            value={settingsDraft.autostartTarget}
+            onValueChange={(autostartTarget) => onDraftChange({ autostartTarget })}
+            options={[
+              { value: "gui", label: t("autostartTargetGui") },
+              { value: "cli", label: t("autostartTargetCli") },
+            ]}
+          />
+        </SettingCard>
+        <label className={`setting-card check-setting check-setting-details ${!settingsDraft.startAtLogin || settingsDraft.autostartTarget === "cli" ? "disabled" : ""}`}>
+          <input
+            id="start-in-tray"
+            checked={settingsDraft.startInTray}
+            disabled={!settingsDraft.startAtLogin || settingsDraft.autostartTarget === "cli"}
+            onChange={(event) => onDraftChange({ startInTray: event.target.checked })}
+            type="checkbox"
+          />
+          <span>
+            <strong>{t("startInTray")}</strong>
+            <small>{t("startInTrayDescription")}</small>
+          </span>
+        </label>
+        <label className="setting-card check-setting check-setting-details">
+          <input
+            id="keep-running-in-tray"
+            checked={settingsDraft.keepRunningInTray}
+            onChange={event => onDraftChange({ keepRunningInTray: event.target.checked })}
+            type="checkbox"
+          />
+          <span>
+            <strong>{t("keepRunningInTray")}</strong>
+            <small>{t("keepRunningInTrayDescription")}</small>
+          </span>
+        </label>
+      </fieldset>
+    </section>
+  );
+}

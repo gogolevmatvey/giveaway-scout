@@ -26,5 +26,8 @@ export function sourceName(source: string): string {
   if (source === "gamesForFarm" || source === "GamesForFarm") return "Games for Farm";
   if (source === "zeros" || source === "Zeros") return "Zeros";
   if (source === "freeSteamKeys" || source === "FreeSteamKeys") return "FreeSteamKeys";
+  if (source === "gamerPower" || source === "GamerPower") return "GamerPower";
+  if (source === "epicGamesStore" || source === "EpicGamesStore") return "Epic Games Store";
+  if (source === "steamDb" || source === "SteamDb" || source === "SteamDB") return "SteamDB";
   return source;
 }

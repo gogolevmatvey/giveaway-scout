@@ -24,6 +24,10 @@ mod updates;
 mod usage_statistics;
 #[cfg(target_os = "windows")]
 mod windows_installation;
+#[cfg(windows)]
+mod windows_taskbar_dwm;
+#[cfg(windows)]
+mod windows_taskbar_preview;
 
 use std::sync::{Arc, Mutex};
 
@@ -236,6 +240,11 @@ fn get_storage_snapshot(
         initial_sync_choice_required,
         monitor: monitor_snapshot,
     })
+}
+
+#[tauri::command]
+fn get_default_settings() -> AppSettings {
+    AppSettings::default()
 }
 
 #[tauri::command]
@@ -779,8 +788,30 @@ fn sync_attention(app: &AppHandle, unread: u64, has_new: bool) -> Result<(), Str
 }
 
 fn emit_history_changed(app: &AppHandle) {
+    #[cfg(feature = "ui-tests")]
+    ui_tests::preview_diagnostic_record("backend-history-emit", serde_json::json!({}));
     if let Err(error) = app.emit("history-changed", ()) {
         log::warn!("could not emit history change event: {error}");
+    }
+}
+
+#[cfg(windows)]
+fn taskbar_preview_enabled() -> bool {
+    #[cfg(feature = "ui-tests")]
+    {
+        ui_tests::taskbar_preview_enabled()
+    }
+    #[cfg(not(feature = "ui-tests"))]
+    {
+        true
+    }
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn refresh_taskbar_preview(window: tauri::WebviewWindow) {
+    if taskbar_preview_enabled() {
+        windows_taskbar_preview::refresh(window);
     }
 }
 
@@ -794,6 +825,9 @@ fn notification_request(
         "gamesForFarm" | "GamesForFarm" => "Games for Farm",
         "zeros" | "Zeros" => "Zeros",
         "freeSteamKeys" | "FreeSteamKeys" => "FreeSteamKeys",
+        "gamerPower" | "GamerPower" => "GamerPower",
+        "epicGamesStore" | "EpicGamesStore" => "Epic Games Store",
+        "steamDb" | "SteamDb" => "SteamDB",
         value => value,
     };
     let source = notification
@@ -835,8 +869,20 @@ fn notification_request(
         .display_name()
         .unwrap_or(unknown_platform);
 
+    let (title, action_label) = match notification.hidden_games_for_farm_title(language == "ru") {
+        Some(title) => (
+            title.to_owned(),
+            if language == "ru" {
+                "Открыть список раздач"
+            } else {
+                "Open giveaway list"
+            },
+        ),
+        None => (format!("{prefix}: {}", notification.title), action_label),
+    };
+
     NotificationRequest {
-        title: format!("{prefix}: {}", notification.title),
+        title,
         body: format!(
             "{platform_label}: {platform}\n{source_label}: {source}\n{link_label}: {}",
             notification.url
@@ -889,6 +935,10 @@ fn deliver_notification(
 fn runtime_event(app: &AppHandle, event: RuntimeEvent) {
     match event {
         RuntimeEvent::HistoryChanged => {
+            // Runtime emits this only after the notification transaction and delivery
+            // bookkeeping have completed. No extra DB/window query disturbs the trace.
+            #[cfg(feature = "ui-tests")]
+            ui_tests::preview_diagnostic_record("backend-history-saved", serde_json::json!({}));
             if let Some(storage) = app.try_state::<StorageState>()
                 && let Err(error) = unread_notification_count(storage.inner())
                     .and_then(|unread| sync_attention(app, unread, false))
@@ -899,6 +949,15 @@ fn runtime_event(app: &AppHandle, event: RuntimeEvent) {
         }
         RuntimeEvent::MonitorChanged => emit_monitor_changed(app),
         RuntimeEvent::SourceCompleted(completed) => {
+            #[cfg(feature = "ui-tests")]
+            ui_tests::preview_diagnostic_record(
+                "backend-source-completed",
+                serde_json::json!({
+                    "source": completed.source,
+                    "ok": completed.outcome.is_ok(),
+                    "newItems": completed.outcome.as_ref().map_or(0, |outcome| outcome.new_items.len()),
+                }),
+            );
             let has_new = completed
                 .outcome
                 .as_ref()
@@ -1015,10 +1074,30 @@ pub fn run() {
     }
 
     let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = if taskbar_preview_enabled() {
+        builder.plugin(
+            tauri::plugin::Builder::<Wry>::new("taskbar-preview")
+                .js_init_script("window.__GIVEAWAY_SCOUT_WINDOWS_TASKBAR_PREVIEW__ = true;")
+                .build(),
+        )
+    } else {
+        builder
+    };
     #[cfg(feature = "ui-tests")]
-    let builder = builder.plugin(tauri_plugin_wdio_webdriver::init_with_port(
-        test_profile.port,
-    ));
+    let builder = if ui_tests::preview_diagnostic_enabled() {
+        // DevTools/WebDriver attachment can change Chromium background scheduling.
+        // Diagnostic runs deliberately use no WebDriver plugin or JS polling.
+        builder.plugin(
+            tauri::plugin::Builder::<Wry>::new("preview-diagnostics")
+                .js_init_script(ui_tests::preview_diagnostic_init_script())
+                .build(),
+        )
+    } else {
+        builder.plugin(tauri_plugin_wdio_webdriver::init_with_port(
+            test_profile.port,
+        ))
+    };
     let application = builder
         .plugin(tauri_plugin_single_instance::init(|app, arguments, _cwd| {
             #[cfg(target_os = "linux")]
@@ -1110,6 +1189,15 @@ pub fn run() {
                     .build(),
             )?;
             apply_log_level(settings.verbose_logging);
+            #[cfg(windows)]
+            if taskbar_preview_enabled() && let Some(window) = app.get_webview_window("main") {
+                let installed = window.hwnd().map_err(|error| error.to_string()).and_then(|hwnd| {
+                    windows_taskbar_dwm::install(hwnd).map_err(|error| error.to_string())
+                });
+                if let Err(error) = installed {
+                    log::warn!("taskbar preview subclass unavailable: {error}");
+                }
+            }
             if let Some(recovery) = database_recovery.as_ref() {
                 log::error!(
                     "damaged SQLite database was preserved at {} before creating a clean database: {}",
@@ -1208,6 +1296,8 @@ pub fn run() {
                     log::error!("giveaway monitor stopped: {error}");
                 }
             });
+            #[cfg(feature = "ui-tests")]
+            ui_tests::start_preview_diagnostic_watcher(app.handle());
             usage_statistics::start(app.handle());
             log::info!("Giveaway Scout backend initialized");
             Ok(())
@@ -1215,6 +1305,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_app_state,
             get_storage_snapshot,
+            get_default_settings,
             update_settings,
             get_logging_state,
             choose_log_directory,
@@ -1227,8 +1318,12 @@ pub fn run() {
             open_notification,
             send_test_notification,
             check_now,
+            #[cfg(windows)]
+            refresh_taskbar_preview,
             #[cfg(feature = "ui-tests")]
             ui_tests::get_ui_test_identity,
+            #[cfg(feature = "ui-tests")]
+            ui_tests::record_preview_diagnostic,
             updates::get_update_state,
             updates::check_for_updates,
             updates::dismiss_update,
@@ -1340,6 +1435,7 @@ mod tests {
             delivery_state: "pending".into(),
             delivery_attempts: 0,
             last_delivery_error: None,
+            expires_at_utc: None,
         };
         for language in ["ru", "en"] {
             let request = super::notification_request(&record, language, true);
@@ -1348,6 +1444,39 @@ mod tests {
             assert!(request.body.contains(&record.url));
             assert!(request.title.contains("Sorcerer Adventure"));
             assert!(request.play_sound);
+        }
+    }
+
+    #[test]
+    fn hidden_games_for_farm_toast_has_a_neutral_title_and_list_action() {
+        let record = giveaway_scout_core::NotificationRecord {
+            store: giveaway_scout_core::GameStore::Steam,
+            id: "hidden-toast".into(),
+            tracking_key: Some("GamesForFarm:hidden18:episode".into()),
+            campaign_id: None,
+            origin_source: None,
+            origin_name: None,
+            detected_sources: vec![GiveawaySource::GamesForFarm],
+            source: "gamesForFarm".into(),
+            kind: "raffle".into(),
+            title: "New 18+ raffle".into(),
+            url: "https://give.gamesforfarm.com/".into(),
+            received_at_utc: "2026-11-24T08:00:00Z".into(),
+            read_at_utc: None,
+            delivery_state: "pending".into(),
+            delivery_attempts: 0,
+            last_delivery_error: None,
+            expires_at_utc: None,
+        };
+        for (language, title, action) in [
+            ("ru", "Новый розыгрыш 18+", "Открыть список раздач"),
+            ("en", "New 18+ raffle", "Open giveaway list"),
+        ] {
+            let toast = super::notification_request(&record, language, false);
+            assert_eq!(toast.title, title);
+            assert_eq!(toast.action_label, action);
+            assert!(toast.body.contains("Games for Farm"));
+            assert!(toast.body.contains(&record.url));
         }
     }
 
