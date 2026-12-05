@@ -2,6 +2,9 @@ use url::Url;
 
 use crate::GiveawaySource;
 
+pub(crate) const GAMES_FOR_FARM_HOST: &str = "give.gamesforfarm.com";
+pub(crate) const LEGACY_GAMES_FOR_FARM_HOST: &str = "freeanywhere.net";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CampaignIdentity {
     pub key: String,
@@ -31,11 +34,7 @@ pub fn identify_campaign(
 
 pub fn known_destination(value: &str) -> Option<CampaignIdentity> {
     let url = Url::parse(value.trim()).ok()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-    {
+    if !is_web_campaign_address(&url) {
         return None;
     }
     let host = url.host_str()?;
@@ -77,17 +76,10 @@ pub fn known_destination(value: &str) -> Option<CampaignIdentity> {
             };
             (format!("gleam:{code}"), None, "Gleam")
         }
-        "freeanywhere.net" | "gamesforfarm.com" => {
-            if !matches!(parts.as_slice(), ["game"] | ["raffle"]) {
-                return None;
-            }
-            let ids: Vec<_> = url.query_pairs().filter(|(key, _)| key == "n").collect();
-            if ids.len() != 1 {
-                return None;
-            }
-            let id = numeric_identifier(&ids[0].1)?;
+        LEGACY_GAMES_FOR_FARM_HOST | GAMES_FOR_FARM_HOST | "gamesforfarm.com" => {
+            let (kind, id) = games_for_farm_campaign(&url)?;
             (
-                format!("gamesForFarm:{}:{id}", parts[0]),
+                format!("gamesForFarm:{kind}:{id}"),
                 Some(GiveawaySource::GamesForFarm),
                 "Games for Farm",
             )
@@ -102,7 +94,7 @@ pub fn known_destination(value: &str) -> Option<CampaignIdentity> {
         }
         _ => return None,
     };
-    let mut destination = url;
+    let mut destination = canonical_legacy_games_for_farm_url(&url).unwrap_or(url);
     destination.set_fragment(None);
     Some(CampaignIdentity {
         key,
@@ -110,6 +102,38 @@ pub fn known_destination(value: &str) -> Option<CampaignIdentity> {
         origin_source,
         origin_name: Some(name.to_owned()),
     })
+}
+
+fn is_web_campaign_address(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+}
+
+fn games_for_farm_campaign(url: &Url) -> Option<(&str, u64)> {
+    let mut parts = url.path_segments()?.filter(|part| !part.is_empty());
+    let kind = parts.next()?;
+    if !matches!(kind, "game" | "raffle") || parts.next().is_some() {
+        return None;
+    }
+    let mut ids = url.query_pairs().filter(|(key, _)| key == "n");
+    let (_, id) = ids.next()?;
+    if ids.next().is_some() {
+        return None;
+    }
+    Some((kind, numeric_identifier(&id)?))
+}
+
+pub(crate) fn canonical_legacy_games_for_farm_url(url: &Url) -> Option<Url> {
+    if url.host_str() != Some(LEGACY_GAMES_FOR_FARM_HOST) || !is_web_campaign_address(url) {
+        return None;
+    }
+    games_for_farm_campaign(url)?;
+    let mut destination = url.clone();
+    destination.set_scheme("https").ok()?;
+    destination.set_host(Some(GAMES_FOR_FARM_HOST)).ok()?;
+    Some(destination)
 }
 
 pub(crate) fn gamer_power_giveaway_slug(path: &str) -> Option<&str> {

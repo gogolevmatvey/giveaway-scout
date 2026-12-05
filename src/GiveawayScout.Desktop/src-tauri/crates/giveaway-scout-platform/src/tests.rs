@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn reset_defaults_prioritize_the_saved_epic_country() {
+    let settings = default_settings_for_profile(Some("FR"));
+    assert_eq!(settings.epic_games_country.as_deref(), Some("FR"));
+    assert!(settings.epic_games_store_enabled);
+    assert!(settings.gamer_power_enabled);
+    assert!(settings.steam_db_enabled);
+    assert!(!settings.zeros_enabled);
+}
+
+#[test]
 fn profile_lock_excludes_another_owner_and_releases_on_drop() {
     let directory = tempfile::tempdir().unwrap();
     let guard = ProfileGuard::acquire(directory.path()).unwrap();

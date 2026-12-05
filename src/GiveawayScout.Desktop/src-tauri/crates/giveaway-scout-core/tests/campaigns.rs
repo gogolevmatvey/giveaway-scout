@@ -105,6 +105,147 @@ fn confirmed_duplicates_choose_origin_and_one_queue_in_both_arrival_orders() {
 }
 
 #[test]
+fn farm_domain_change_preserves_old_links_and_notification_states() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profile.db");
+    let mut database = Database::open(&path).unwrap();
+    let mut settings = database.settings().unwrap();
+    settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    database.update_settings(&settings).unwrap();
+
+    let delivered_url = "https://freeanywhere.net/game?n=00091&from=scout#claim";
+    let pending_url = "https://freeanywhere.net/raffle?n=92";
+    let delivered = item(
+        GiveawaySource::GamesForFarm,
+        delivered_url,
+        delivered_url,
+        "Delivered game",
+    );
+    let mut pending = item(
+        GiveawaySource::GamesForFarm,
+        pending_url,
+        pending_url,
+        "Pending raffle",
+    );
+    pending.kind = GiveawayKind::Raffle;
+    assert_eq!(discover(&mut database, &delivered), 1);
+    let delivered_id = database.notifications().unwrap()[0].id.clone();
+    database
+        .record_notification_delivered(&delivered_id)
+        .unwrap();
+    database.mark_notification_read(&delivered_id).unwrap();
+    let saved_delivered = database.notification(&delivered_id).unwrap().unwrap();
+
+    assert_eq!(discover(&mut database, &pending), 1);
+    let saved_pending = database.pending_notifications().unwrap().remove(0);
+    drop(database);
+
+    // Put the legacy addresses back as they were stored before this change.
+    let connection = Connection::open(&path).unwrap();
+    for (record, url) in [
+        (&saved_delivered, delivered_url),
+        (&saved_pending, pending_url),
+    ] {
+        connection
+            .execute(
+                "UPDATE notification_history SET url=?1 WHERE id=?2",
+                rusqlite::params![url, record.id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE campaigns SET url=?1 WHERE id=?2",
+                rusqlite::params![url, record.campaign_id],
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    let mut database = Database::open(&path).unwrap();
+    let delivered_link = "https://give.gamesforfarm.com/game?n=00091&from=scout#claim";
+    let pending_link = "https://give.gamesforfarm.com/raffle?n=92";
+    let reopened = database.notification(&delivered_id).unwrap().unwrap();
+    assert_eq!(reopened.url, delivered_link);
+    assert_eq!(reopened.id, saved_delivered.id);
+    assert_eq!(reopened.read_at_utc, saved_delivered.read_at_utc);
+    assert_eq!(reopened.delivery_state, "delivered");
+    assert_eq!(
+        reopened.delivery_attempts,
+        saved_delivered.delivery_attempts
+    );
+    let page = database.notification_history_page(None).unwrap();
+    assert!(
+        page.items
+            .iter()
+            .any(|card| card.id == delivered_id && card.url == delivered_link)
+    );
+    let queued = database.pending_notifications().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].id, saved_pending.id);
+    assert_eq!(queued[0].url, pending_link);
+    assert_eq!(
+        database
+            .notification_for_delivery(&saved_pending.id)
+            .unwrap()
+            .unwrap()
+            .url,
+        pending_link
+    );
+
+    let fresh = item(
+        GiveawaySource::GamesForFarm,
+        "/game?n=91",
+        "https://give.gamesforfarm.com/game?n=91",
+        "Delivered game",
+    );
+    assert_eq!(discover(&mut database, &fresh), 0);
+    let cards = database.notifications().unwrap();
+    assert_eq!(cards.len(), 2);
+    let updated = database.notification(&delivered_id).unwrap().unwrap();
+    assert_eq!(updated.campaign_id, saved_delivered.campaign_id);
+    assert_eq!(updated.read_at_utc, saved_delivered.read_at_utc);
+    assert_eq!(updated.delivery_state, "delivered");
+    assert_eq!(
+        database.pending_notifications().unwrap()[0].id,
+        saved_pending.id
+    );
+}
+
+#[test]
+fn farm_domain_change_preserves_the_silent_baseline_and_still_notifies_new_games() {
+    let mut database = Database::open_in_memory().unwrap();
+    let mut settings = database.settings().unwrap();
+    settings.initial_sync_mode = Some(InitialSyncMode::Silent);
+    database.update_settings(&settings).unwrap();
+    let legacy = item(
+        GiveawaySource::GamesForFarm,
+        "https://freeanywhere.net/game?n=42",
+        "https://freeanywhere.net/game?n=42",
+        "Already remembered",
+    );
+    assert_eq!(discover(&mut database, &legacy), 0);
+    let current = item(
+        GiveawaySource::GamesForFarm,
+        "https://give.gamesforfarm.com/game?n=42",
+        "https://give.gamesforfarm.com/game?n=42",
+        "Already remembered",
+    );
+    assert_eq!(discover(&mut database, &current), 0);
+    assert!(database.notifications().unwrap().is_empty());
+
+    let new = item(
+        GiveawaySource::GamesForFarm,
+        "/game?n=43",
+        "https://give.gamesforfarm.com/game?n=43",
+        "New giveaway",
+    );
+    assert_eq!(discover(&mut database, &new), 1);
+    let queued = database.pending_notifications().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].url, new.url);
+}
+
+#[test]
 fn gamer_power_wrappers_and_renamed_offers_keep_the_original_card_and_claim_url() {
     let origin = item(
         GiveawaySource::GamerPower,

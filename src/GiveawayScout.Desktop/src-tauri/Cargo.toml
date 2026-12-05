@@ -16,6 +16,7 @@ members = [
     "crates/giveaway-scout-updater",
     "crates/giveaway-scout-cli",
 ]
+exclude = ["vendor/tauri-plugin-wdio-webdriver"]
 resolver = "3"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -28,7 +29,7 @@ name = "giveaway_scout_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.7.1", features = [] }
+tauri-build = { version = "2.8.0", features = [] }
 
 [features]
 ui-tests = ["dep:tauri-plugin-wdio-webdriver"]
@@ -39,44 +40,44 @@ giveaway-scout-notifications = { path = "crates/giveaway-scout-notifications" }
 giveaway-scout-runtime = { path = "crates/giveaway-scout-runtime" }
 giveaway-scout-platform = { path = "crates/giveaway-scout-platform" }
 giveaway-scout-updater = { path = "crates/giveaway-scout-updater" }
-log = "0.4.34"
+log = "0.4.35"
 fern = "0.7.1"
-tauri = { version = "2.12.2", features = ["tray-icon"] }
-tauri-plugin-wdio-webdriver = { version = "=1.5.0", optional = true }
+tauri = { version = "2.13.0", features = ["tray-icon"] }
 tauri-plugin-autostart = "2.7.0"
-tauri-plugin-deep-link = "2.6.1"
-tauri-plugin-dialog = "2.8.4"
-tauri-plugin-log = "2.10.0"
-tauri-plugin-opener = "2.7.1"
-tauri-plugin-single-instance = { version = "2.5.3", features = ["deep-link"] }
-tauri-plugin-updater = { version = "2.14.0", default-features = false, features = ["system-proxy", "zip"] }
+tauri-plugin-deep-link = "2.6.3"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-log = "2.10.2"
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-single-instance = { version = "2.5.5", features = ["deep-link"] }
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["system-proxy", "zip"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "system-proxy"] }
-base64 = "0.22.1"
+base64 = "0.23.1"
 minisign-verify = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sys-locale = "0.3.2"
 time = { version = "0.3.55", features = ["formatting"] }
-tokio = { version = "1.53.0", features = ["macros", "sync", "time"] }
-url = "2.5.8"
-uuid = "1.22.0"
+tokio = { version = "~1.53.3", features = ["macros", "sync", "time"] }
+url = "2.5.9"
+uuid = "1.29.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gio = "0.18.4"
-glib = "0.18.5"
+gio = "0.22.11"
+glib = "0.22.11"
 
 [target.'cfg(windows)'.dependencies]
+tauri-plugin-wdio-webdriver = { path = "vendor/tauri-plugin-wdio-webdriver", optional = true }
 png = "0.18.1"
 webview2-com = "0.39.1"
 windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-windows-registry = "0.6.1"
+windows-registry = "0.101.0"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-notify-rust = "4.18.2"
+notify-rust = "4.19.0"
 
 [dev-dependencies]
 giveaway-scout-release-tools = { path = "crates/giveaway-scout-release-tools" }
-tauri = { version = "2.12.2", features = ["test"] }
+tauri = { version = "2.13.0", features = ["test"] }
 minisign = "0.10.0"
 tempfile = "3.27.0"
 

@@ -1,6 +1,6 @@
 use giveaway_scout_core::{
-    AppSettings, DataCounts, Database, GiveawaySource, InitialSyncMode, StorageError,
-    parse_givee_club,
+    AppSettings, AutostartTarget, DataCounts, Database, GiveawaySource, InitialSyncMode,
+    StorageError, parse_givee_club,
 };
 use rusqlite::Connection;
 
@@ -27,6 +27,137 @@ fn clearing_giveaway_data_keeps_settings_and_allows_a_fresh_baseline() {
     assert_eq!(database.counts().unwrap(), DataCounts::default());
     assert_eq!(database.settings().unwrap(), settings_before);
     assert!(database.data_size_bytes().unwrap() > 0);
+    assert!(!database.initial_sync_choice_required().unwrap());
+}
+
+#[test]
+fn fresh_profile_source_defaults_require_a_valid_country_for_epic() {
+    for (suggested_country, expected_country) in [
+        (Some("FR"), Some("FR")),
+        (Some("001"), None),
+        (Some("ZZ"), None),
+        (None, None),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("giveaway-scout.db");
+        let (database, recovery) =
+            Database::open_with_recovery_and_epic_country(&path, suggested_country).unwrap();
+        assert!(recovery.is_none());
+        let settings = database.settings().unwrap();
+        assert_eq!(settings.epic_games_country.as_deref(), expected_country);
+        for source in GiveawaySource::ALL {
+            let enabled = match source {
+                GiveawaySource::EpicGamesStore => expected_country.is_some(),
+                GiveawaySource::Zeros => false,
+                _ => true,
+            };
+            assert_eq!(settings.allows_source(source), enabled, "{source:?}");
+        }
+    }
+}
+
+#[test]
+fn reopening_with_another_region_keeps_stored_source_choices() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("giveaway-scout.db");
+    let (database, _) = Database::open_with_recovery_and_epic_country(&path, Some("FR")).unwrap();
+    let mut settings = database.settings().unwrap();
+    settings.gamer_power_enabled = false;
+    settings.steam_db_enabled = false;
+    settings.epic_games_store_enabled = false;
+    settings.zeros_enabled = true;
+    database.update_settings(&settings).unwrap();
+    drop(database);
+
+    let (database, _) = Database::open_with_recovery_and_epic_country(&path, Some("DE")).unwrap();
+    assert_eq!(database.settings().unwrap(), settings);
+}
+
+#[test]
+fn new_profile_startup_setup_survives_reopen_until_the_first_check_choice() {
+    for mode in [InitialSyncMode::Silent, InitialSyncMode::NotifyCurrent] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("giveaway-scout.db");
+        let database = Database::open(&path).unwrap();
+        assert!(database.startup_setup_pending().unwrap());
+        let mut settings = database.settings().unwrap();
+        assert!(!settings.start_at_login);
+        assert!(!settings.start_in_tray);
+        assert!(!settings.keep_running_in_tray);
+        settings.language_code = Some("en".to_owned());
+        database.update_settings(&settings).unwrap();
+        drop(database);
+
+        let database = Database::open(&path).unwrap();
+        assert!(database.startup_setup_pending().unwrap());
+        assert!(database.initial_sync_choice_required().unwrap());
+        settings.initial_sync_mode = Some(mode);
+        database.update_settings(&settings).unwrap();
+        drop(database);
+
+        let database = Database::open(&path).unwrap();
+        assert!(!database.startup_setup_pending().unwrap());
+        assert!(!database.initial_sync_choice_required().unwrap());
+        assert_eq!(database.settings().unwrap(), settings);
+        database.update_settings(&AppSettings::default()).unwrap();
+        assert!(!database.startup_setup_pending().unwrap());
+    }
+}
+
+#[test]
+fn startup_setting_changes_consume_pending_setup() {
+    for settings in [
+        AppSettings {
+            start_at_login: true,
+            ..AppSettings::default()
+        },
+        AppSettings {
+            autostart_target: AutostartTarget::Cli,
+            ..AppSettings::default()
+        },
+        AppSettings {
+            start_in_tray: true,
+            ..AppSettings::default()
+        },
+        AppSettings {
+            keep_running_in_tray: true,
+            ..AppSettings::default()
+        },
+    ] {
+        let database = Database::open_in_memory().unwrap();
+        assert!(database.startup_setup_pending().unwrap());
+        database.update_settings(&settings).unwrap();
+        assert!(!database.startup_setup_pending().unwrap());
+        assert!(database.initial_sync_choice_required().unwrap());
+    }
+}
+
+#[test]
+fn failed_first_check_choice_keeps_startup_setup_pending() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("giveaway-scout.db");
+    let database = Database::open(&path).unwrap();
+    let original = database.settings().unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_initial_policy BEFORE INSERT ON source_initial_policy
+             BEGIN SELECT RAISE(FAIL, 'test policy write failure'); END;",
+        )
+        .unwrap();
+    let mut attempted = original.clone();
+    attempted.initial_sync_mode = Some(InitialSyncMode::Silent);
+    assert!(database.update_settings(&attempted).is_err());
+    assert_eq!(database.settings().unwrap(), original);
+    assert!(database.startup_setup_pending().unwrap());
+}
+
+#[test]
+fn clearing_giveaway_data_consumes_pending_setup_without_a_first_check_choice() {
+    let mut database = Database::open_in_memory().unwrap();
+    assert!(database.startup_setup_pending().unwrap());
+    database.clear_giveaway_data().unwrap();
+    assert!(!database.startup_setup_pending().unwrap());
     assert!(!database.initial_sync_choice_required().unwrap());
 }
 
@@ -194,7 +325,8 @@ fn migrates_existing_settings_to_network_policy_defaults() {
         .unwrap();
     drop(connection);
 
-    let database = Database::open(&database_path).unwrap();
+    let (database, _) =
+        Database::open_with_recovery_and_epic_country(&database_path, Some("FR")).unwrap();
     let settings = database.settings().unwrap();
     assert_eq!(settings.check_interval_minutes, 45);
     assert_eq!(settings.source_display_order, Some(Vec::new()));
@@ -202,7 +334,13 @@ fn migrates_existing_settings_to_network_policy_defaults() {
     assert_eq!(settings.http_retry_count, 2);
     assert!(settings.givee_club_enabled);
     assert!(!settings.games_for_farm_enabled);
+    assert!(!settings.gamer_power_enabled);
+    assert!(!settings.steam_db_enabled);
+    assert!(!settings.epic_games_store_enabled);
+    assert_eq!(settings.epic_games_country, None);
     assert!(settings.keep_running_in_tray);
     assert!(settings.verbose_logging);
     assert_eq!(settings.initial_sync_mode, None);
+    assert!(database.initial_sync_choice_required().unwrap());
+    assert!(!database.startup_setup_pending().unwrap());
 }

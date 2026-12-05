@@ -29,6 +29,26 @@ fn document(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+#[test]
+fn explicit_startup_choice_counts_even_when_the_setting_already_matches() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let database_path = profile.join("giveaway-scout.db");
+    document(&cli(profile, &["config", "set", "verboseLogging", "false"]));
+    assert!(
+        Database::open(&database_path)
+            .unwrap()
+            .startup_setup_pending()
+            .unwrap()
+    );
+
+    let saved = document(&cli(profile, &["config", "set", "startAtLogin", "false"]));
+    assert_eq!(saved["startAtLogin"], false);
+    let database = Database::open(database_path).unwrap();
+    assert!(!database.startup_setup_pending().unwrap());
+    assert!(database.initial_sync_choice_required().unwrap());
+}
+
 fn notifying_database(profile: &Path) -> Database {
     let database = Database::open(profile.join("giveaway-scout.db")).unwrap();
     let mut settings = database.settings().unwrap();
@@ -157,8 +177,13 @@ fn settings_round_trip_utf8_nested_intervals_and_validation() {
         &["config", "set", "checkIntervalMinutes", "30"],
     ));
     for source in [
-        "freeSteamKeys", "giveeClub", "gamesForFarm", "zeros", "gamerPower",
-        "epicGamesStore", "steamDb",
+        "freeSteamKeys",
+        "giveeClub",
+        "gamesForFarm",
+        "zeros",
+        "gamerPower",
+        "epicGamesStore",
+        "steamDb",
     ] {
         assert_eq!(all["sourceCheckIntervals"][source], 30);
     }
@@ -206,7 +231,8 @@ fn source_display_order_is_shared_and_survives_unrelated_cli_settings_changes() 
     let rejected = cli(profile, &["config", "set", "sourceDisplayOrder", "null"]);
     assert_eq!(rejected.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&rejected.stderr).contains("expects a JSON array. Use [] to reset.")
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("expects a JSON array. Use [] to reset.")
     );
     assert_eq!(
         document(&cli(profile, &["config", "show"]))["sourceDisplayOrder"],
@@ -224,7 +250,10 @@ fn source_display_order_is_shared_and_survives_unrelated_cli_settings_changes() 
     assert_eq!(settings.language_code.as_deref(), Some("ru"));
     drop(database);
 
-    let reset = document(&cli(profile, &["config", "set", "sourceDisplayOrder", "[]"]));
+    let reset = document(&cli(
+        profile,
+        &["config", "set", "sourceDisplayOrder", "[]"],
+    ));
     assert_eq!(reset["sourceDisplayOrder"], serde_json::json!([]));
 }
 

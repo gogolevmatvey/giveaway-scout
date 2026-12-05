@@ -30,6 +30,27 @@ async function saveOrCloseSettings() {
 async function waitForSettingFocus(id) {
   await browser.waitUntil(async()=>await browser.execute(()=>document.activeElement?.id)===id,{timeoutMsg:'setting receives focus: '+id});
 }
+async function withForcedColors(check) {
+  const debuggerAddress=browser.capabilities['goog:chromeOptions'].debuggerAddress;
+  const targets=await(await fetch('http://'+debuggerAddress+'/json/list')).json();
+  const currentUrl=await browser.getUrl(),target=targets.find(target=>target.type==='page'&&target.url===currentUrl);
+  assert.ok(target,'the test owns the Chrome page used for forced-colors emulation');
+  const devtools=new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve,reject)=>{devtools.addEventListener('open',resolve,{once:true});devtools.addEventListener('error',reject,{once:true});});
+  let commandId=0;
+  const emulate=features=>new Promise((resolve,reject)=>{
+    const id=++commandId,receive=event=>{const message=JSON.parse(event.data);if(message.id!==id)return;devtools.removeEventListener('message',receive);if(message.error)reject(new Error(JSON.stringify(message.error)));else resolve();};
+    devtools.addEventListener('message',receive);devtools.send(JSON.stringify({id,method:'Emulation.setEmulatedMedia',params:{features}}));
+  });
+  try {
+    await emulate([{name:'forced-colors',value:'active'}]);
+    await browser.waitUntil(async()=>await browser.execute(()=>matchMedia('(forced-colors: active)').matches));
+    await check();
+  } finally {
+    await emulate([]);devtools.close();
+    await browser.waitUntil(async()=>await browser.execute(()=>!matchMedia('(forced-colors: active)').matches));
+  }
+}
 async function clickCardArea(selector, bottom = false) {
   const point = await browser.execute(({selector, bottom}) => {
     const rect = document.querySelector(selector).getBoundingClientRect();
@@ -74,6 +95,339 @@ after(async () => {
   try { if (browser) await browser.deleteSession(); }
   finally { if (server) await server.close(); }
 });
+
+const firstLaunchDialog = '[aria-labelledby="first-launch-title"]';
+const firstLaunchMode = mode => browser.$('[data-first-launch-mode="' + mode + '"]');
+const startupControl = name => browser.$('#first-launch-' + name);
+const firstLaunchCountryOption = code => browser.$('#first-launch-country-list').$('[data-country="' + code + '"]');
+const startupSettings = async () => browser.execute(() => {
+  const {startAtLogin,autostartTarget,startInTray,keepRunningInTray,initialSyncMode,epicGamesCountry,epicGamesStoreEnabled}=window.__uiTest.settings;
+  return {startAtLogin,autostartTarget,startInTray,keepRunningInTray,initialSyncMode,epicGamesCountry,epicGamesStoreEnabled};
+});
+const firstLaunchWrites = async () => browser.execute(() => window.__uiTest.calls
+  .filter(call=>call.command==='update_settings')
+  .map(({args:{settings:{startAtLogin,autostartTarget,startInTray,keepRunningInTray,initialSyncMode,epicGamesCountry,epicGamesStoreEnabled}}})=>
+    ({startAtLogin,autostartTarget,startInTray,keepRunningInTray,initialSyncMode,epicGamesCountry,epicGamesStoreEnabled})));
+
+async function firstLaunchCountryViewport() {
+  return browser.execute(() => {
+    const list = document.querySelector('#first-launch-country-list');
+    const search = document.querySelector('#first-launch-country-search');
+    const bounds = list.getBoundingClientRect();
+    const top = bounds.top + list.clientTop;
+    const bottom = top + list.clientHeight;
+    const rows = [...list.querySelectorAll('[role="option"]')];
+    const visibleRows = rows.filter(row => {
+      const rect = row.getBoundingClientRect();
+      return rect.bottom > top + 1 && rect.top < bottom - 1;
+    });
+    return {
+      withinWindow: bounds.width > 0 && bounds.height > 0 && bounds.top >= 0 && bounds.bottom <= innerHeight + 1,
+      scrollTop: list.scrollTop,
+      visible: visibleRows.map(row => row.dataset.country),
+      clipped: visibleRows.filter(row => {
+        const rect = row.getBoundingClientRect();
+        return rect.top < top - 1 || rect.bottom > bottom + 1;
+      }).map(row => row.dataset.country),
+      selected: rows.filter(row => row.getAttribute('aria-selected') === 'true').map(row => row.dataset.country),
+      active: rows.filter(row => row.dataset.active === 'true').map(row => row.dataset.country),
+      activeDescendant: search.getAttribute('aria-activedescendant'),
+      outlined: visibleRows.filter(row => {
+        const style = getComputedStyle(row);
+        return style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) >= 1;
+      }).map(row => row.dataset.country),
+      underlined: visibleRows.filter(row => getComputedStyle(row.querySelector('.first-launch-country-option-name')).textDecorationLine.includes('underline'))
+        .map(row => row.dataset.country),
+      fills: [...new Set(visibleRows.map(row => getComputedStyle(row).backgroundColor))],
+      hovered: visibleRows.find(row => row.matches(':hover'))?.dataset.country ?? null,
+      markerCount: list.querySelectorAll('svg').length,
+    };
+  });
+}
+
+test('first launch saves Windows and detected Epic defaults and starts a silent check with one choice',async()=>{
+  await browser.url(server.url+'?firstLaunch=startup&epicRegion=DE');
+  await browser.$(firstLaunchDialog).waitForDisplayed();
+  assert.equal(await browser.$('#first-launch-title').getText(),'First setup');
+  assert.equal(await startupControl('epic-enabled').isSelected(),true);
+  assert.equal(await startupControl('epic-country').getAttribute('data-value'),'DE');
+  assert.equal(await startupControl('start-at-login').isSelected(),true);
+  assert.equal(await startupControl('window').isSelected(),true);
+  assert.equal(await startupControl('close-hide').isSelected(),true);
+  assert.equal((await startupSettings()).startAtLogin,false,'suggested login launch is still a draft');
+  await browser.keys('Tab');
+  await waitForSettingFocus('first-launch-start-at-login');
+  await browser.keys('Tab');
+  await waitForSettingFocus('first-launch-window');
+  await browser.keys('ArrowDown');
+  assert.equal(await startupControl('tray').isSelected(),true);
+  await browser.keys('ArrowUp');
+  assert.equal(await startupControl('window').isSelected(),true);
+  await browser.keys('Tab');
+  await waitForSettingFocus('first-launch-close-hide');
+  await browser.keys('ArrowDown');
+  assert.equal(await startupControl('close-exit').isSelected(),true);
+  assert.equal(await startupControl('window').isSelected(),true);
+  await browser.keys('ArrowUp');
+  assert.equal(await startupControl('close-hide').isSelected(),true);
+  assert.deepEqual(await firstLaunchWrites(),[]);
+  await browser.execute(()=>document.querySelector('[data-first-launch-mode="silent"]').focus());
+  await browser.keys('Enter');
+  await browser.$(firstLaunchDialog).waitForExist({reverse:true});
+  const expected={startAtLogin:true,autostartTarget:'gui',startInTray:false,keepRunningInTray:true,initialSyncMode:'silent',
+    epicGamesCountry:'DE',epicGamesStoreEnabled:true};
+  assert.deepEqual(await firstLaunchWrites(),[expected]);
+  assert.deepEqual(await startupSettings(),expected);
+  assert.equal(await browser.execute(()=>window.__uiTest.calls.some(call=>call.command==='check_now')),false,
+    'saving the mode signals the Rust monitor without issuing a second IPC request');
+});
+
+test('first launch preserves the Windows and Epic drafts across a failed save',async()=>{
+  await browser.url(server.url+'?firstLaunch=startup');
+  await browser.$(firstLaunchDialog).waitForDisplayed();
+  const country=startupControl('epic-country'),epic=startupControl('epic-enabled'),search=startupControl('country-search');
+  await startupControl('tray').click();
+  await startupControl('close-exit').click();
+  await startupControl('start-at-login').click();
+  assert.equal(await startupControl('window').isEnabled(),false);
+  assert.equal(await startupControl('tray').isEnabled(),false);
+  assert.equal(await startupControl('tray').isSelected(),true,'turning off startup retains the chosen mode in the draft');
+  assert.deepEqual(await firstLaunchWrites(),[]);
+  await startupControl('start-at-login').click();
+  assert.equal(await startupControl('tray').isEnabled(),true);
+  assert.equal(await startupControl('tray').isSelected(),true);
+  await epic.click();
+  await waitForSettingFocus('first-launch-country-search');
+  await search.setValue('jp');
+  await firstLaunchCountryOption('JP').waitForDisplayed();
+  assert.equal(await firstLaunchCountryOption('US').isExisting(),false);
+  assert.equal(await search.getAttribute('aria-activedescendant'),'first-launch-country-option-JP');
+  await browser.keys('Enter');
+  await waitForSettingFocus('first-launch-epic-enabled');
+  assert.equal(await epic.isSelected(),true);
+  assert.equal(await country.getAttribute('data-value'),'JP');
+  assert.deepEqual(await firstLaunchWrites(),[]);
+  assert.equal((await startupSettings()).epicGamesCountry,null);
+  await browser.execute(()=>{window.__uiTest.failSettingsWrites=1;window.__uiTest.pauseSettingsWrite=true;});
+  await firstLaunchMode('notifyCurrent').click();
+  await browser.waitUntil(async()=>!(await firstLaunchMode('silent').isEnabled())&&!(await firstLaunchMode('notifyCurrent').isEnabled()));
+  assert.equal(await country.isEnabled(),false);
+  await browser.waitUntil(()=>browser.execute(()=>typeof window.__uiTest.finishSettingsWrite==='function'));
+  await browser.keys('Enter');
+  const alternative={startAtLogin:true,autostartTarget:'gui',startInTray:true,keepRunningInTray:false,
+    initialSyncMode:'notifyCurrent',epicGamesCountry:'JP',epicGamesStoreEnabled:true};
+  assert.deepEqual(await firstLaunchWrites(),[alternative],'a pending save disables both choices');
+  await browser.execute(()=>{window.__uiTest.pauseSettingsWrite=false;window.__uiTest.finishSettingsWrite();});
+  await browser.$(firstLaunchDialog).$('[role="alert"]').waitForDisplayed();
+  assert.equal(await startupControl('tray').isSelected(),true);
+  assert.equal(await startupControl('close-exit').isSelected(),true);
+  assert.equal(await epic.isSelected(),true);
+  assert.equal(await country.getAttribute('data-value'),'JP');
+  assert.equal((await startupSettings()).initialSyncMode,null);
+  assert.equal((await startupSettings()).startAtLogin,false);
+  assert.equal((await startupSettings()).epicGamesCountry,null);
+  await firstLaunchMode('notifyCurrent').click();
+  await browser.$(firstLaunchDialog).waitForExist({reverse:true});
+  assert.deepEqual(await firstLaunchWrites(),[alternative,alternative]);
+  assert.deepEqual(await startupSettings(),alternative);
+});
+
+test('first launch lets users skip Epic without a region and cancel country selection',async()=>{
+  await browser.url(server.url+'?firstLaunch=startup');
+  const dialog=browser.$(firstLaunchDialog),epic=startupControl('epic-enabled'),country=startupControl('epic-country');
+  await dialog.waitForDisplayed();
+  assert.equal(await epic.isSelected(),false);
+  assert.equal(await epic.getAttribute('data-country'),'');
+  assert.equal(await country.isExisting(),false);
+  assert.equal(await startupControl('epic-country-hint').getText(),'Source is off.');
+  assert.equal((await startupSettings()).epicGamesCountry,null);
+  await epic.click();
+  await waitForSettingFocus('first-launch-country-search');
+  assert.equal(await dialog.getAttribute('data-first-launch-view'),'country');
+  await startupControl('country-search').setValue('Japan');
+  await firstLaunchCountryOption('JP').waitForDisplayed();
+  await startupControl('country-back').click();
+  await waitForSettingFocus('first-launch-epic-enabled');
+  assert.equal(await epic.isSelected(),false);
+  await browser.keys('Space');
+  await waitForSettingFocus('first-launch-country-search');
+  await browser.keys('Escape');
+  await waitForSettingFocus('first-launch-epic-enabled');
+  assert.equal(await dialog.isDisplayed(),true);
+  assert.equal(await epic.isSelected(),false);
+  assert.equal(await epic.getAttribute('data-country'),'');
+  assert.equal(await country.isExisting(),false);
+  assert.deepEqual(await firstLaunchWrites(),[]);
+  await startupControl('start-at-login').click();
+  assert.equal(await startupControl('close-hide').isEnabled(),true);
+  await firstLaunchMode('silent').click();
+  await dialog.waitForExist({reverse:true});
+  assert.deepEqual(await firstLaunchWrites(),[
+    {startAtLogin:false,autostartTarget:'gui',startInTray:false,keepRunningInTray:true,initialSyncMode:'silent',
+      epicGamesCountry:null,epicGamesStoreEnabled:false},
+  ]);
+});
+
+test('first launch can skip Epic while retaining the detected country',async()=>{
+  await browser.url(server.url+'?firstLaunch=startup&epicRegion=DE');
+  const dialog=browser.$(firstLaunchDialog),epic=startupControl('epic-enabled'),country=startupControl('epic-country');
+  await dialog.waitForDisplayed();
+  await browser.execute(()=>document.querySelector('#first-launch-epic-country').focus());
+  await browser.keys('Enter');
+  await waitForSettingFocus('first-launch-country-search');
+  await browser.keys('Escape');
+  await waitForSettingFocus('first-launch-epic-country');
+  assert.equal(await dialog.isDisplayed(),true);
+  assert.equal(await country.getAttribute('data-value'),'DE');
+  await epic.click();
+  assert.equal(await epic.isSelected(),false);
+  assert.equal(await country.isExisting(),false);
+  assert.equal(await epic.getAttribute('data-country'),'DE');
+  assert.equal(await startupControl('epic-country-hint').getText(),'Source is off.');
+  await epic.click();
+  assert.equal(await epic.isSelected(),true);
+  assert.equal(await country.isEnabled(),true);
+  assert.equal(await dialog.getAttribute('data-first-launch-view'),'setup');
+  await epic.click();
+  assert.deepEqual(await firstLaunchWrites(),[]);
+  assert.equal((await startupSettings()).epicGamesStoreEnabled,true,'skipping Epic remains a draft until the first check');
+  await firstLaunchMode('silent').click();
+  await dialog.waitForExist({reverse:true});
+  const [saved]=await firstLaunchWrites();
+  assert.equal(saved.epicGamesCountry,'DE');
+  assert.equal(saved.epicGamesStoreEnabled,false);
+});
+
+test('an unfinished existing profile only chooses the first check mode and keeps startup settings',async()=>{
+  await browser.url(server.url+'?firstLaunch=legacy');
+  await browser.$(firstLaunchDialog).waitForDisplayed();
+  assert.equal(await startupControl('start-at-login').isExisting(),false);
+  assert.equal(await startupControl('epic-country').isExisting(),false);
+  assert.equal(await startupControl('epic-enabled').isExisting(),false);
+  assert.equal(await firstLaunchMode('silent').isDisplayed(),true);
+  const previous=await startupSettings();
+  await firstLaunchMode('notifyCurrent').click();
+  await browser.$(firstLaunchDialog).waitForExist({reverse:true});
+  assert.deepEqual(await firstLaunchWrites(),[{...previous,initialSyncMode:'notifyCurrent'}]);
+});
+
+test('first-launch controls are reachable on narrow and standard windows in English and Russian',async()=>{
+  const report=process.env.GIVEAWAY_SCOUT_BROWSER_REPORT;
+  if(report) await mkdir(report,{recursive:true});
+  const original=await browser.getWindowSize();
+  const actionLabels = {
+    en: {heading:'Notifications',silent:'New giveaways only',notifyCurrent:'Current and new giveaways'},
+    ru: {heading:'Уведомления',silent:'Только о новых раздачах',notifyCurrent:'О текущих и новых раздачах'},
+  };
+  try {
+    for(const language of ['en','ru']) {
+      await browser.url(server.url+'?firstLaunch=startup&epicRegion=DE&language='+language);
+      await browser.$(firstLaunchDialog).waitForDisplayed();
+      await browser.waitUntil(()=>browser.execute(expected=>document.documentElement.lang===expected,language));
+      assert.equal(await browser.$('#first-launch-title').getText(),language==='ru'?'Первая настройка':'First setup');
+      assert.equal(await startupControl('notifications-title').getText(),actionLabels[language].heading);
+      for(const width of [760,960]) {
+        const height=600;
+        await browser.waitUntil(async()=>{
+          const viewport=await browser.execute(()=>({width:innerWidth,height:innerHeight}));
+          if(viewport.width===width&&viewport.height===height) return true;
+          const outer=await browser.getWindowSize();
+          await browser.setWindowSize(outer.width+width-viewport.width,outer.height+height-viewport.height);
+          return false;
+        },{timeoutMsg:'first-launch viewport reaches '+width+'x'+height});
+        for(const mode of ['silent','notifyCurrent']) {
+          await firstLaunchMode(mode).scrollIntoView({block:'nearest'});
+          assert.equal(await firstLaunchMode(mode).isClickable(),true);
+          assert.equal(await startupControl(`${mode}-name`).getText(),actionLabels[language][mode]);
+        }
+        assert.equal(await browser.execute(()=>document.documentElement.scrollWidth>innerWidth),false);
+        if(report) {
+          await browser.execute(()=>{document.querySelector('.first-launch-dialog').scrollTop=0;});
+          await browser.saveScreenshot(path.join(report,'first-launch-'+language+'-'+width+'x'+height+'.png'));
+        }
+        await startupControl('epic-country').scrollIntoView({block:'nearest'});
+        await startupControl('epic-country').click();
+        const dialog=browser.$(firstLaunchDialog),search=startupControl('country-search');
+        await waitForSettingFocus('first-launch-country-search');
+        assert.equal(await dialog.getAttribute('data-first-launch-view'),'country');
+        assert.equal(await firstLaunchMode('silent').isExisting(),false);
+        const initial = await firstLaunchCountryViewport();
+        assert.ok(initial.withinWindow);
+        assert.ok(initial.visible.length > 1 && initial.visible.length <= 9);
+        assert.ok(initial.visible.includes('DE'));
+        assert.deepEqual(initial.clipped, []);
+        assert.deepEqual(initial.selected, ['DE']);
+        assert.deepEqual(initial.active, []);
+        assert.equal(initial.activeDescendant, null);
+        assert.deepEqual(initial.outlined, []);
+        assert.equal(initial.markerCount, 0);
+        if(report) await browser.saveScreenshot(path.join(report,'first-launch-epic-country-'+language+'-'+width+'x'+height+'.png'));
+        await firstLaunchCountryOption('DE').moveTo();
+        const hovered = await firstLaunchCountryViewport();
+        assert.equal(hovered.hovered, 'DE');
+        assert.deepEqual(hovered.active, []);
+        assert.equal(hovered.activeDescendant, null);
+        assert.deepEqual(hovered.underlined, []);
+        assert.deepEqual(hovered.outlined, []);
+        assert.deepEqual(hovered.fills, initial.fills);
+        await browser.keys('ArrowDown');
+        const started = await firstLaunchCountryViewport();
+        assert.deepEqual(started.active, ['DE']);
+        assert.equal(started.activeDescendant, 'first-launch-country-option-DE');
+        assert.deepEqual(started.outlined, ['DE']);
+        assert.deepEqual(started.fills, initial.fills);
+        if(report) await browser.saveScreenshot(path.join(report,'first-launch-epic-country-keyboard-'+language+'-'+width+'x'+height+'.png'));
+        await browser.keys('ArrowDown');
+        const moved = await firstLaunchCountryViewport();
+        assert.equal(moved.active.length, 1);
+        assert.notEqual(moved.active[0], 'DE');
+        assert.equal(moved.activeDescendant, `first-launch-country-option-${moved.active[0]}`);
+        assert.ok(moved.visible.includes(moved.active[0]));
+        assert.deepEqual(moved.selected, ['DE']);
+        assert.deepEqual(moved.outlined, moved.active);
+        assert.deepEqual(moved.fills, initial.fills);
+        for(let step=0;step<9;step++) await browser.keys('ArrowDown');
+        const scrolled = await firstLaunchCountryViewport();
+        assert.ok(scrolled.scrollTop > initial.scrollTop);
+        assert.deepEqual(scrolled.clipped, []);
+        assert.ok(scrolled.visible.includes(scrolled.active[0]));
+        const countryName=language==='ru'?'Япония':'Japan';
+        const checkSearch = async () => {
+          await search.setValue(countryName.toLowerCase());
+          const japan = firstLaunchCountryOption('JP');
+          await japan.waitForDisplayed();
+          assert.match(await japan.getText(),new RegExp(countryName));
+          const filtered = await firstLaunchCountryViewport();
+          assert.deepEqual(filtered.active, ['JP']);
+          assert.equal(filtered.activeDescendant, 'first-launch-country-option-JP');
+          assert.deepEqual(filtered.outlined, ['JP']);
+          assert.deepEqual(filtered.selected, []);
+        };
+        if(language==='en' && width===960) {
+          await withForcedColors(async () => {
+            assert.deepEqual((await firstLaunchCountryViewport()).outlined, scrolled.active);
+            await checkSearch();
+          });
+        } else await checkSearch();
+        await browser.keys('Escape');
+        await waitForSettingFocus('first-launch-epic-country');
+        assert.equal(await startupControl('epic-country').getAttribute('data-value'),'DE');
+        const epicCardHeight = () => browser.execute(() => document.querySelector('.first-launch-epic').getBoundingClientRect().height);
+        const enabledHeight = await epicCardHeight();
+        const epic = startupControl('epic-enabled');
+        await epic.click();
+        assert.equal(await startupControl('epic-country').isExisting(),false);
+        assert.equal(await epic.getAttribute('data-country'),'DE');
+        assert.equal(await startupControl('epic-country-hint').getText(),language==='ru'?'Источник выключен.':'Source is off.');
+        assert.ok(Math.abs((await epicCardHeight()) - enabledHeight) <= 1);
+        if(report) await browser.saveScreenshot(path.join(report,'first-launch-epic-off-'+language+'-'+width+'x'+height+'.png'));
+        await epic.click();
+        assert.equal(await startupControl('epic-country').getAttribute('data-value'),'DE');
+      }
+      assert.deepEqual(await firstLaunchWrites(),[]);
+    }
+  } finally {await browser.setWindowSize(original.width,original.height);}
+},{timeout:90_000});
 
 test('autostart select supports keyboard and Escape before closing settings',async()=>{
   await browser.$('.header-button').click();
@@ -144,27 +498,11 @@ test('settings controls keep text styles while rounded checkboxes and full-width
     active:{size:'12px',color:'rgb(237, 241, 250)'},inactive:{size:'12px',color:'rgb(178, 187, 205)'},
     status:{size:'12px',color:'rgb(232, 236, 246)'},save:{size:'12px',color:'rgb(150, 162, 186)'},cancel:{size:'12px',color:'rgb(199, 208, 255)'},
   },'the typography proposal was cancelled; labels, help, navigation and button text stay unchanged');
-  const debuggerAddress=browser.capabilities['goog:chromeOptions'].debuggerAddress;
-  const targets=await(await fetch('http://'+debuggerAddress+'/json/list')).json();
-  const currentUrl=await browser.getUrl(),target=targets.find(target=>target.type==='page'&&target.url===currentUrl);
-  assert.ok(target,'the test owns the Chrome page used for forced-colors emulation');
-  const devtools=new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((resolve,reject)=>{devtools.addEventListener('open',resolve,{once:true});devtools.addEventListener('error',reject,{once:true});});
-  let commandId=0;
-  const emulate=features=>new Promise((resolve,reject)=>{
-    const id=++commandId,receive=event=>{const message=JSON.parse(event.data);if(message.id!==id)return;devtools.removeEventListener('message',receive);if(message.error)reject(new Error(JSON.stringify(message.error)));else resolve();};
-    devtools.addEventListener('message',receive);devtools.send(JSON.stringify({id,method:'Emulation.setEmulatedMedia',params:{features}}));
-  });
-  try {
-    await emulate([{name:'forced-colors',value:'active'}]);
-    await browser.waitUntil(async()=>await browser.execute(()=>matchMedia('(forced-colors: active)').matches));
+  await withForcedColors(async () => {
     assert.equal((await checkboxStyle()).appearance,'auto','forced colors use the native accessible checkbox');
     await browser.keys(' ');assert.equal(await checkbox.isSelected(),false);
     await browser.keys(' ');assert.equal(await checkbox.isSelected(),true,'native forced-colors fallback still supports Space');
-  } finally {
-    await emulate([]);devtools.close();
-    await browser.waitUntil(async()=>await browser.execute(()=>!matchMedia('(forced-colors: active)').matches));
-  }
+  });
   await selectSettingsSection('application');
   const disabled=browser.$('#start-in-tray'),before=await disabled.isSelected();
   assert.equal(await disabled.isEnabled(),false);
@@ -288,7 +626,7 @@ test('application select opens above a low anchor, repositions on resize and sup
 });
 
 test('source details show one localized error without raw diagnostics and clear after recovery',async()=>{
-  const diagnostic='https://freeanywhere.net/: connection reset by peer (os error 10054)\n<script>window.__diagnosticExecuted=true</script>';
+  const diagnostic='https://give.gamesforfarm.com/: connection reset by peer (os error 10054)\n<script>window.__diagnosticExecuted=true</script>';
   const fail=reason=>browser.execute(({message,reason})=>{
       const failure={source:'gamesForFarm',message,reason};
       const state=window.__uiTest.monitor.sourceStates.find(state=>state.source==='gamesForFarm');
@@ -297,8 +635,41 @@ test('source details show one localized error without raw diagnostics and clear 
     },{message:diagnostic,reason});
   await fail({code:'connection'});
   const details=browser.$('[data-source="gamesForFarm"] .source-details');
-  await details.waitForExist();
-  await details.$('summary').click();
+  const summary=details.$('summary');
+  const summaryState=()=>browser.execute(()=>{
+    const element=document.querySelector('[data-source="gamesForFarm"] .source-details summary');
+    const style=getComputedStyle(element);
+    return {open:element.parentElement.open,focused:document.activeElement===element,
+      focusVisible:element.matches(':focus-visible'),outline:style.outlineStyle,width:style.outlineWidth,
+      offset:style.outlineOffset,color:style.outlineColor,radius:style.borderRadius};
+  });
+  await summary.waitForDisplayed();
+  await summary.click();
+  const pointer=await summaryState();
+  assert.equal(pointer.open,true,'click opens the native details element');
+  assert.equal(pointer.focused,true);
+  assert.equal(pointer.focusVisible,false);
+  assert.equal(pointer.outline,'none');
+  await browser.execute(()=>document.querySelector('[data-source="gamesForFarm"] .source-row').focus());
+  await browser.keys('Tab');
+  const keyboard=await summaryState();
+  assert.deepEqual(keyboard,{open:true,focused:true,focusVisible:true,outline:'solid',width:'2px',offset:'2px',
+    color:'rgb(120, 137, 219)',radius:'4px'});
+  await browser.keys('Enter');
+  await browser.waitUntil(async()=>!(await summaryState()).open);
+  await browser.keys(' ');
+  await browser.waitUntil(async()=>(await summaryState()).open);
+  await withForcedColors(async()=>{
+    const highlight=await browser.execute(()=>{
+      const sample=document.createElement('span');
+      sample.style.cssText='outline: 2px solid Highlight; forced-color-adjust: none';
+      document.body.append(sample);
+      const color=getComputedStyle(sample).outlineColor;
+      sample.remove();
+      return color;
+    });
+    assert.deepEqual(await summaryState(),{...keyboard,color:highlight},'keyboard focus keeps the system high-contrast color');
+  });
   const cases=[
     {reason:{code:'connection'},en:'Connection to the source failed.',ru:'Ошибка соединения с источником.'},
     {reason:{code:'invalidFeed'},en:'The giveaway list could not be recognized.',ru:'Не удалось распознать список раздач.'},
@@ -1645,7 +2016,7 @@ test('keyboard focus crosses virtual rows and long history remains readable afte
 },{timeout:120_000});
 
 test('restore defaults repairs invalid drafts, supports retry and applies only on save',async()=>{
-  await browser.url(server.url+'?history&customSettings');
+  await browser.url(server.url+'?history&customSettings&epicRegion=US');
   await browser.$('.header-button').waitForEnabled();
   const before=await browser.execute(()=>({settings:window.__uiTest.settings,history:window.__uiTest.history}));
   const reset=()=>browser.$('[data-testid="restore-default-settings"]');
@@ -1692,6 +2063,10 @@ test('restore defaults repairs invalid drafts, supports retry and applies only o
   assert.equal(await browser.$('.settings-draft-status').getText(),'You have unsaved changes');
   await selectSettingsSection('sources');
   assert.equal(await browser.$('#source-enabled-zeros').isSelected(),false);
+  for(const source of ['gamerPower','steamDb','epicGamesStore']) {
+    assert.equal(await browser.$('#source-enabled-'+source).isSelected(),true);
+  }
+  assert.equal(await browser.$('#epic-games-country').getAttribute('data-value'),'DE');
   for(const source of sourceIds) assert.equal(await browser.$(`#check-interval-${source}`).getValue(),'60');
   await selectSettingsSection('diagnostics');
   assert.equal(await browser.$('#log-file-size').getValue(),'2');
@@ -1715,8 +2090,9 @@ test('restore defaults repairs invalid drafts, supports retry and applies only o
     ...before.settings,
     sourceCheckIntervals:Object.fromEntries(sourceIds.map(source=>[source,60])),
     sourceDisplayOrder:[],
-    httpTimeoutSeconds:30,httpRetryCount:2,zerosEnabled:false,epicGamesCountry:null,
-    startAtLogin:false,startInTray:false,automaticUpdateChecks:true,
+    httpTimeoutSeconds:30,httpRetryCount:2,zerosEnabled:false,gamerPowerEnabled:true,steamDbEnabled:true,
+    epicGamesCountry:'DE',epicGamesStoreEnabled:true,
+    startAtLogin:false,startInTray:false,automaticUpdateChecks:true,gamesForFarmAdultNotificationsEnabled:true,
     languageCode:await browser.execute(()=>navigator.language.toLowerCase().startsWith('ru')?'ru':'en'),
     logMaxFileSizeMb:2,logFileCount:1,logDirectory:null,
   };
@@ -1736,3 +2112,22 @@ test('restore defaults repairs invalid drafts, supports retry and applies only o
   await browser.$('.settings-dialog').waitForExist({reverse:true});
   assert.equal((await writes()).length,1);
 },{timeout:90_000});
+
+test('restore defaults uses the system region only when the Epic country has not been saved',async()=>{
+  for(const epicRegion of [null,'US']) {
+    await browser.url(server.url+(epicRegion?'?epicRegion='+epicRegion:''));
+    await browser.$('.header-button').click();
+    const reset=browser.$('[data-testid="restore-default-settings"]');
+    await reset.click();
+    await reset.waitForEnabled();
+    await selectSettingsSection('sources');
+    assert.equal(await browser.$('#source-enabled-epicGamesStore').isSelected(),epicRegion!==null);
+    assert.equal(await browser.$('#epic-games-country').getAttribute('data-value'),epicRegion??'');
+    assert.equal((await startupSettings()).epicGamesCountry,null,'restoring defaults still changes only the draft');
+    await saveOrCloseSettings();
+    const {epicGamesCountry,epicGamesStoreEnabled}=await startupSettings();
+    assert.deepEqual({epicGamesCountry,epicGamesStoreEnabled},{
+      epicGamesCountry:epicRegion,epicGamesStoreEnabled:epicRegion!==null,
+    });
+  }
+});

@@ -40,7 +40,8 @@ export function Select<T extends string>({
   const trigger = useRef<HTMLButtonElement>(null);
   const popup = useRef<HTMLDivElement>(null);
   const search = useRef({ text: "", time: 0 });
-  const [isOpen, setOpen] = useState(false);
+  const [popupHost, setPopupHost] = useState<HTMLElement | null>(null);
+  const isOpen = popupHost !== null;
   const [activeIndex, setActiveIndex] = useState(-1);
   const [hoveredIndex, setHoveredIndex] = useState(-1);
   const [keyboardNavigation, setKeyboardNavigation] = useState(false);
@@ -50,7 +51,7 @@ export function Select<T extends string>({
   const unavailable = disabled || !options.some(option => !option.disabled);
 
   const close = useCallback(() => {
-    setOpen(false);
+    setPopupHost(null);
     setPosition(null);
     setHoveredIndex(-1);
     setKeyboardNavigation(false);
@@ -65,7 +66,8 @@ export function Select<T extends string>({
     setHoveredIndex(-1);
     setActiveIndex(index >= 0 && !options[index]?.disabled
       ? index : options.findIndex(option => !option.disabled));
-    setOpen(true);
+    // A native modal makes its body siblings inert, including portalled menus.
+    setPopupHost(trigger.current?.closest("dialog") ?? document.body);
   };
 
   const choose = (index: number) => {
@@ -257,7 +259,7 @@ export function Select<T extends string>({
         <span>{options[selectedIndex]?.label ?? label}</span>
         <ChevronDown size={15} aria-hidden="true" />
       </button>
-      {isOpen && createPortal(
+      {popupHost && createPortal(
         <div
           id={listboxId}
           ref={popup}
@@ -298,7 +300,7 @@ export function Select<T extends string>({
               </span>
             </button>
           ))}
-        </div>, document.body,
+        </div>, popupHost,
       )}
     </div>
   );

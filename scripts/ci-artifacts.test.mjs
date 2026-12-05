@@ -42,9 +42,9 @@ test('macOS requires ARM64 Mach-O; malformed binaries do not pass',()=>{
   assert.throws(()=>binaryTarget(truncated));
 });
 test('app/tool versions must be pinned and consistent',()=>{
-  const pkg={version:'0.1.0',packageManager:'pnpm@12.10.1'};
-  const cargo='version = "0.1.0"\nrust-version = "1.99.1"\n'; const toolchain='channel = "1.100.0"\n';
-  assert.equal(requireVersions(pkg,{version:'0.1.0'},cargo,toolchain).rust,'1.100.0');
+  const pkg={version:'0.1.0',packageManager:'pnpm@12.26.0'};
+  const cargo='version = "0.1.0"\nrust-version = "1.99.1"\n'; const toolchain='channel = "1.100.1"\n';
+  assert.equal(requireVersions(pkg,{version:'0.1.0'},cargo,toolchain).rust,'1.100.1');
   assert.throws(()=>requireVersions(pkg,{version:'0.2.0'},cargo,toolchain));
   assert.throws(()=>requireVersions({...pkg,packageManager:'pnpm@latest'},{version:'0.1.0'},cargo,toolchain));
 });

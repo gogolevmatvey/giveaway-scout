@@ -7,8 +7,8 @@ edition = "2024"
 rust-version = "1.99.1"
 
 [dependencies]
-url = "2.5.8"
-uuid = "1.27.0"
+url = "2.5.9"
+uuid = "1.29.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"

@@ -122,6 +122,9 @@ fn games_for_farm_preserves_mixed_card_order_while_skipping_service_cards() {
         <div class="rozygryshi__card">
           <a class="card-content__title" href="https://freeanywhere.net/user#settings"> </a>
         </div>
+        <div class="razdachi__card">
+          <a class="card-content__title" href="https://freeanywhere.net/user/profile">Account</a>
+        </div>
         <div class="extra-class rozygryshi__card">
           <a class="card-content__title" href="/game?n=2">Third on page</a>
         </div>
@@ -189,7 +192,7 @@ fn games_for_farm_reads_hidden_cards_as_neutral_notices_alongside_ordinary_givea
             ),
         ]
     );
-    assert_eq!(items[1].url, "https://freeanywhere.net/game?n=42");
+    assert_eq!(items[1].url, "https://give.gamesforfarm.com/game?n=42");
     for item in [&items[0], &items[2]] {
         assert_eq!(item.source, GiveawaySource::GamesForFarm);
         assert_eq!(item.store, GameStore::Steam);
@@ -255,7 +258,7 @@ fn games_for_farm_parser_skips_service_cards_and_uses_stable_link_key() {
     assert_eq!(items[0].source, GiveawaySource::GamesForFarm);
     assert_eq!(items[0].kind, GiveawayKind::Giveaway);
     assert_eq!(items[0].title, "First game");
-    assert_eq!(items[0].url, "https://freeanywhere.net/game?n=42");
+    assert_eq!(items[0].url, "https://give.gamesforfarm.com/game?n=42");
     assert_eq!(items[0].details.as_deref(), Some("Steam"));
     assert_eq!(items[1].kind, GiveawayKind::Raffle);
     assert_eq!(items[1].details.as_deref(), Some("Two keys"));
@@ -264,6 +267,33 @@ fn games_for_farm_parser_skips_service_cards_and_uses_stable_link_key() {
         assert_eq!(item.source_id, "/game?n=42");
         assert_eq!(item.tracking_key(), "GamesForFarm:/game?n=42");
     }
+}
+
+#[test]
+fn games_for_farm_keeps_an_absolute_href_as_the_source_id() {
+    let items = parse_games_for_farm(
+        r#"<div class="razdachi__card">
+            <a class="card-content__title" href="https://freeanywhere.net/game?n=42&amp;from=scout">Game</a>
+        </div>
+        <div class="rozygryshi__card">
+            <a class="card-content__title" href="https://give.gamesforfarm.com/raffle?n=42">Raffle</a>
+        </div>"#,
+    )
+    .unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items[0].source_id,
+        "https://freeanywhere.net/game?n=42&from=scout"
+    );
+    assert_eq!(
+        items[0].url,
+        "https://give.gamesforfarm.com/game?n=42&from=scout"
+    );
+    assert_eq!(
+        items[1].source_id,
+        "https://give.gamesforfarm.com/raffle?n=42"
+    );
+    assert_eq!(items[1].url, items[1].source_id);
 }
 
 #[test]

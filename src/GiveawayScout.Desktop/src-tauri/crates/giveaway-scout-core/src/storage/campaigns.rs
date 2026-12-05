@@ -1,10 +1,13 @@
 //! Campaign identity and aliases keep old activation UUIDs valid while history
 //! and delivery expose one card for each confirmed giveaway.
+pub(super) mod epic;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use url::Url;
 
 use super::{StorageError, now_utc};
 use crate::{
-    campaign_identity::identify_campaign,
+    campaign_identity::{canonical_legacy_games_for_farm_url, identify_campaign},
     models::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource, NotificationRecord},
 };
 
@@ -20,6 +23,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
     origin_source TEXT,
     origin_name TEXT,
     expires_at_utc TEXT,
+    epic_country TEXT,
     direct_metadata INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS campaign_members (
@@ -71,6 +75,7 @@ fn source_id(tracking_key: Option<&str>, source: GiveawaySource, fallback: &str)
 /// canonical anchor keeps the position of the earliest existing history card.
 pub(super) fn migrate(transaction: &Transaction<'_>) -> Result<(), StorageError> {
     transaction.execute_batch(SCHEMA)?;
+    transaction.execute_batch(epic::WRAPPER_SCHEMA)?;
     let records = {
         let mut statement = transaction.prepare(
             "SELECT id, tracking_key, source, kind, title, url, store FROM notification_history ORDER BY rowid"
@@ -195,16 +200,36 @@ pub(super) fn migrate(transaction: &Transaction<'_>) -> Result<(), StorageError>
     Ok(())
 }
 
+struct ExistingMember {
+    campaign_id: String,
+    url: String,
+    title: String,
+    identity: Option<String>,
+    origin: Option<String>,
+    canonical_url: String,
+}
+
 pub(super) fn upsert_member(
     transaction: &Transaction<'_>,
     item: &GiveawayItem,
 ) -> Result<(String, bool), StorageError> {
     let tracking = item.tracking_key();
-    let mut existing: Option<String> = transaction
+    let previous = transaction
         .query_row(
-            "SELECT campaign_id FROM campaign_members WHERE tracking_key=?1",
+            "SELECT m.campaign_id,m.url,m.title,c.identity,c.origin_source,c.url
+             FROM campaign_members m JOIN campaigns c ON c.id=m.campaign_id
+             WHERE m.tracking_key=?1",
             [&tracking],
-            |row| row.get(0),
+            |row| {
+                Ok(ExistingMember {
+                    campaign_id: row.get(0)?,
+                    url: row.get(1)?,
+                    title: row.get(2)?,
+                    identity: row.get(3)?,
+                    origin: row.get(4)?,
+                    canonical_url: row.get(5)?,
+                })
+            },
         )
         .optional()?;
     let resolved: Option<String> = transaction
@@ -216,43 +241,78 @@ pub(super) fn upsert_member(
         .optional()?
         .flatten();
     let effective_url = resolved.as_deref().unwrap_or(&item.url);
-    let identity = identify_campaign(item.source, &item.source_id, effective_url);
-    let previous_identity: Option<String> = if let Some(existing) = &existing {
-        transaction
-            .query_row(
-                "SELECT identity FROM campaigns WHERE id=?1",
-                [existing],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten()
-    } else {
-        None
-    };
-    if let (Some(campaign_id), Some(previous), Some(next)) =
-        (&existing, &previous_identity, &identity)
-        // The GamerPower API ID identifies the offer even when its slug changes.
-        && item.source != GiveawaySource::GamerPower
-        && !previous.starts_with("local:")
-        && previous != &next.key
-    {
-        // A publisher may edit an old post to point at another campaign. This
-        // is evidence of reassignment, never evidence that two confirmed IDs
-        // are equal. Keep historical attribution/activation UUIDs on the old
-        // campaign and move only the current source membership.
-        let archived_source_id = format!("archived:{}:{}", item.source_id, campaign_id);
-        let archived_tracking = format!("{}:{}", item.source.tracking_prefix(), archived_source_id);
-        transaction.execute(
+    let identity = epic::identity(item)
+        .or_else(|| identify_campaign(item.source, &item.source_id, effective_url));
+    let mut existing = previous.as_ref().map(|row| row.campaign_id.clone());
+    let mut previous_identity = previous.as_ref().and_then(|row| row.identity.clone());
+    if let Some(previous) = &previous {
+        let attached_to_epic = previous.origin.as_deref() == Some("epicGamesStore")
+            && item.source != GiveawaySource::EpicGamesStore;
+        if attached_to_epic
+            && (epic::retains_attachment(
+                item,
+                &previous.url,
+                &previous.title,
+                resolved.as_deref(),
+                &previous.canonical_url,
+            ) || (item.source == GiveawaySource::FreeSteamKeys
+                && identity
+                    .as_ref()
+                    .map(|value| epic::has_wrapper(transaction, &tracking, &value.key))
+                    .transpose()?
+                    .unwrap_or(false)))
+        {
+            write_member(transaction, item, &previous.campaign_id)?;
+            epic::remember_listing_wrapper(transaction, item)?;
+            return Ok((previous.campaign_id.clone(), false));
+        }
+        let retargeted = previous
+            .identity
+            .as_ref()
+            .zip(identity.as_ref())
+            .is_some_and(|(previous, next)| {
+                // The GamerPower API ID identifies the offer even when its slug changes.
+                item.source != GiveawaySource::GamerPower
+                    && !previous.starts_with("local:")
+                    && previous != &next.key
+            });
+        if attached_to_epic || retargeted {
+            // A publisher may edit an old post to point at another campaign. This
+            // is evidence of reassignment, never evidence that two confirmed IDs
+            // are equal. Keep historical attribution/activation UUIDs on the old
+            // campaign and move only the current source membership.
+            let archived_source_id =
+                format!("archived:{}:{}", item.source_id, previous.campaign_id);
+            let archived_tracking =
+                format!("{}:{}", item.source.tracking_prefix(), archived_source_id);
+            transaction.execute(
             "INSERT OR IGNORE INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store)
              SELECT ?1,m.campaign_id,m.source,?2,c.url,m.title,m.kind,m.store
              FROM campaign_members m JOIN campaigns c ON c.id=m.campaign_id WHERE m.tracking_key=?3",
             params![archived_tracking,archived_source_id,tracking],
         )?;
-        transaction.execute(
-            "DELETE FROM campaign_members WHERE tracking_key=?1",
-            [&tracking],
-        )?;
-        existing = None;
+            transaction.execute(
+                "DELETE FROM campaign_members WHERE tracking_key=?1",
+                [&tracking],
+            )?;
+            existing = None;
+            previous_identity = None;
+        }
+    }
+    if item.source == GiveawaySource::FreeSteamKeys
+        && let Some(identity) = &identity
+        && let Some(epic_id) = epic::wrapper_campaign(transaction, &identity.key)?
+    {
+        let campaign_id = if let Some(existing) = existing
+            && existing != epic_id
+        {
+            epic::merge_wrapper(transaction, &existing, &epic_id)?
+        } else {
+            epic_id
+        };
+        write_member(transaction, item, &campaign_id)?;
+        epic::remember_wrapper(transaction, &tracking, &identity.key)?;
+        return Ok((campaign_id, false));
     }
     let key = identity
         .as_ref()
@@ -293,11 +353,7 @@ pub(super) fn upsert_member(
         "UPDATE campaigns SET identity=?1 WHERE id=?2",
         params![key, campaign_id],
     )?;
-    transaction.execute(
-        "INSERT INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-         ON CONFLICT(tracking_key) DO UPDATE SET campaign_id=excluded.campaign_id,url=excluded.url,title=excluded.title,kind=excluded.kind,store=excluded.store",
-        params![tracking,campaign_id,item.source.storage_name(),item.source_id,item.url,item.title,item.kind.storage_name(),item.store.storage_name()],
-    )?;
+    write_member(transaction, item, &campaign_id)?;
     let origin_source = identity.as_ref().and_then(|value| value.origin_source);
     let origin_name = identity
         .as_ref()
@@ -330,7 +386,7 @@ pub(super) fn upsert_member(
             origin_source.map(GiveawaySource::storage_name),
             origin_name,
             direct,
-            item.title,
+            epic::notification_title(item.source, item.kind, item.store, &item.title),
             item.kind.storage_name(),
             item.store.storage_name(),
             campaign_id,
@@ -340,6 +396,19 @@ pub(super) fn upsert_member(
     )?;
     synchronize(transaction, &campaign_id)?;
     Ok((campaign_id, newly_created))
+}
+
+fn write_member(
+    transaction: &Transaction<'_>,
+    item: &GiveawayItem,
+    campaign_id: &str,
+) -> Result<(), StorageError> {
+    transaction.execute(
+        "INSERT INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(tracking_key) DO UPDATE SET campaign_id=excluded.campaign_id,url=excluded.url,title=excluded.title,kind=excluded.kind,store=excluded.store",
+        params![item.tracking_key(),campaign_id,item.source.storage_name(),item.source_id,item.url,item.title,item.kind.storage_name(),item.store.storage_name()],
+    )?;
+    Ok(())
 }
 
 fn anchor_rank(transaction: &Transaction<'_>, id: &str) -> Result<Option<i64>, StorageError> {
@@ -394,12 +463,28 @@ pub(super) fn enrich(
     connection: &Connection,
     mut record: NotificationRecord,
 ) -> Result<NotificationRecord, StorageError> {
-    let campaign = connection.query_row(
-        "SELECT c.id,c.origin_source,c.origin_name,c.expires_at_utc FROM campaigns c
+    // Historical records and pending toasts can outlive a campaign's last
+    // appearance in the feed. Keep their original IDs and open the new host.
+    if let Ok(url) = Url::parse(&record.url)
+        && let Some(url) = canonical_legacy_games_for_farm_url(&url)
+    {
+        record.url = url.into();
+    }
+    let campaign = connection
+        .query_row(
+            "SELECT c.id,c.origin_source,c.origin_name,c.expires_at_utc FROM campaigns c
          JOIN notification_campaigns n ON n.campaign_id=c.id WHERE n.notification_id=?1",
-        [&record.id],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get(2)?, row.get(3)?)),
-    ).optional()?;
+            [&record.id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ))
+            },
+        )
+        .optional()?;
     if let Some((id, source, name, expires_at)) = campaign {
         record.campaign_id = Some(id.clone());
         record.origin_source = source.as_deref().and_then(parse_source);

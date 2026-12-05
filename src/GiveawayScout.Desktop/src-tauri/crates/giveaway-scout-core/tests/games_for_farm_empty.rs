@@ -90,7 +90,7 @@ fn known_empty_main_content_does_not_hide_body_sibling_errors_or_new_content() {
 }
 
 #[test]
-fn active_cards_still_use_the_existing_strict_parser_and_stable_old_domain() {
+fn active_cards_use_the_canonical_domain_and_keep_the_existing_strict_parser() {
     let page = EMPTY_EN.replace(
         "<section class=\"history_buttons\">",
         &format!("{ONE_GIVEAWAY}<section class=\"history_buttons\">"),
@@ -98,7 +98,7 @@ fn active_cards_still_use_the_existing_strict_parser_and_stable_old_domain() {
     let items = parse_games_for_farm(&page).unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].source_id, "/game?n=91");
-    assert_eq!(items[0].url, "https://freeanywhere.net/game?n=91");
+    assert_eq!(items[0].url, "https://give.gamesforfarm.com/game?n=91");
     for incomplete in [
         r#"<div class="razdachi__card"><span class="card-content__title">Missing link</span></div>"#,
         r#"<div class="rozygryshi__card"><a class="card-content__title" href="/game?n=92"> </a></div>"#,
@@ -116,6 +116,7 @@ struct HomeFetcher<'a>(&'a str);
 impl PageFetcher for HomeFetcher<'_> {
     async fn get_text(&self, url: &str) -> Result<String, PageFetchError> {
         assert_eq!(url, GAMES_FOR_FARM_FEED_URL);
+        assert_eq!(url, "https://give.gamesforfarm.com/");
         Ok(self.0.to_owned())
     }
 }

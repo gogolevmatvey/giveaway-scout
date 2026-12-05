@@ -9,7 +9,7 @@ pub use campaigns::RedirectCacheEntry;
 pub use usage_statistics::UsageStatisticsRequest;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -25,12 +25,13 @@ use uuid::Uuid;
 
 use crate::models::{
     AppSettings, AutostartTarget, DataCounts, DiscoveryResult, GameStore, GiveawayItem,
-    GiveawaySource, InitialSyncMode, NotificationRecord,
+    GiveawaySource, InitialSyncMode, NotificationRecord, valid_epic_games_country,
 };
 
 const TRACKING_INITIALIZED_KEY: &str = "tracking_initialized";
 const FORCE_SILENT_BASELINE_KEY: &str = "force_silent_baseline";
 const SOURCE_DISPLAY_ORDER_KEY: &str = "source_display_order";
+const STARTUP_SETUP_PENDING_KEY: &str = "startup_setup_pending";
 
 // A single policy for both queue snapshots and the final per-record recheck.
 // Read records retain their actual delivery state, but are no longer retried.
@@ -81,13 +82,13 @@ CREATE TABLE IF NOT EXISTS settings (
     http_retry_count INTEGER NOT NULL DEFAULT 2 CHECK (http_retry_count BETWEEN 0 AND 5),
     givee_club_enabled INTEGER NOT NULL CHECK (givee_club_enabled IN (0, 1)),
     games_for_farm_enabled INTEGER NOT NULL CHECK (games_for_farm_enabled IN (0, 1)),
-    games_for_farm_adult_notifications_enabled INTEGER NOT NULL DEFAULT 0 CHECK (games_for_farm_adult_notifications_enabled IN (0, 1)),
+    games_for_farm_adult_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (games_for_farm_adult_notifications_enabled IN (0, 1)),
     zeros_enabled INTEGER NOT NULL DEFAULT 0 CHECK (zeros_enabled IN (0, 1)),
     free_steam_keys_enabled INTEGER NOT NULL DEFAULT 1 CHECK (free_steam_keys_enabled IN (0, 1)),
-    gamer_power_enabled INTEGER NOT NULL DEFAULT 0 CHECK (gamer_power_enabled IN (0, 1)),
+    gamer_power_enabled INTEGER NOT NULL DEFAULT 1 CHECK (gamer_power_enabled IN (0, 1)),
     epic_games_store_enabled INTEGER NOT NULL DEFAULT 0 CHECK (epic_games_store_enabled IN (0, 1)),
     epic_games_country TEXT,
-    steam_db_enabled INTEGER NOT NULL DEFAULT 0 CHECK (steam_db_enabled IN (0, 1)),
+    steam_db_enabled INTEGER NOT NULL DEFAULT 1 CHECK (steam_db_enabled IN (0, 1)),
     steam_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (steam_notifications_enabled IN (0, 1)),
     epic_games_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (epic_games_notifications_enabled IN (0, 1)),
     gog_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (gog_notifications_enabled IN (0, 1)),
@@ -213,7 +214,14 @@ impl Database {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let path = path.as_ref();
+        Self::open_path(path.as_ref(), true, None)
+    }
+
+    fn open_path(
+        path: &Path,
+        allow_startup_setup: bool,
+        epic_country: Option<&str>,
+    ) -> Result<Self, StorageError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| StorageError::CreateDataDirectory {
                 path: parent.to_path_buf(),
@@ -222,18 +230,26 @@ impl Database {
         }
 
         let connection = Connection::open(path)?;
-        Self::prepare(connection)
+        Self::prepare(connection, allow_startup_setup, epic_country)
     }
 
     pub fn open_with_recovery(
         path: impl AsRef<Path>,
     ) -> Result<(Self, Option<DatabaseRecoveryReport>), StorageError> {
+        Self::open_with_recovery_and_epic_country(path, None)
+    }
+
+    /// Apply the suggested country only when creating a new profile.
+    pub fn open_with_recovery_and_epic_country(
+        path: impl AsRef<Path>,
+        epic_country: Option<&str>,
+    ) -> Result<(Self, Option<DatabaseRecoveryReport>), StorageError> {
         let path = path.as_ref();
-        match Self::open(path) {
+        match Self::open_path(path, true, epic_country) {
             Ok(database) => Ok((database, None)),
             Err(error) if path.is_file() && error.is_database_corruption() => {
                 let report = back_up_and_remove_damaged_database(path, &error)?;
-                let database = Self::open(path)?;
+                let database = Self::open_path(path, false, None)?;
                 Ok((database, Some(report)))
             }
             Err(error) => Err(error),
@@ -241,10 +257,14 @@ impl Database {
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        Self::prepare(Connection::open_in_memory()?)
+        Self::prepare(Connection::open_in_memory()?, true, None)
     }
 
-    fn prepare(connection: Connection) -> Result<Self, StorageError> {
+    fn prepare(
+        mut connection: Connection,
+        allow_startup_setup: bool,
+        epic_country: Option<&str>,
+    ) -> Result<Self, StorageError> {
         connection.busy_timeout(Duration::from_secs(5))?;
         let integrity: String =
             connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
@@ -253,12 +273,28 @@ impl Database {
         }
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.execute_batch(SCHEMA)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let new_profile = transaction.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        transaction.execute_batch(SCHEMA)?;
+        if new_profile {
+            let defaults = AppSettings::defaults_for_epic_country(epic_country);
+            Self::ensure_default_settings(&transaction, &defaults)?;
+        }
+        if allow_startup_setup && new_profile {
+            set_metadata(&transaction, STARTUP_SETUP_PENDING_KEY, "true")?;
+        }
+        transaction.commit()?;
 
         let database = Self { connection };
         database.ensure_schema_version()?;
         history::ensure_indexes(&database.connection)?;
-        database.ensure_default_settings()?;
+        if !new_profile {
+            Self::ensure_default_settings(&database.connection, &AppSettings::default())?;
+        }
         Ok(database)
     }
 
@@ -506,7 +542,7 @@ impl Database {
         )?;
         if add_games_for_farm_adult_notifications {
             transaction.execute(
-                "ALTER TABLE settings ADD COLUMN games_for_farm_adult_notifications_enabled INTEGER NOT NULL DEFAULT 0 CHECK (games_for_farm_adult_notifications_enabled IN (0, 1))",
+                "ALTER TABLE settings ADD COLUMN games_for_farm_adult_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (games_for_farm_adult_notifications_enabled IN (0, 1))",
                 [],
             )?;
         }
@@ -526,10 +562,31 @@ impl Database {
             [now_utc()?],
         )?;
         for (table, column, migration) in [
-            ("settings", "epic_games_store_enabled", "ALTER TABLE settings ADD COLUMN epic_games_store_enabled INTEGER NOT NULL DEFAULT 0 CHECK (epic_games_store_enabled IN (0, 1))"),
-            ("settings", "epic_games_country", "ALTER TABLE settings ADD COLUMN epic_games_country TEXT"),
-            ("settings", "steam_db_enabled", "ALTER TABLE settings ADD COLUMN steam_db_enabled INTEGER NOT NULL DEFAULT 0 CHECK (steam_db_enabled IN (0, 1))"),
-            ("campaigns", "expires_at_utc", "ALTER TABLE campaigns ADD COLUMN expires_at_utc TEXT"),
+            (
+                "settings",
+                "epic_games_store_enabled",
+                "ALTER TABLE settings ADD COLUMN epic_games_store_enabled INTEGER NOT NULL DEFAULT 0 CHECK (epic_games_store_enabled IN (0, 1))",
+            ),
+            (
+                "settings",
+                "epic_games_country",
+                "ALTER TABLE settings ADD COLUMN epic_games_country TEXT",
+            ),
+            (
+                "settings",
+                "steam_db_enabled",
+                "ALTER TABLE settings ADD COLUMN steam_db_enabled INTEGER NOT NULL DEFAULT 0 CHECK (steam_db_enabled IN (0, 1))",
+            ),
+            (
+                "campaigns",
+                "expires_at_utc",
+                "ALTER TABLE campaigns ADD COLUMN expires_at_utc TEXT",
+            ),
+            (
+                "campaigns",
+                "epic_country",
+                "ALTER TABLE campaigns ADD COLUMN epic_country TEXT",
+            ),
         ] {
             let exists: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
@@ -542,8 +599,20 @@ impl Database {
         }
         transaction.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (20, ?1)",
-            [applied_at_utc],
+            [&applied_at_utc],
         )?;
+        let migrated = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=21)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !migrated {
+            campaigns::epic::migrate(&transaction)?;
+            transaction.execute(
+                "INSERT INTO schema_migrations(version, applied_at_utc) VALUES (21, ?1)",
+                [&applied_at_utc],
+            )?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -559,16 +628,21 @@ impl Database {
         Ok(false)
     }
 
-    fn ensure_default_settings(&self) -> Result<(), StorageError> {
-        let defaults = AppSettings::default();
-        self.connection.execute(
+    fn ensure_default_settings(
+        connection: &Connection,
+        defaults: &AppSettings,
+    ) -> Result<(), StorageError> {
+        connection.execute(
             r#"INSERT OR IGNORE INTO settings(
                 id, check_interval_minutes, http_timeout_seconds, http_retry_count,
                 givee_club_enabled, games_for_farm_enabled,
                 notification_sound_enabled, start_at_login, keep_running_in_tray,
                 language_code, verbose_logging, initial_sync_mode, updated_at_utc, start_in_tray,
-                log_max_file_size_mb, log_file_count, log_directory, automatic_update_checks
-            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"#,
+                log_max_file_size_mb, log_file_count, log_directory, automatic_update_checks,
+                games_for_farm_adult_notifications_enabled, zeros_enabled, free_steam_keys_enabled,
+                gamer_power_enabled, steam_db_enabled, epic_games_store_enabled, epic_games_country
+            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23, ?24)"#,
             params![
                 defaults.check_interval_minutes,
                 defaults.http_timeout_seconds,
@@ -589,6 +663,13 @@ impl Database {
                 defaults.log_file_count,
                 defaults.log_directory,
                 defaults.automatic_update_checks,
+                defaults.games_for_farm_adult_notifications_enabled,
+                defaults.zeros_enabled,
+                defaults.free_steam_keys_enabled,
+                defaults.gamer_power_enabled,
+                defaults.steam_db_enabled,
+                defaults.epic_games_store_enabled,
+                defaults.epic_games_country,
             ],
         )?;
         Ok(())
@@ -670,11 +751,15 @@ impl Database {
     }
 
     pub fn validate_settings(settings: &AppSettings) -> Result<(), StorageError> {
-        if settings.epic_games_country.as_deref().is_some_and(|country| !valid_store_country(country))
+        if settings
+            .epic_games_country
+            .as_deref()
+            .is_some_and(|country| !valid_epic_games_country(country))
             || (settings.epic_games_store_enabled && settings.epic_games_country.is_none())
         {
             return Err(StorageError::InvalidSettings(
-                "select a valid Epic Games Store country using an uppercase ISO country code".to_owned(),
+                "select a valid Epic Games Store country using an uppercase ISO country code"
+                    .to_owned(),
             ));
         }
         if !(5..=1_440).contains(&settings.check_interval_minutes) {
@@ -827,6 +912,16 @@ impl Database {
                 .is_some_and(|value| value == "true")
             && !metadata_value(&transaction, FORCE_SILENT_BASELINE_KEY)?
                 .is_some_and(|value| value == "true");
+        let startup_settings_changed = previous.start_at_login != settings.start_at_login
+            || previous.autostart_target != settings.autostart_target
+            || previous.start_in_tray != settings.start_in_tray
+            || previous.keep_running_in_tray != settings.keep_running_in_tray;
+        if choosing_initial_mode || startup_settings_changed {
+            transaction.execute(
+                "DELETE FROM app_metadata WHERE key = ?1",
+                [STARTUP_SETUP_PENDING_KEY],
+            )?;
+        }
         for source in GiveawaySource::ALL {
             if choosing_initial_mode && settings.allows_source(source) {
                 transaction.execute("INSERT INTO source_initial_policy(source,mode) VALUES(?1,?2) ON CONFLICT(source) DO UPDATE SET mode=excluded.mode",params![source.storage_name(),settings.initial_sync_mode.unwrap().storage_name()])?;
@@ -893,6 +988,18 @@ impl Database {
             )
             .optional()?
             .is_some_and(|value| value == "true"))
+    }
+
+    pub fn startup_setup_pending(&self) -> Result<bool, StorageError> {
+        Ok(metadata_value(&self.connection, STARTUP_SETUP_PENDING_KEY)?.as_deref() == Some("true"))
+    }
+
+    pub fn record_startup_setup_choice(&self) -> Result<(), StorageError> {
+        self.connection.execute(
+            "DELETE FROM app_metadata WHERE key = ?1",
+            [STARTUP_SETUP_PENDING_KEY],
+        )?;
+        Ok(())
     }
 
     pub fn initial_sync_choice_required(&self) -> Result<bool, StorageError> {
@@ -988,6 +1095,30 @@ impl Database {
             }
         }
         let first_seen_utc = now_utc()?;
+        let epic_country = settings
+            .epic_games_country
+            .as_deref()
+            .filter(|_| settings.epic_games_store_enabled);
+        let mut epic_discoveries = HashMap::new();
+        if let Some(country) = epic_country {
+            // Confirm all offers before checking title uniqueness or emitting
+            // history for this batch.
+            for (_, item) in &unique_items {
+                if campaigns::epic::identity(item).is_none() {
+                    continue;
+                }
+                let (campaign_id, newly_created) = campaigns::upsert_member(&transaction, item)?;
+                campaigns::epic::record_country(&transaction, &campaign_id, country)?;
+                epic_discoveries.insert(item.tracking_key(), newly_created);
+            }
+            if !epic_discoveries.is_empty() {
+                for tracking in campaigns::epic::reconcile_existing(&transaction, Some(country))? {
+                    if let Some(newly_created) = epic_discoveries.get_mut(&tracking) {
+                        *newly_created = false;
+                    }
+                }
+            }
+        }
         let discovery_batch: i64 = transaction.query_row(
             "SELECT COALESCE(MAX(discovery_batch),0)+1 FROM notification_history",
             [],
@@ -1024,8 +1155,29 @@ impl Database {
             let tracked = tracking_key_exists(&transaction, &tracking_key)?;
             // Existing silent baseline entries are enriched too, because v12
             // only retained a title/tracking key and cannot identify duplicates.
-            let (campaign_id, new_campaign) = campaigns::upsert_member(&transaction, item)?;
+            let (mut campaign_id, mut new_campaign) =
+                if let Some(newly_created) = epic_discoveries.get(&tracking_key) {
+                    let campaign_id = transaction.query_row(
+                        "SELECT campaign_id FROM campaign_members WHERE tracking_key=?1",
+                        [&tracking_key],
+                        |row| row.get::<_, String>(0),
+                    )?;
+                    (campaign_id, *newly_created)
+                } else {
+                    campaigns::upsert_member(&transaction, item)?
+                };
             transaction.execute("INSERT INTO tracked_giveaways(tracking_key,source,source_id,title,first_seen_utc) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(tracking_key) DO UPDATE SET title=excluded.title",params![tracking_key,item.source.storage_name(),item.source_id,item.title,first_seen_utc])?;
+            if let Some(country) = epic_country
+                && campaigns::epic::is_listing(item)
+            {
+                (campaign_id, new_campaign) = campaigns::epic::reconcile_listing(
+                    &transaction,
+                    item,
+                    campaign_id,
+                    new_campaign,
+                    country,
+                )?;
+            }
             let mode: Option<String> = transaction
                 .query_row(
                     "SELECT mode FROM source_initial_policy WHERE source=?1",
@@ -1057,10 +1209,10 @@ impl Database {
                 )?;
                 campaigns::synchronize(&transaction, &campaign_id)?;
                 let mut canonical = item.clone();
-                canonical.url = transaction.query_row(
-                    "SELECT url FROM campaigns WHERE id=?1",
+                (canonical.title, canonical.url) = transaction.query_row(
+                    "SELECT title,url FROM campaigns WHERE id=?1",
                     [&campaign_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 new_items.push(canonical);
             }
@@ -1202,6 +1354,10 @@ impl Database {
         }
         set_metadata(&transaction, TRACKING_INITIALIZED_KEY, "false")?;
         set_metadata(&transaction, FORCE_SILENT_BASELINE_KEY, "true")?;
+        transaction.execute(
+            "DELETE FROM app_metadata WHERE key = ?1",
+            [STARTUP_SETUP_PENDING_KEY],
+        )?;
         transaction.commit()?;
         self.connection
             .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
@@ -1337,23 +1493,6 @@ fn notification_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Notificati
     })
 }
 
-fn valid_store_country(country: &str) -> bool {
-    // ISO 3166-1 alpha-2. Region is a separate preference from the UI language.
-    const COUNTRIES: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ \
-        BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ \
-        CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ \
-        DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR \
-        GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY \
-        HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP \
-        KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY \
-        MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ \
-        NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY \
-        QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ \
-        TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ \
-        VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW";
-    COUNTRIES.split_ascii_whitespace().any(|code| code == country)
-}
-
 fn tracking_key_exists(
     transaction: &Transaction<'_>,
     tracking_key: &str,
@@ -1377,11 +1516,8 @@ fn set_metadata(transaction: &Transaction<'_>, key: &str, value: &str) -> Result
     Ok(())
 }
 
-fn metadata_value(
-    transaction: &Transaction<'_>,
-    key: &str,
-) -> Result<Option<String>, StorageError> {
-    transaction
+fn metadata_value(connection: &Connection, key: &str) -> Result<Option<String>, StorageError> {
+    connection
         .query_row(
             "SELECT value FROM app_metadata WHERE key = ?1",
             [key],

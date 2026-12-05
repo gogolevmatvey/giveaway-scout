@@ -28,6 +28,25 @@ export function notificationOriginName(notification: NotificationRecord): string
   return notification.originName || (source ? sourceName(source) : null);
 }
 
+const storeNames: Partial<Record<NotificationRecord["store"], string>> = {
+  steam: "Steam",
+  epicGames: "Epic Games",
+  gog: "GOG",
+};
+
+export function notificationStoreAndOrigin(
+  notification: NotificationRecord,
+  unknownPlatform: string,
+  unknownSource: string,
+): string {
+  const source = normalizeSource(notification.originSource ?? notification.source);
+  if (source === "epicGamesStore") return sourceName(source);
+
+  const platform = storeNames[notification.store] ?? unknownPlatform;
+  const origin = notificationOriginName(notification) ?? unknownSource;
+  return `${platform} · ${origin}`;
+}
+
 export function notificationDetectorNames(notification: NotificationRecord): string | null {
   const origin = notification.originSource ?? normalizeSource(notificationOriginName(notification) ?? "");
   if (origin) return null;

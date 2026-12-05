@@ -14,7 +14,7 @@ use std::{
 
 use arguments::{Arguments, Command, HistoryFilters};
 use giveaway_scout_core::{
-    AppSettings, Database, GiveawaySource, InitialSyncMode, NotificationRecord, StorageError,
+    AppSettings, GiveawaySource, InitialSyncMode, NotificationRecord, StorageError,
 };
 use giveaway_scout_platform::{PlatformError, ProfileGuard};
 use giveaway_scout_runtime::{RunMode, Runtime, RuntimeDependencies, RuntimeEvent, SharedDatabase};
@@ -71,7 +71,7 @@ impl Profile {
     fn open(directory: PathBuf) -> Result<Self> {
         let guard = ProfileGuard::acquire(&directory)?;
         let (database, recovery) =
-            Database::open_with_recovery(directory.join("giveaway-scout.db"))
+            giveaway_scout_platform::open_profile_database(directory.join("giveaway-scout.db"))
                 .map_err(Failure::execution)?;
         if let Some(recovery) = recovery {
             diagnostic!(
@@ -527,6 +527,17 @@ async fn execute(arguments: Arguments) -> Result<u8> {
                 &next,
                 cfg!(debug_assertions) || arguments.data_dir.is_some(),
             )?;
+            // A startup setting explicitly saved at its current value still represents a choice.
+            if next == previous
+                && matches!(
+                    key.as_str(),
+                    "startAtLogin" | "autostartTarget" | "startInTray" | "keepRunningInTray"
+                )
+            {
+                database
+                    .record_startup_setup_choice()
+                    .map_err(Failure::execution)?;
+            }
             if arguments.json {
                 let saved = database.settings().map_err(Failure::execution)?;
                 output::json(&saved).map_err(Failure::execution)?;

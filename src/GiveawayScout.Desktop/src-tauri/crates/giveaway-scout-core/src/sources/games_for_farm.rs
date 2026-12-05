@@ -1,14 +1,19 @@
 use scraper::{ElementRef, Html, Selector};
 use url::Url;
 
-use crate::models::{
-    GAMES_FOR_FARM_GIVEAWAYS_URL, GameStore, GiveawayItem, GiveawayKind, GiveawaySource,
-    HIDDEN_GAMES_FOR_FARM_ID_PREFIX,
+use crate::{
+    campaign_identity::{
+        GAMES_FOR_FARM_HOST, LEGACY_GAMES_FOR_FARM_HOST, canonical_legacy_games_for_farm_url,
+    },
+    models::{
+        GAMES_FOR_FARM_GIVEAWAYS_URL, GameStore, GiveawayItem, GiveawayKind, GiveawaySource,
+        HIDDEN_GAMES_FOR_FARM_ID_PREFIX,
+    },
 };
 
 use super::{SourceParseError, item_url, normalize_text};
 
-pub const GAMES_FOR_FARM_FEED_URL: &str = "https://freeanywhere.net/";
+pub const GAMES_FOR_FARM_FEED_URL: &str = GAMES_FOR_FARM_GIVEAWAYS_URL;
 
 pub fn parse_games_for_farm(html: &str) -> Result<Vec<GiveawayItem>, SourceParseError> {
     let document = Html::parse_document(html);
@@ -58,11 +63,14 @@ pub fn parse_games_for_farm(html: &str) -> Result<Vec<GiveawayItem>, SourceParse
             items.extend(hidden_item(card, &adult_image_selector, &url, kind));
             continue;
         }
-        if (url.origin() == base_url.origin() || url.host_str() == Some("give.gamesforfarm.com"))
-            && url.path().to_ascii_lowercase().starts_with("/user")
+        if matches!(
+            url.host_str(),
+            Some(LEGACY_GAMES_FOR_FARM_HOST | GAMES_FOR_FARM_HOST)
+        ) && url.path().to_ascii_lowercase().starts_with("/user")
         {
             continue;
         }
+        let url = canonical_legacy_games_for_farm_url(&url).unwrap_or(url);
         let title = normalize_text(title_link.text()).ok_or_else(|| incomplete("title"))?;
         items.push(GiveawayItem {
             source: GiveawaySource::GamesForFarm,
@@ -102,7 +110,7 @@ fn hidden_item(
 ) -> Option<GiveawayItem> {
     if !matches!(
         url.host_str(),
-        Some("freeanywhere.net" | "give.gamesforfarm.com")
+        Some(LEGACY_GAMES_FOR_FARM_HOST | GAMES_FOR_FARM_HOST)
     ) || url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()

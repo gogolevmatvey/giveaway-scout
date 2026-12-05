@@ -6,6 +6,7 @@ mod redirects;
 pub mod usage_statistics;
 
 use std::{
+    collections::HashMap,
     future::Future,
     pin::Pin,
     sync::{
@@ -16,9 +17,10 @@ use std::{
 };
 
 use giveaway_scout_core::{
-    AppSettings, Database, DeliveryReport, HttpPageFetcher, MonitoringOutcome, NotificationRecord,
-    PageFetcher, SourceCheckResult, SourceFailure, SourceFailureReason, SourceStatus,
-    apply_source_check, check_source_in_region, dispatch_pending_notifications,
+    AppSettings, Database, DeliveryReport, GameStore, GiveawayKind, HttpPageFetcher,
+    MonitoringOutcome, NotificationRecord, PageFetcher, SourceCheckResult, SourceFailure,
+    SourceFailureReason, SourceStatus, apply_source_check, check_source_in_region,
+    dispatch_pending_notifications_where,
 };
 use serde::Serialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -28,7 +30,7 @@ use tokio::{
 };
 
 pub use coordinator::CheckStartResult;
-use coordinator::{Coordinator, RunToken};
+use coordinator::{Coordinator, EpicCheck, RunToken};
 pub use giveaway_scout_core::GiveawaySource;
 use operations::DataOperationGate;
 use redirects::RedirectPipeline;
@@ -48,9 +50,9 @@ pub trait SourceFetcher: Send + Sync {
 struct PageFetcherAdapter<F>(F);
 impl<F: PageFetcher + Send + Sync> SourceFetcher for PageFetcherAdapter<F> {
     fn check(&self, source: GiveawaySource, epic_country: Option<String>) -> SourceFuture<'_> {
-        Box::pin(async move {
-            check_source_in_region(&self.0, source, epic_country.as_deref()).await
-        })
+        Box::pin(
+            async move { check_source_in_region(&self.0, source, epic_country.as_deref()).await },
+        )
     }
 }
 
@@ -126,6 +128,14 @@ struct CompletedCheck {
     epic_country: Option<String>,
     result: SourceCheckResult,
     unresolved_links: u64,
+}
+
+// Holds are local to the current monitor loop. The notification remains
+// pending in SQLite, so cancellation or process exit cannot lose it.
+type EpicDeliveryWait = HashMap<String, EpicCheck>;
+
+fn is_waiting_for_epic(check: EpicCheck, active: Option<EpicCheck>, now: Instant) -> bool {
+    active == Some(check) && now < check.deadline
 }
 
 /// One profile owner. The application must hold its ProfileGuard until this
@@ -369,6 +379,7 @@ impl Runtime {
         receiver: &mut mpsc::UnboundedReceiver<CompletedCheck>,
     ) -> Result<RunReport, String> {
         let mut report = RunReport::default();
+        let mut waiting = EpicDeliveryWait::new();
         if mode == RunMode::Once && !self.stop_requested.load(Ordering::Acquire) {
             self.start_source_checks(true)?;
         }
@@ -380,22 +391,34 @@ impl Runtime {
             }
             if mode == RunMode::Watch {
                 self.start_source_checks(false)?;
-            } else if !self
-                .coordinator
-                .lock()
-                .map_err(|_| "monitor status lock is unavailable")?
-                .has_running()
-            {
+            }
+            let (running, next, active_epic) = {
+                let coordinator = self
+                    .coordinator
+                    .lock()
+                    .map_err(|_| "monitor status lock is unavailable")?;
+                (
+                    coordinator.has_running(),
+                    coordinator.next_deadline(),
+                    coordinator.active_epic_check(),
+                )
+            };
+            let now = Instant::now();
+            let release_due = waiting
+                .values()
+                .any(|check| !is_waiting_for_epic(*check, active_epic, now));
+            if mode == RunMode::Once && !running && !release_due {
                 return Ok(report);
             }
-            let next = self
-                .coordinator
-                .lock()
-                .map_err(|_| "monitor status lock is unavailable")?
-                .next_deadline();
-            let delay = next.map_or(Duration::from_secs(60), |due| {
-                due.saturating_duration_since(Instant::now())
-            });
+            let delivery_deadline = waiting.values().map(|check| check.deadline).min();
+            let delay = next
+                .filter(|_| mode == RunMode::Watch)
+                .into_iter()
+                .chain(delivery_deadline)
+                .min()
+                .map_or(Duration::from_secs(60), |due| {
+                    due.saturating_duration_since(Instant::now())
+                });
             tokio::select! {
                 biased;
                 () = self.stop_changed.notified() => {},
@@ -408,32 +431,69 @@ impl Runtime {
                         for completed in ready { let _ = self.completions.send(completed); }
                         // Updates may hold the short-commit gate during their
                         // download. Do not spin on our own completion queue.
-                        let stopped = self.stop_changed.notified();
-                        tokio::pin!(stopped);
-                        stopped.as_mut().enable();
-                        if !self.stop_requested.load(Ordering::Acquire) {
-                            tokio::select! {
-                                biased;
-                                () = stopped => {},
-                                () = self.data_operation.wait_available() => {},
-                            }
-                        }
+                        self.wait_for_data_operation_or_shutdown().await;
                         continue;
                     }
+                    // This result is already available. Prefer it to a
+                    // fallback even if the data-operation gate just reopened
+                    // after the wait's deadline.
+                    let ready_epic = self
+                        .coordinator
+                        .lock()
+                        .map_err(|_| "monitor status lock is unavailable")?
+                        .active_epic_check()
+                        .filter(|check| ready.iter().any(|completed| completed.token == check.token));
                     for completed in ready {
-                        if let Some(completed) = self.apply_completed_check(completed)? {
+                        if let Some(completed) = self.apply_completed_check(completed, &mut waiting, ready_epic)? {
                             report.completions.push(completed);
                         }
                     }
                     // Watch is unbounded; the observer owns streaming output.
                     if mode == RunMode::Watch { report.completions.clear(); }
                 },
+                () = std::future::ready(()), if release_due => {
+                    let Some(_guard) = self.data_operation.try_acquire() else {
+                        self.wait_for_data_operation_or_shutdown().await;
+                        continue;
+                    };
+                    let (delivery, error) = self.deliver_pending(|record| {
+                        record.tracking_key.as_ref().is_some_and(|key| {
+                            waiting.get(key).is_some_and(|check| {
+                                !is_waiting_for_epic(*check, active_epic, now)
+                            })
+                        })
+                    });
+                    waiting.retain(|_, check| is_waiting_for_epic(*check, active_epic, now));
+                    if let Some(completed) = report.completions.last_mut() {
+                        completed.delivery.attempted += delivery.attempted;
+                        completed.delivery.delivered += delivery.delivered;
+                        completed.delivery.failed += delivery.failed;
+                        completed.delivery.skipped += delivery.skipped;
+                    }
+                    self.emit(RuntimeEvent::HistoryChanged);
+                    if self.dependencies.fail_on_delivery_error && let Some(error) = error {
+                        return Err(error);
+                    }
+                },
                 () = self.schedule_changed.notified() => {},
-                () = tokio::time::sleep(delay), if mode == RunMode::Watch => {},
+                () = tokio::time::sleep(delay), if mode == RunMode::Watch || delivery_deadline.is_some() => {},
                 _ = enrich_tick.tick(), if mode == RunMode::Watch => {
                     let redirects = self.redirects.clone();
                     self.spawn(async move { redirects.enrich_history().await; });
                 },
+            }
+        }
+    }
+
+    async fn wait_for_data_operation_or_shutdown(&self) {
+        let stopped = self.stop_changed.notified();
+        tokio::pin!(stopped);
+        stopped.as_mut().enable();
+        if !self.stop_requested.load(Ordering::Acquire) {
+            tokio::select! {
+                biased;
+                () = stopped => {},
+                () = self.data_operation.wait_available() => {}
             }
         }
     }
@@ -554,6 +614,8 @@ impl Runtime {
     fn apply_completed_check(
         &self,
         completed: CompletedCheck,
+        waiting: &mut EpicDeliveryWait,
+        ready_epic: Option<EpicCheck>,
     ) -> Result<Option<SourceCompletion>, String> {
         let Some(_guard) = self.data_operation.try_acquire() else {
             let _ = self.completions.send(completed);
@@ -571,8 +633,9 @@ impl Runtime {
                 Ok(settings) if !coordinator::enabled(&settings, completed.token.source) => {
                     return Ok(None);
                 }
-                Ok(settings) if completed.token.source == GiveawaySource::EpicGamesStore
-                    && settings.epic_games_country != completed.epic_country =>
+                Ok(settings)
+                    if completed.token.source == GiveawaySource::EpicGamesStore
+                        && settings.epic_games_country != completed.epic_country =>
                 {
                     return Ok(None);
                 }
@@ -593,33 +656,46 @@ impl Runtime {
         let new_items = result
             .as_ref()
             .map_or(0, |outcome| outcome.new_items.len() as u64);
+        let now = Instant::now();
+        if let Ok(outcome) = &result
+            && matches!(
+                completed.token.source,
+                GiveawaySource::GamerPower | GiveawaySource::GiveeClub
+            )
+            && let Some(check) = coordinator.active_epic_check()
+            && check.shares_batch(completed.token)
+            && (now < check.deadline || ready_epic == Some(check))
+        {
+            for item in &outcome.new_items {
+                if item.store == GameStore::EpicGames && item.kind == GiveawayKind::Giveaway {
+                    waiting.insert(item.tracking_key(), check);
+                }
+            }
+        }
         coordinator.finish(
             completed.token,
             failure,
             new_items,
             completed.unresolved_links,
-            Instant::now(),
+            now,
         );
         self.persist_source_states(coordinator.states());
+        let active_epic = coordinator.active_epic_check();
         drop(coordinator);
-        let mut delivery_error = None;
-        let delivery = if result.is_ok() {
-            match dispatch_pending_notifications(&self.database, |record, settings| {
-                let delivered = (self.dependencies.notification_sink)(record, settings);
-                if let Err(error) = &delivered {
-                    delivery_error = Some(error.clone());
-                }
-                delivered
-            }) {
-                Ok(report) => report,
-                Err(error) => {
-                    log::error!("pending notification delivery could not complete: {error}");
-                    delivery_error = Some(error.to_string());
-                    DeliveryReport::default()
-                }
-            }
+        let before = waiting.len();
+        waiting.retain(|_, check| {
+            active_epic == Some(*check) && (now < check.deadline || ready_epic == Some(*check))
+        });
+        let (delivery, delivery_error) = if result.is_ok() || waiting.len() < before {
+            self.deliver_pending(|record| {
+                record.origin_source == Some(GiveawaySource::EpicGamesStore)
+                    || record
+                        .tracking_key
+                        .as_ref()
+                        .is_none_or(|key| !waiting.contains_key(key))
+            })
         } else {
-            DeliveryReport::default()
+            (DeliveryReport::default(), None)
         };
         for (level, message) in check_result_diagnostics(&result) {
             log::log!(level, "{message}");
@@ -639,6 +715,32 @@ impl Runtime {
             return Err(error);
         }
         Ok(Some(result))
+    }
+
+    fn deliver_pending(
+        &self,
+        include: impl FnMut(&NotificationRecord) -> bool,
+    ) -> (DeliveryReport, Option<String>) {
+        let mut delivery_error = None;
+        let delivery = match dispatch_pending_notifications_where(
+            &self.database,
+            include,
+            |record, settings| {
+                let delivered = (self.dependencies.notification_sink)(record, settings);
+                if let Err(error) = &delivered {
+                    delivery_error = Some(error.clone());
+                }
+                delivered
+            },
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                log::error!("pending notification delivery could not complete: {error}");
+                delivery_error = Some(error.to_string());
+                DeliveryReport::default()
+            }
+        };
+        (delivery, delivery_error)
     }
 
     fn emit(&self, event: RuntimeEvent) {

@@ -18,9 +18,9 @@ concurrency:
   group: desktop-candidate-${{ github.ref }}
   cancel-in-progress: false
 env:
-  NODE_VERSION: 24.21.0
-  PNPM_VERSION: 12.10.1
-  RUST_VERSION: 1.100.0
+  NODE_VERSION: 26.14.0
+  PNPM_VERSION: 12.26.0
+  RUST_VERSION: 1.100.1
   CARGO_BUILD_JOBS: 2
 
 jobs:
@@ -35,13 +35,13 @@ jobs:
         include: ${{ fromJSON(inputs.include_experimental && '[{"id":"windows-x86_64","runner":"windows-2025","target":"x86_64-pc-windows-msvc","arch":"x64","bundles":"nsis"},{"id":"windows-aarch64","runner":"windows-11-arm","target":"aarch64-pc-windows-msvc","arch":"arm64","bundles":"nsis"},{"id":"darwin-aarch64","runner":"macos-14","target":"aarch64-apple-darwin","arch":"arm64","bundles":"app,dmg"}]' || '[{"id":"windows-x86_64","runner":"windows-2025","target":"x86_64-pc-windows-msvc","arch":"x64","bundles":"nsis"}]') }}
     runs-on: ${{ matrix.runner }}
     env:
-      RUSTUP_TOOLCHAIN: 1.100.0-${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/src/GiveawayScout.Desktop/src-tauri/target-ci/${{ matrix.id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           package-manager-cache: false
@@ -117,9 +117,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # Official multi-arch Rust image; native CPU, Debian 12/GLIBC 2.36.
     container:
-      image: rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+      image: rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
     env:
-      RUSTUP_TOOLCHAIN: 1.100.0-${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/src/GiveawayScout.Desktop/src-tauri/target-ci/${{ matrix.id }}
       APPIMAGE_EXTRACT_AND_RUN: 1
     steps:
@@ -132,7 +132,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           package-manager-cache: false

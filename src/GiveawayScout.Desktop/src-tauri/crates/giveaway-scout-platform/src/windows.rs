@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use giveaway_scout_core::{AppSettings, AutostartTarget, Database};
+use windows::Win32::Globalization::GetUserDefaultGeoName;
 use windows_registry::{CURRENT_USER, Key, Transaction, Type, Value};
 
 use crate::{
@@ -13,6 +14,16 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Giveaway Scout";
 const PATH_OWNED_VALUE: &str = "CliPathEntryOwned";
 const PATH_ENTRY_VALUE: &str = "CliPathEntry";
+
+pub(super) fn user_geographical_country() -> Option<String> {
+    let mut name = [0; 8];
+    // The binding supplies the size of the writable UTF-16 buffer to Windows.
+    let length = unsafe { GetUserDefaultGeoName(&mut name) };
+    if length != 3 || name[2] != 0 {
+        return None;
+    }
+    String::from_utf16(&name[..2]).ok()
+}
 
 fn registry_error(error: impl std::fmt::Display) -> PlatformError {
     PlatformError::System(format!("Windows registration failed: {error}"))

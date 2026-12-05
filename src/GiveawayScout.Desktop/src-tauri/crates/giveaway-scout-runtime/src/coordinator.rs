@@ -22,6 +22,19 @@ pub(crate) struct RunToken {
     epoch: u64,
     revision: u64,
     id: u64,
+    batch: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EpicCheck {
+    pub token: RunToken,
+    pub deadline: Instant,
+}
+
+impl EpicCheck {
+    pub(crate) fn shares_batch(self, token: RunToken) -> bool {
+        self.token.batch == token.batch
+    }
 }
 
 pub(crate) struct Launch {
@@ -46,6 +59,8 @@ struct Entry {
 pub(crate) struct Coordinator {
     entries: Vec<Entry>,
     epic_country: Option<String>,
+    epic_check: Option<EpicCheck>,
+    http_timeout: Duration,
     ready: bool,
     epoch: u64,
     next_id: u64,
@@ -132,6 +147,8 @@ impl Coordinator {
         let mut result = Self {
             entries,
             epic_country: settings.epic_games_country.clone(),
+            epic_check: None,
+            http_timeout: Duration::from_secs(u64::from(settings.http_timeout_seconds)),
             ready,
             epoch: 0,
             next_id: 0,
@@ -197,6 +214,7 @@ impl Coordinator {
             entry.interval = interval;
         }
         self.epic_country.clone_from(&settings.epic_games_country);
+        self.http_timeout = Duration::from_secs(u64::from(settings.http_timeout_seconds));
         self.ready = ready;
         changed
     }
@@ -215,6 +233,7 @@ impl Coordinator {
         if !self.ready {
             return (report, launches);
         }
+        let batch = self.next_id.wrapping_add(1);
         for entry in &mut self.entries {
             if !entry.enabled {
                 continue;
@@ -234,7 +253,14 @@ impl Coordinator {
                 epoch: self.epoch,
                 revision: entry.revision,
                 id: self.next_id,
+                batch,
             };
+            if token.source == GiveawaySource::EpicGamesStore {
+                self.epic_check = Some(EpicCheck {
+                    token,
+                    deadline: now + self.http_timeout,
+                });
+            }
             let cancel = Arc::new(Notify::new());
             entry.running = Some(token);
             entry.cancel = Some(cancel.clone());
@@ -261,6 +287,10 @@ impl Coordinator {
         self.entries
             .iter()
             .any(|entry| entry.enabled && entry.running == Some(token) && self.epoch == token.epoch)
+    }
+
+    pub(crate) fn active_epic_check(&self) -> Option<EpicCheck> {
+        self.epic_check.filter(|check| self.accepts(check.token))
     }
 
     pub(crate) fn finish(
@@ -343,6 +373,8 @@ mod tests {
             games_for_farm_enabled: true,
             zeros_enabled: true,
             free_steam_keys_enabled: true,
+            gamer_power_enabled: false,
+            steam_db_enabled: false,
             ..AppSettings::default()
         }
     }
@@ -401,7 +433,10 @@ mod tests {
         settings.epic_games_country = Some("US".into());
         let mut coordinator = Coordinator::new(&settings, vec![], true, now);
         let (_, launches) = coordinator.start(false, now);
-        let epic = launches.iter().find(|run| run.token.source == GiveawaySource::EpicGamesStore).unwrap();
+        let epic = launches
+            .iter()
+            .find(|run| run.token.source == GiveawaySource::EpicGamesStore)
+            .unwrap();
         let other = launches[0].token;
         assert_eq!(epic.epic_country.as_deref(), Some("US"));
         settings.epic_games_country = Some("RU".into());

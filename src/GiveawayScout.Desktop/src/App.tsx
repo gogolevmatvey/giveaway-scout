@@ -14,7 +14,6 @@ import {
 import { useTranslation } from "react-i18next";
 import {
   type AppSettings,
-  type InitialSyncMode,
   type UpdateCandidate,
   checkNow,
   checkForUpdates,
@@ -34,10 +33,11 @@ import {
 } from "./api";
 import "./App.css";
 import { sourceFailureText } from "./source-errors";
+import { FirstLaunchDialog, type FirstLaunchSelection } from "./components/FirstLaunchDialog";
 import { InstallUpdateDialog } from "./components/InstallUpdateDialog";
 import { SettingsDialog } from "./components/settings/SettingsDialog";
 import { VirtualHistoryList } from "./components/VirtualHistoryList";
-import { notificationDetectorNames, notificationOriginName, sourceCatalog as sources } from "./history";
+import { notificationDetectorNames, notificationStoreAndOrigin, sourceCatalog as sources } from "./history";
 import { detectedLanguage } from "./settings-draft";
 import { orderedSources } from "./source-display-order";
 import { isEpicGamesCountry } from "./epic-games-country";
@@ -57,7 +57,6 @@ function App() {
   const [settingsSession, setSettingsSession] = useState<SettingsSession | null>(null);
   const [historySubscribed, setHistorySubscribed] = useState(false);
   const [updateConfirmation, setUpdateConfirmation] = useState<Pick<UpdateCandidate, "token" | "version"> | null>(null);
-  const [firstLaunchMode, setFirstLaunchMode] = useState<InitialSyncMode>("silent");
   const appState = useQuery({
     queryKey: ["app-state"],
     queryFn: getAppState,
@@ -129,10 +128,22 @@ function App() {
     },
   });
   const firstLaunchMutation = useMutation({
-    mutationFn: (initialSyncMode: InitialSyncMode) => {
-      const settings = storageState.data?.settings;
-      if (!settings) return Promise.reject(new Error("Storage is not ready"));
-      return updateSettings({ ...settings, initialSyncMode });
+    mutationFn: ({ initialSyncMode, setup }: FirstLaunchSelection) => {
+      const storage = storageState.data;
+      if (!storage) return Promise.reject(new Error("Storage is not ready"));
+      if (storage.offerStartupChoice && setup) {
+        const { epicGamesCountry, epicGamesStoreEnabled, ...startup } = setup;
+        const validCountry = isEpicGamesCountry(epicGamesCountry);
+        return updateSettings({
+          ...storage.settings,
+          ...startup,
+          autostartTarget: "gui",
+          initialSyncMode,
+          epicGamesStoreEnabled: epicGamesStoreEnabled && validCountry,
+          epicGamesCountry: validCountry ? epicGamesCountry : storage.settings.epicGamesCountry,
+        });
+      }
+      return updateSettings({ ...storage.settings, initialSyncMode });
     },
     onSuccess: async () => {
       await storageState.refetch();
@@ -519,7 +530,7 @@ function App() {
                           <strong>{title}</strong>
                         </span>
                         <small>
-                          {notification.store === "steam" ? "Steam" : notification.store === "epicGames" ? "Epic Games" : notification.store === "gog" ? "GOG" : t("unknownPlatform")} · {notificationOriginName(notification) ?? t("unknownSource")}{detectors ? ` · ${t("foundVia", { sources: detectors })}` : ""} · {hiddenAdult ? openLabel : t(`kind.${notification.kind}`)}
+                          {notificationStoreAndOrigin(notification, t("unknownPlatform"), t("unknownSource"))}{detectors ? ` · ${t("foundVia", { sources: detectors })}` : ""} · {hiddenAdult ? openLabel : t(`kind.${notification.kind}`)}
                         </small>
                         {notification.expiresAtUtc && <time className="history-expiry" dateTime={notification.expiresAtUtc}>
                           {t("giveawayExpiresAt", { date: formatCheckTime(notification.expiresAtUtc, i18n.language) })}
@@ -592,44 +603,16 @@ function App() {
       )}
 
       {storageState.data?.initialSyncChoiceRequired && (
-        <div className="modal-backdrop first-launch-backdrop" role="presentation">
-          <section
-            aria-labelledby="first-launch-title"
-            aria-modal="true"
-            className="settings-dialog first-launch-dialog"
-            role="dialog"
-          >
-            <h2 id="first-launch-title">{t("firstLaunchTitle")}</h2>
-            <p>{t("firstLaunchDescription")}</p>
-            <div className="mode-options first-launch-options">
-              {(["silent", "notifyCurrent"] as const).map((mode) => (
-                <label className="mode-option" key={mode}>
-                  <input
-                    checked={firstLaunchMode === mode}
-                    name="first-launch-mode"
-                    onChange={() => setFirstLaunchMode(mode)}
-                    type="radio"
-                  />
-                  <span>
-                    <strong>{t(`initialSyncModeName.${mode}`)}</strong>
-                    <small>{t(`initialSyncModeDescription.${mode}`)}</small>
-                  </span>
-                </label>
-              ))}
-            </div>
-            <button
-              className="primary-button"
-              disabled={firstLaunchMutation.isPending}
-              onClick={() => firstLaunchMutation.mutate(firstLaunchMode)}
-              type="button"
-            >
-              {firstLaunchMutation.isPending ? t("saving") : t("startMonitoring")}
-            </button>
-            {firstLaunchMutation.isError && (
-              <p className="dialog-error">{t("initialSyncModeSaveError")}</p>
-            )}
-          </section>
-        </div>
+        <FirstLaunchDialog
+          offerStartupChoice={storageState.data.offerStartupChoice === true}
+          initialEpicCountry={isEpicGamesCountry(storageState.data.settings.epicGamesCountry)
+            ? storageState.data.settings.epicGamesCountry
+            : null}
+          initialEpicEnabled={storageState.data.settings.epicGamesStoreEnabled}
+          pending={firstLaunchMutation.isPending}
+          failed={firstLaunchMutation.isError}
+          onStart={(selection) => firstLaunchMutation.mutate(selection)}
+        />
       )}
     </main>
   );

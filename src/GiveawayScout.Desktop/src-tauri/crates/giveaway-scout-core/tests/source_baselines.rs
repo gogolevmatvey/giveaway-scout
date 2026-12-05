@@ -12,7 +12,7 @@ fn item(source: GiveawaySource, id: u32) -> GiveawayItem {
         ),
         GiveawaySource::GamesForFarm => (
             format!("/game?n={id}"),
-            format!("https://freeanywhere.net/game?n={id}"),
+            format!("https://give.gamesforfarm.com/game?n={id}"),
         ),
         GiveawaySource::Zeros => (
             format!("period_{id}"),
@@ -402,13 +402,17 @@ fn metadata_write_failure_rolls_back_items_notifications_and_all_baseline_flags(
         .unwrap()
         .execute_batch("DROP TRIGGER reject_test_baseline")
         .unwrap();
+    let active_sources = GiveawaySource::ALL
+        .into_iter()
+        .filter(|source| settings.allows_source(*source))
+        .count();
     assert_eq!(
         database
             .process_discovered_items(&items, &GiveawaySource::ALL)
             .unwrap()
             .new_items
             .len(),
-        3
+        active_sources
     );
 }
 

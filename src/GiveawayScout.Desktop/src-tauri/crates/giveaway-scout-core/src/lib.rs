@@ -12,7 +12,10 @@ pub use campaign_identity::{
 
 use serde::Serialize;
 
-pub use delivery::{DeliveryError, DeliveryReport, dispatch_pending_notifications};
+pub use delivery::{
+    DeliveryError, DeliveryReport, dispatch_pending_notifications,
+    dispatch_pending_notifications_where,
+};
 
 pub use models::{
     AppSettings, AutostartTarget, DataCounts, DiscoveryResult, GameStore, GiveawayItem,

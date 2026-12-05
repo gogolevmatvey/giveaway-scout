@@ -31,10 +31,12 @@ mod windows_taskbar_preview;
 
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "ui-tests")]
+use giveaway_scout_core::Database;
 use giveaway_scout_core::models::NotificationHistoryPage;
 use giveaway_scout_core::{
-    AppSettings, AppState, DataCounts, Database, DatabaseRecoveryReport, NotificationRecord,
-    SourceFailure, SourcePhase, SourceStatus,
+    AppSettings, AppState, DataCounts, DatabaseRecoveryReport, NotificationRecord, SourceFailure,
+    SourcePhase, SourceStatus,
 };
 use giveaway_scout_platform::ProfileGuard;
 #[cfg(test)]
@@ -62,6 +64,7 @@ use crate::operations::DataOperationGate;
 struct StorageState {
     database: SharedDatabase,
     database_recovery: Option<DatabaseRecoveryReport>,
+    installed_windows_gui: bool,
     _profile_guard: Arc<ProfileGuard>,
 }
 
@@ -142,6 +145,7 @@ struct StorageSnapshot {
     data_size_bytes: u64,
     database_recovery: Option<DatabaseRecoveryReport>,
     initial_sync_choice_required: bool,
+    offer_startup_choice: bool,
     monitor: MonitorSnapshot,
 }
 
@@ -230,6 +234,11 @@ fn get_storage_snapshot(
     let initial_sync_choice_required = database
         .initial_sync_choice_required()
         .map_err(|error| error.to_string())?;
+    let offer_startup_choice = initial_sync_choice_required
+        && storage.installed_windows_gui
+        && database
+            .startup_setup_pending()
+            .map_err(|error| error.to_string())?;
     drop(database);
     let monitor_snapshot = MonitorSnapshot::from_sources(monitor.runtime.source_states()?);
     Ok(StorageSnapshot {
@@ -238,13 +247,29 @@ fn get_storage_snapshot(
         data_size_bytes,
         database_recovery: storage.database_recovery.clone(),
         initial_sync_choice_required,
+        offer_startup_choice,
         monitor: monitor_snapshot,
     })
 }
 
 #[tauri::command]
-fn get_default_settings() -> AppSettings {
-    AppSettings::default()
+fn get_default_settings(storage: tauri::State<'_, StorageState>) -> Result<AppSettings, String> {
+    let saved = storage
+        .database
+        .lock()
+        .map_err(|_| "database lock is unavailable")?
+        .settings()
+        .map_err(|error| error.to_string())?;
+    let saved_country = saved.epic_games_country.as_deref();
+    #[cfg(not(feature = "ui-tests"))]
+    let defaults = giveaway_scout_platform::default_settings_for_profile(saved_country);
+    #[cfg(feature = "ui-tests")]
+    let defaults = AppSettings::defaults_for_epic_country(
+        saved_country
+            .filter(|country| giveaway_scout_core::models::valid_epic_games_country(country))
+            .or(ui_tests::epic_games_region().as_deref()),
+    );
+    Ok(defaults)
 }
 
 #[tauri::command]
@@ -481,6 +506,16 @@ fn open_notification(
     notification_id: String,
 ) -> Result<(), String> {
     activate_notification(&app, storage.inner(), &notification_id)
+}
+
+#[cfg(feature = "ui-tests")]
+#[tauri::command]
+fn activate_ui_test_notification(app: AppHandle, activation_url: String) -> Result<(), String> {
+    if !is_notification_deep_link(&activation_url) {
+        return Err("invalid test notification activation".to_owned());
+    }
+    let url = url::Url::parse(&activation_url).map_err(|error| error.to_string())?;
+    handle_deep_link(&app, &url)
 }
 
 #[tauri::command]
@@ -1161,8 +1196,15 @@ pub fn run() {
             })?);
             #[cfg(feature = "ui-tests")]
             let new_profile = !data_directory.join("giveaway-scout.db").exists();
-            let (database, database_recovery) =
-                Database::open_with_recovery(data_directory.join("giveaway-scout.db"))?;
+            #[cfg(not(feature = "ui-tests"))]
+            let (database, database_recovery) = giveaway_scout_platform::open_profile_database(
+                data_directory.join("giveaway-scout.db"),
+            )?;
+            #[cfg(feature = "ui-tests")]
+            let (database, database_recovery) = Database::open_with_recovery_and_epic_country(
+                data_directory.join("giveaway-scout.db"),
+                ui_tests::epic_games_region().as_deref(),
+            )?;
             #[cfg(feature = "ui-tests")]
             if new_profile { database.update_settings(&ui_tests::seed_settings())?; }
             let settings = database.settings()?;
@@ -1206,6 +1248,13 @@ pub fn run() {
                 );
             }
             let initial_sync_choice_required = database.initial_sync_choice_required()?;
+            #[cfg(all(target_os = "windows", not(feature = "ui-tests")))]
+            let installed_windows_gui = !development_profile(&app.config().identifier, tauri::is_dev())
+                && windows_installation::is_current_installation(app.handle());
+            #[cfg(all(not(target_os = "windows"), not(feature = "ui-tests")))]
+            let installed_windows_gui = false;
+            #[cfg(feature = "ui-tests")]
+            let installed_windows_gui = ui_tests::offer_startup_setup();
 
             let database = Arc::new(Mutex::new(database));
             let delivery_app = app.handle().clone();
@@ -1221,6 +1270,7 @@ pub fn run() {
             app.manage(StorageState {
                 database,
                 database_recovery,
+                installed_windows_gui,
                 _profile_guard: profile_guard,
             });
             app.manage(MonitorState {
@@ -1322,6 +1372,8 @@ pub fn run() {
             refresh_taskbar_preview,
             #[cfg(feature = "ui-tests")]
             ui_tests::get_ui_test_identity,
+            #[cfg(feature = "ui-tests")]
+            activate_ui_test_notification,
             #[cfg(feature = "ui-tests")]
             ui_tests::record_preview_diagnostic,
             updates::get_update_state,

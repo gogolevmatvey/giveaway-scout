@@ -117,6 +117,231 @@ after(async () => {
   finally { if(root) await preserveProfile(root,report); }
 });
 
+test('choosing the first check mode saves it and starts the native monitor',async()=>{
+  for(const [mode,historyCount] of [['silent',0],['notifyCurrent',2]]) {
+    const onboardingRoot=await createProfile();
+    const onboardingReport=path.join(report,'first-launch-'+mode);
+    await fs.mkdir(onboardingReport);
+    let onboardingApp;
+    try {
+      onboardingApp=await launchApp(onboardingRoot,{unconfigured:true});
+      const dialog=()=>onboardingApp.browser.$('[aria-labelledby="first-launch-title"]');
+      await dialog().waitForDisplayed();
+      const before=await snapshot(onboardingApp);
+      assert.equal(before.initialSyncChoiceRequired,true);
+      assert.equal(before.offerStartupChoice,false);
+      assert.equal(before.settings.initialSyncMode,null);
+      assert.equal(before.settings.startAtLogin,false);
+      assert.equal(before.monitor.lastStartedAtUtc,null);
+      assert.equal(await dialog().$('#first-launch-start-at-login').isExisting(),false);
+      if(mode==='silent') {
+        await onboardingApp.stop();onboardingApp=undefined;
+        onboardingApp=await launchApp(onboardingRoot,{unconfigured:true});
+        await dialog().waitForDisplayed();
+        assert.equal((await snapshot(onboardingApp)).settings.initialSyncMode,null);
+        assert.equal((await snapshot(onboardingApp)).monitor.lastStartedAtUtc,null);
+      }
+
+      await dialog().$('[data-first-launch-mode="'+mode+'"]').click();
+      await dialog().waitForExist({reverse:true});
+      await waitUntil(async()=>{
+        const {counts,monitor}=await snapshot(onboardingApp);
+        return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc!==null&&counts.trackedGiveaways===2;
+      },'sources finish their first check automatically');
+      const saved=await snapshot(onboardingApp);
+      assert.equal(saved.settings.initialSyncMode,mode);
+      assert.equal(saved.settings.startAtLogin,false);
+      assert.equal(saved.initialSyncChoiceRequired,false);
+      assert.equal(saved.counts.notificationHistory,historyCount);
+    } finally {
+      try {if(onboardingApp) await onboardingApp.stop();}
+      finally {await preserveProfile(onboardingRoot,onboardingReport);}
+    }
+  }
+},{timeout:180_000});
+
+test('native first setup shows country search and starts the other sources when Epic is skipped',async()=>{
+  const setupRoot=await createProfile();
+  const setupReport=path.join(report,'first-setup-epic-region');
+  await fs.mkdir(setupReport);
+  let setupApp;
+  try {
+    setupApp=await launchApp(setupRoot,{unconfigured:true,offerStartupSetup:true,epicGamesRegion:'DE'});
+    const browser=setupApp.browser;
+    const country=()=>browser.$('#first-launch-epic-country');
+    const search=()=>browser.$('#first-launch-country-search');
+    const epic=()=>browser.$('#first-launch-epic-enabled');
+    const focused=id=>waitUntil(()=>browser.execute(id=>document.activeElement?.id===id,id),'focus returns to '+id);
+    const setupControls=()=>browser.execute(()=>({
+      view:document.querySelector('dialog.first-launch-dialog')?.dataset.firstLaunchView,
+      checked:document.querySelector('#first-launch-epic-enabled')?.checked,
+      country:document.querySelector('#first-launch-epic-enabled')?.dataset.country,
+      countryControlPresent:!!document.querySelector('#first-launch-epic-country'),
+      countryHint:document.querySelector('#first-launch-epic-country-hint')?.textContent?.trim(),
+      firstCheck:!!document.querySelector('[data-first-launch-mode="silent"]'),
+    }));
+    const pickerRows=()=>browser.execute(() => {
+      const list=document.querySelector('#first-launch-country-list');
+      const rows=[...list.querySelectorAll('[role="option"]')];
+      const selected=rows.find(row=>row.getAttribute('aria-selected')==='true');
+      const bounds=list.getBoundingClientRect();
+      const selectedBounds=selected?.getBoundingClientRect();
+      return {
+        selected:selected?.dataset.country,
+        selectedVisible:!!selectedBounds&&selectedBounds.top>=bounds.top-1&&selectedBounds.bottom<=bounds.bottom+1,
+        active:rows.filter(row=>row.dataset.active==='true').map(row=>row.dataset.country),
+        activeDescendant:document.querySelector('#first-launch-country-search').getAttribute('aria-activedescendant'),
+        selectedOutline:getComputedStyle(selected).outlineStyle,
+      };
+    });
+    await browser.$('dialog.first-launch-dialog[open]').waitForDisplayed();
+    const initial=await snapshot(setupApp);
+    const original=initial.settings;
+    assert.equal(initial.offerStartupChoice,true);
+    assert.equal(original.epicGamesStoreEnabled,true);
+    assert.equal(original.epicGamesCountry,'DE');
+    assert.equal((await setupControls()).checked,true);
+    assert.equal((await setupControls()).country,'DE');
+
+    for(const language of ['en','ru']) {
+      await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings}),{...original,languageCode:language});
+      const title=language==='ru'?'Первая настройка':'First setup';
+      await waitUntil(()=>browser.execute(({language,title})=>document.documentElement.lang===language &&
+        document.querySelector('#first-launch-title')?.textContent?.trim()===title,{language,title}),'first setup title '+language);
+      const offStatus=language==='ru'?'Источник выключен.':'Source is off.';
+      for(const width of [760,960]) {
+        await setClientSize(browser,width,600);
+        await browser.execute(()=>{document.querySelector('.first-launch-dialog').scrollTop=0;});
+        await browser.saveScreenshot(path.join(setupReport,language+'-'+width+'x600.png'));
+        await country().click();
+        await focused('first-launch-country-search');
+        const picker=await setupControls();
+        assert.equal(picker.view,'country');
+        assert.equal(picker.firstCheck,false);
+        const neutral=await pickerRows();
+        assert.equal(neutral.selected,'DE');
+        assert.equal(neutral.selectedVisible,true);
+        assert.deepEqual(neutral.active,[]);
+        assert.equal(neutral.activeDescendant,null);
+        assert.equal(neutral.selectedOutline,'none');
+        await browser.saveScreenshot(path.join(setupReport,language+'-'+width+'x600-country.png'));
+        await browser.keys('ArrowDown');
+        const keyboard=await pickerRows();
+        assert.deepEqual(keyboard.active,['DE']);
+        assert.equal(keyboard.activeDescendant,'first-launch-country-option-DE');
+        assert.equal(keyboard.selectedOutline,'solid');
+        await browser.saveScreenshot(path.join(setupReport,language+'-'+width+'x600-country-keyboard.png'));
+        await browser.keys('Escape');
+        await focused('first-launch-epic-country');
+        assert.equal((await setupControls()).view,'setup');
+        await epic().click();
+        const skipped=await setupControls();
+        assert.equal(skipped.checked,false);
+        assert.equal(skipped.countryControlPresent,false);
+        assert.equal(skipped.country,'DE');
+        assert.equal(skipped.countryHint,offStatus);
+        await browser.saveScreenshot(path.join(setupReport,language+'-'+width+'x600-epic-off.png'));
+        await epic().click();
+        const enabled=await setupControls();
+        assert.equal(enabled.checked,true);
+        assert.equal(enabled.countryControlPresent,true);
+        assert.equal(enabled.country,'DE');
+      }
+    }
+
+    await country().click();
+    await focused('first-launch-country-search');
+    await search().setValue('япония');
+    const japan=browser.$('#first-launch-country-list [data-country="JP"]');
+    await japan.waitForDisplayed();
+    await japan.click();
+    await focused('first-launch-epic-country');
+    assert.equal((await setupControls()).country,'JP');
+    await epic().click();
+    const skipped=await setupControls();
+    assert.equal(skipped.checked,false);
+    assert.equal(skipped.countryControlPresent,false);
+    assert.equal(skipped.country,'JP');
+    const beforeSave=await snapshot(setupApp);
+    assert.equal(beforeSave.settings.epicGamesStoreEnabled,true);
+    assert.equal(beforeSave.settings.epicGamesCountry,'DE');
+    assert.equal(beforeSave.monitor.lastStartedAtUtc,null);
+    await browser.$('#first-launch-start-at-login').click();
+    await browser.$('#first-launch-close-exit').click();
+    await browser.$('[data-first-launch-mode="silent"]').click();
+    await waitUntil(()=>browser.execute(()=>!document.querySelector('dialog.first-launch-dialog')),'first setup saves and closes');
+    const saved=await snapshot(setupApp);
+    assert.equal(saved.settings.epicGamesCountry,'JP');
+    assert.equal(saved.settings.epicGamesStoreEnabled,false);
+    assert.equal(saved.settings.startAtLogin,false);
+    assert.equal(saved.settings.keepRunningInTray,false);
+    assert.equal(saved.settings.initialSyncMode,'silent');
+    assert.equal(saved.offerStartupChoice,false);
+    await waitUntil(async()=>{
+      const {monitor}=await snapshot(setupApp);
+      return monitor.sourceStates.some(source=>source.source==='giveeClub'&&source.phase==='ok'&&source.lastCompletedAtUtc!==null);
+    },'another source finishes the first check');
+    const epicState=(await snapshot(setupApp)).monitor.sourceStates.find(source=>source.source==='epicGamesStore');
+    assert.equal(epicState.phase,'disabled');
+    assert.equal(epicState.lastStartedAtUtc,null);
+
+    await browser.$('.header-button').click();
+    await selectSettingsSection(browser,'sources');
+    const sourceToggle=browser.$('#source-enabled-epicGamesStore');
+    await sourceToggle.scrollIntoView({block:'nearest'});
+    await sourceToggle.click();
+    await waitUntil(()=>browser.execute(()=>document.querySelector('#epic-games-country')?.dataset.value==='JP'),
+      'previously selected Epic country is still available in settings');
+    await saveSettings(browser);
+    const reenabled=(await snapshot(setupApp)).settings;
+    assert.equal(reenabled.epicGamesCountry,'JP');
+    assert.equal(reenabled.epicGamesStoreEnabled,true);
+  } finally {
+    try {if(setupApp) await setupApp.stop();}
+    finally {await preserveProfile(setupRoot,setupReport);}
+  }
+},{timeout:120_000});
+
+test('native first setup can cancel country search and continue without an Epic region',async()=>{
+  const setupRoot=await createProfile();
+  const setupReport=path.join(report,'first-setup-no-epic-region');
+  await fs.mkdir(setupReport);
+  let setupApp;
+  try {
+    setupApp=await launchApp(setupRoot,{unconfigured:true,offerStartupSetup:true});
+    const browser=setupApp.browser;
+    const dialog=browser.$('[aria-labelledby="first-launch-title"]');
+    await dialog.waitForDisplayed();
+    assert.equal((await snapshot(setupApp)).settings.epicGamesCountry,null);
+    assert.equal(await browser.$('#first-launch-epic-enabled').getProperty('checked'),false);
+    assert.equal(await browser.$('#first-launch-epic-country').isExisting(),false);
+    const offHint=await browser.execute(() => ({
+      language:document.documentElement.lang,
+      text:document.querySelector('#first-launch-epic-country-hint')?.textContent?.trim(),
+    }));
+    assert.equal(offHint.text,offHint.language==='ru'?'Источник выключен.':'Source is off.');
+    await setClientSize(browser,960,600);
+    await browser.saveScreenshot(path.join(setupReport,offHint.language+'-960x600-epic-off.png'));
+    await browser.$('#first-launch-epic-enabled').click();
+    await browser.$('#first-launch-country-search').waitForDisplayed();
+    await browser.$('#first-launch-country-back').click();
+    await waitUntil(()=>browser.execute(()=>document.activeElement?.id==='first-launch-epic-enabled'),'focus returns to Epic checkbox');
+    assert.equal(await browser.$('#first-launch-epic-enabled').getProperty('checked'),false);
+    assert.equal((await snapshot(setupApp)).monitor.lastStartedAtUtc,null);
+    await dialog.$('#first-launch-start-at-login').click();
+    await dialog.$('#first-launch-close-exit').click();
+    await dialog.$('[data-first-launch-mode="silent"]').click();
+    await dialog.waitForExist({reverse:true});
+    const saved=(await snapshot(setupApp)).settings;
+    assert.equal(saved.epicGamesCountry,null);
+    assert.equal(saved.epicGamesStoreEnabled,false);
+    assert.equal(saved.initialSyncMode,'silent');
+  } finally {
+    try {if(setupApp) await setupApp.stop();}
+    finally {await preserveProfile(setupRoot,setupReport);}
+  }
+},{timeout:90_000});
+
 test('real Rust and SQLite: baseline, new giveaway, no duplicate, settings and history survive restart',async () => {
   await waitUntil(async () => {
     const {monitor}=await snapshot();
@@ -145,10 +370,10 @@ test('real Rust and SQLite: baseline, new giveaway, no duplicate, settings and h
   await app.browser.saveScreenshot(path.join(report,'startup-compact.png'));
   const initialSettings=(await snapshot()).settings;
   assert.deepEqual(initialSettings.sourceCheckIntervals,{freeSteamKeys:60,giveeClub:60,gamesForFarm:60,zeros:60,gamerPower:60,epicGamesStore:60,steamDb:60});
-  assert.equal(initialSettings.gamerPowerEnabled,false);
+  assert.equal(initialSettings.gamerPowerEnabled,true);
   assert.equal(initialSettings.epicGamesStoreEnabled,false);
   assert.equal(initialSettings.epicGamesCountry,null);
-  assert.equal(initialSettings.steamDbEnabled,false);
+  assert.equal(initialSettings.steamDbEnabled,true);
   assert.equal((await snapshot()).counts.trackedGiveaways,2);
   assert.equal((await snapshot()).counts.notificationHistory,0);
   assert.equal((await readEvents(root)).filter(e=>e.kind==='notification').length,0);
@@ -218,6 +443,66 @@ test('source failure is visible, preserves data and recovers',async () => {
   await details.waitForExist({reverse:true});
   assert.equal((await readEvents(root)).filter(e=>e.kind==='notification').length,1);
 },{timeout:45_000});
+
+test('source details show a rounded keyboard focus outline without a mouse outline',async()=>{
+  const focusRoot=await createProfile();
+  const evidence=path.join(report,'source-details-focus');
+  await fs.mkdir(evidence);
+  let target;
+  try {
+    await setScenario(focusRoot,'gamesForFarmFailure');
+    target=await launchApp(focusRoot);
+    const browser=target.browser;
+    const details=browser.$('[data-source="gamesForFarm"] .source-details');
+    const summary=details.$('summary');
+    const input=action=>flaui(target,focusRoot,evidence,'--source-details',action);
+    const state=()=>browser.execute(()=>{
+      const element=document.querySelector('[data-source="gamesForFarm"] .source-details summary');
+      const style=getComputedStyle(element);
+      return {open:element.parentElement.open,focused:document.activeElement===element,
+        focusVisible:element.matches(':focus-visible'),outline:style.outlineStyle,width:style.outlineWidth,
+        offset:style.outlineOffset,color:style.outlineColor,radius:style.borderRadius};
+    });
+    await summary.waitForDisplayed();
+    const failure=(await snapshot(target)).monitor.sourceFailures.find(entry=>entry.source==='gamesForFarm');
+    assert.equal(failure.reason.code,'connection');
+    assert.match(failure.message,/https:\/\/give\.gamesforfarm\.com\//);
+
+    for(const width of [760,960]) {
+      await setClientSize(browser,width,600);
+      await summary.scrollIntoView({block:'center'});
+      // Start each pointer check without the focus left by the preceding keyboard check.
+      await browser.execute(()=>document.querySelector('[data-source="gamesForFarm"] .source-details summary').blur());
+      assert.equal((await state()).open,false);
+      assert.equal((await state()).focused,false);
+      await input('pointer');
+      await waitUntil(async()=>{const current=await state();return current.open&&current.focused;},'pointer opens and focuses source details');
+      const pointer=await state();
+      assert.equal(pointer.focusVisible,false);
+      assert.equal(pointer.outline,'none');
+      await browser.saveScreenshot(path.join(evidence,`${width}x600-pointer.png`));
+
+      await input('keyboard');
+      await waitUntil(async()=>{const current=await state();return current.focused&&current.focusVisible;},'Tab focuses source details');
+      assert.deepEqual(await state(),{open:true,focused:true,focusVisible:true,outline:'solid',width:'2px',offset:'2px',
+        color:'rgb(120, 137, 219)',radius:'4px'});
+      await browser.saveScreenshot(path.join(evidence,`${width}x600-keyboard.png`));
+
+      await input('enter');
+      await waitUntil(async()=>!(await state()).open,'Enter collapses source details');
+      await input('space');
+      await waitUntil(async()=>(await state()).open,'Space opens source details');
+      await input('enter');
+      await waitUntil(async()=>!(await state()).open,'source details close again');
+    }
+    await setScenario(focusRoot,'baseline');
+    await check(target);
+    await details.waitForExist({reverse:true});
+  } finally {
+    try {if(target) await target.stop();}
+    finally {await preserveProfile(focusRoot,evidence);}
+  }
+},{timeout:120_000});
 
 test('Zeros opt-in uses real parser and SQLite: silent baseline, single alert, HTTP link and persisted settings',async () => {
   const source=await app.browser.$('[data-source="zeros"] .source-row');
@@ -800,15 +1085,15 @@ test('GamerPower starts disabled and displays provider attribution at 960 px',as
     await waitUntil(async()=>{const current=await state();return !current.monitor.isChecking&&current.monitor.lastSuccessfulCheckUtc!==null;},'GamerPower profile initial baseline');
     const before=(await state()).settings;
     const row=browser.$('[data-source="gamerPower"] .source-row');
-    assert.equal(before.gamerPowerEnabled,false);
+    assert.equal(before.gamerPowerEnabled,true);
     assert.equal(before.sourceCheckIntervals.gamerPower,60);
-    assert.equal(await row.getAttribute('aria-checked'),'false');
+    assert.equal(await row.getAttribute('aria-checked'),'true');
     const rect=await browser.getWindowRect();
     const inner=await browser.execute(()=>({width:innerWidth,height:innerHeight}));
     const chromeWidth=rect.width-inner.width;
     const chromeHeight=rect.height-inner.height;
 
-    await invoke('update_settings',{settings:{...before,freeSteamKeysEnabled:false,giveeClubEnabled:false,gamesForFarmEnabled:false,zerosEnabled:false,gamerPowerEnabled:true}});
+    await invoke('update_settings',{settings:{...before,freeSteamKeysEnabled:false,giveeClubEnabled:false,gamesForFarmEnabled:false,zerosEnabled:false,steamDbEnabled:false}});
     await checkGamerPower();
     assert.equal((await state()).counts.notificationHistory,0);
     await setScenario(gamerPowerRoot,'gamerPowerGiveaways');
@@ -910,8 +1195,9 @@ test('Epic Games Store and SteamDB load verified offers',async()=>{
     const before=(await state()).settings;
     assert.equal(before.epicGamesStoreEnabled,false);
     assert.equal(before.epicGamesCountry,null);
-    assert.equal(before.steamDbEnabled,false);
-    await invoke('update_settings',{settings:{...before,freeSteamKeysEnabled:false,giveeClubEnabled:false,gamesForFarmEnabled:false,zerosEnabled:false,gamerPowerEnabled:false}});
+    assert.equal(before.steamDbEnabled,true);
+    await invoke('update_settings',{settings:{...before,freeSteamKeysEnabled:false,giveeClubEnabled:false,gamesForFarmEnabled:false,
+      zerosEnabled:false,gamerPowerEnabled:false,steamDbEnabled:false}});
 
     await click('[data-source="epicGamesStore"] .source-row');
     await waitUntil(()=>browser.execute(()=>document.activeElement?.id==='epic-games-country'),'required country receives focus from Epic toggle');
@@ -972,6 +1258,85 @@ test('Epic Games Store and SteamDB load verified offers',async()=>{
     finally {await preserveProfile(offersRoot,offersReport);}
   }
 },{timeout:150_000});
+
+test('three Epic giveaway sources produce one toast that opens the official offer',async()=>{
+  const overlapRoot=await createProfile();
+  const overlapReport=path.join(report,'epic-overlap');
+  await fs.mkdir(overlapReport);
+  let overlapApp;
+  const sources=['giveeClub','gamerPower','epicGamesStore'];
+  const officialUrl='https://store.epicgames.com/p/strange-antiquities';
+  const invoke=(command,args={})=>overlapApp.browser.execute(({command,args})=>window.__TAURI_INTERNALS__.invoke(command,args),{command,args});
+  const notifications=async()=> (await readEvents(overlapRoot)).filter(event=>event.kind==='notification');
+  async function waitForSources() {
+    await waitUntil(async()=>{
+      const {monitor}=await snapshot(overlapApp);
+      return !monitor.isChecking&&sources.every(source=>monitor.sourceStates.some(state=>state.source===source&&state.phase==='ok'));
+    },'all three Epic offer sources checked');
+  }
+  try {
+    overlapApp=await launchApp(overlapRoot);
+    const {browser}=overlapApp;
+    await waitUntil(async()=>{
+      const {monitor}=await snapshot(overlapApp);
+      return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc!==null;
+    },'initial silent baseline');
+    const {settings}=await snapshot(overlapApp);
+    await invoke('update_settings',{settings:{...settings,languageCode:'ru',freeSteamKeysEnabled:false,
+      gamesForFarmEnabled:false,zerosEnabled:false,steamDbEnabled:false,giveeClubEnabled:true,
+      gamerPowerEnabled:true,epicGamesStoreEnabled:true,epicGamesCountry:'US'}});
+    await waitForSources();
+    assert.deepEqual(await notifications(),[]);
+
+    await setScenario(overlapRoot,'epicStoreOverlap');
+    await check(overlapApp);
+    await waitForSources();
+    await waitUntil(async()=>{
+      const records=await invoke('get_notification_history');
+      return records.some(record=>record.originSource==='epicGamesStore'&&record.deliveryState==='delivered');
+    },'official Epic promotion delivered');
+    const toasts=await notifications();
+    assert.equal(toasts.length,1,JSON.stringify(toasts));
+    const [toast]=toasts;
+    const history=await invoke('get_notification_history');
+    assert.equal(history.length,1);
+    assert.equal(history[0].title,'Strange Antiquities');
+    assert.equal(history[0].url,officialUrl);
+    assert.equal(history[0].originSource,'epicGamesStore');
+    assert.deepEqual(new Set(history[0].detectedSources),new Set(sources));
+    assert.equal(history[0].expiresAtUtc,'2099-01-01T00:00:00Z');
+    assert.equal(toast.title,'Новая раздача: Strange Antiquities');
+    assert.equal(toast.activation,'giveaway-scout://notification/'+history[0].id);
+
+    await waitUntil(()=>browser.execute(()=>{
+      const rows=document.querySelectorAll('.history-item');
+      return rows.length===1&&rows[0].querySelector('strong')?.textContent==='Strange Antiquities'
+        &&rows[0].querySelector('.history-item-main small')?.textContent.trim()==='Epic Games Store · Раздача'
+        &&rows[0].querySelector('.history-expiry')?.textContent.startsWith('До ');
+    }),'single localized Epic history card');
+    for (const width of [960,760]) {
+      await setClientSize(browser,width,600);
+      await browser.saveScreenshot(path.join(overlapReport,`ru-${width}x600-history.png`));
+    }
+    await invoke('activate_ui_test_notification',{activationUrl:toast.activation});
+    assert.deepEqual((await readEvents(overlapRoot)).filter(event=>event.kind==='openUrl').map(event=>event.url),[officialUrl]);
+    assert.equal((await snapshot(overlapApp)).counts.unreadNotifications,0);
+
+    await check(overlapApp);
+    await waitForSources();
+    assert.equal((await invoke('get_notification_history')).length,1);
+    assert.equal((await notifications()).length,1);
+    await fs.writeFile(path.join(overlapReport,'result.json'),JSON.stringify({
+      toast,record:history[0],events:await readEvents(overlapRoot),
+    },null,2)+'\n');
+  } catch(error) {
+    if(overlapApp) await overlapApp.browser.saveScreenshot(path.join(overlapReport,'failure.png')).catch(()=>{});
+    throw error;
+  } finally {
+    try {if(overlapApp) await overlapApp.stop();}
+    finally {await preserveProfile(overlapRoot,overlapReport);}
+  }
+},{timeout:120_000});
 
 test('main header only opens settings while real checks and history remain usable',async()=>{
   const headerRoot=await createProfile();
@@ -1043,7 +1408,10 @@ test('native source display order supports mouse dragging and survives restart',
     orderApp=await launchApp(orderRoot);
     browser=orderApp.browser;
     await waitUntil(async()=>(await snapshot(orderApp)).monitor.lastSuccessfulCheckUtc!==null,'source order startup');
-    assert.deepEqual((await snapshot(orderApp)).settings.sourceDisplayOrder,[]);
+    const initial=(await snapshot(orderApp)).settings;
+    assert.deepEqual(initial.sourceDisplayOrder,[]);
+    assert.equal(initial.steamDbEnabled,true);
+    await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings}),{...initial,steamDbEnabled:false});
 
     for(const language of ['en','ru']) {
       const {settings}=await snapshot(orderApp);
@@ -1257,7 +1625,7 @@ test('a slow source does not delay fast history, manual checks coalesce and clea
     await waitUntil(async()=>{const snapshot=await state();return !snapshot.monitor.isChecking&&snapshot.monitor.lastSuccessfulCheckUtc;},'independent baseline');
     await setScenario(monitorRoot,'slowGivee');
     const started=await invoke('check_now');
-    assert.deepEqual(started.startedSources,['freeSteamKeys','giveeClub','gamesForFarm']);
+    assert.deepEqual(started.startedSources,['freeSteamKeys','giveeClub','gamesForFarm','gamerPower','steamDb']);
     const second=await invoke('check_now');
     assert.ok(second.alreadyRunningSources.includes('giveeClub'));
     await waitUntil(async()=>(await state()).counts.notificationHistory===2,'fast FreeSteamKeys history while Givee waits',3_000);
@@ -1463,16 +1831,28 @@ test('polished native layout and one localized Games for Farm error work in both
         assert.equal(await details.$('.source-diagnostic').isExisting(),false);
         assert.equal(await polish.browser.execute(()=>document.body.textContent.includes('connection reset by peer')),false);
         const failure=(await state()).monitor.sourceStates.find(source=>source.source==='gamesForFarm').lastError;
-        assert.match(failure.message,/freeanywhere\.net/);
+        assert.match(failure.message,/https:\/\/give\.gamesforfarm\.com\//);
         assert.match(failure.message,/connection reset by peer \(os error 10054\)/);
-        // Window resizing can leave the pointer over only one scrollbar thumb.
-        // Sample both in their neutral state instead of comparing mixed states.
-        await polish.browser.$('.status-panel').moveTo();
-        await polish.browser.pause(120);
         const geometry=await polish.browser.execute(()=>{
           const list=document.querySelector('.source-list'),actions=document.querySelector('.source-actions'),history=document.querySelector('.history-list');
           const rect=element=>{const r=element.getBoundingClientRect();return {left:r.left,top:r.top,right:r.right,bottom:r.bottom};};
-          const scrollbar=element=>({thumb:getComputedStyle(element,'::-webkit-scrollbar-thumb').backgroundColor,width:getComputedStyle(element,'::-webkit-scrollbar').width,arrows:getComputedStyle(element,'::-webkit-scrollbar-button').display});
+          const scrollbar=element=>{
+            // WebDriver's synthetic pointer move does not clear native scrollbar hover.
+            const neutral=element.cloneNode(false);
+            neutral.removeAttribute('id');
+            Object.assign(neutral.style,{position:'fixed',left:'-1000px',top:'0',width:'100px',height:'100px',overflow:'scroll'});
+            const content=document.createElement('div');
+            content.style.height='200px';
+            neutral.append(content);
+            element.after(neutral);
+            try {
+              return {
+                thumb:getComputedStyle(neutral,'::-webkit-scrollbar-thumb').backgroundColor,
+                width:getComputedStyle(element,'::-webkit-scrollbar').width,
+                arrows:getComputedStyle(element,'::-webkit-scrollbar-button').display,
+              };
+            } finally { neutral.remove(); }
+          };
           const first=document.querySelector('.history-item-layout');
           const markers=[...document.querySelectorAll('.history-item')].map(item=>{
             const dot=item.querySelector('.unread-dot'),title=item.querySelector('.history-item-title strong');
@@ -1553,7 +1933,7 @@ test('real window focus and main-thread database polling cannot deadlock on sour
     for(let round=0;round<3;round++) {
       const token=await armAttentionRace(raceRoot);
       const started=await invoke('check_now');
-      assert.deepEqual(started.startedSources,['freeSteamKeys','giveeClub','gamesForFarm']);
+      assert.deepEqual(started.startedSources,['freeSteamKeys','giveeClub','gamesForFarm','gamerPower','steamDb']);
       // Wait through the profile file, not WebDriver: the historic failure
       // blocks the UI thread. The in-process 20s watchdog exits only this owned
       // test child, leaving no stuck WebView or background process on failure.
@@ -1721,17 +2101,26 @@ test('hidden Games for Farm giveaways use a neutral history label and open the l
     const browser=adultApp.browser;
     const optionSelector='#settings-panel-notifications #notifications-hidden-adult-gff';
     const captionSelector=optionSelector+' + span strong';
+    const option=()=>browser.$(optionSelector);
+    const optionChecked=()=>browser.execute(selector=>document.querySelector(selector)?.checked,optionSelector);
     await browser.$('.header-button').click();
     await selectSettingsSection(browser,'notifications');
-    const option=browser.$(optionSelector);
     const caption=browser.$(captionSelector);
     await caption.waitForDisplayed();
-    assert.equal(await option.isSelected(),false);
+    assert.equal((await state()).settings.gamesForFarmAdultNotificationsEnabled,true);
+    assert.equal(await optionChecked(),true);
     assert.equal(await caption.getText(),'Hidden 18+ giveaways from Games for Farm');
-    await option.click();
+    await option().click();
+    assert.equal(await optionChecked(),false);
+    assert.equal((await state()).settings.gamesForFarmAdultNotificationsEnabled,true);
+    await saveSettings(browser);
     assert.equal((await state()).settings.gamesForFarmAdultNotificationsEnabled,false);
-    await browser.$('.dialog-actions .primary-button').click();
-    await browser.$('[role="dialog"]').waitForExist({reverse:true});
+    await browser.$('.header-button').click();
+    await selectSettingsSection(browser,'notifications');
+    assert.equal(await optionChecked(),false);
+    await option().click();
+    assert.equal(await optionChecked(),true);
+    await saveSettings(browser);
     assert.equal((await state()).settings.gamesForFarmAdultNotificationsEnabled,true);
     await checkAdultSource();
     assert.equal((await state()).counts.notificationHistory,0);
@@ -1808,7 +2197,7 @@ test('restore defaults keeps the native profile until saving and persists Rust d
     return items.map(({id,title,url,readAtUtc})=>({id,title,url,readAtUtc}));
   };
   try {
-    resetApp=await launchApp(resetRoot);
+    resetApp=await launchApp(resetRoot,{epicGamesRegion:'US'});
     await waitUntil(async()=>{
       const {monitor}=await state();
       return !monitor.isChecking && monitor.lastSuccessfulCheckUtc!==null;
@@ -1817,7 +2206,10 @@ test('restore defaults keeps the native profile until saving and persists Rust d
     assert.equal(defaults.languageCode,null);
     assert.equal(defaults.initialSyncMode,null);
     assert.equal(defaults.logDirectory,null);
-    assert.equal(defaults.gamerPowerEnabled,false);
+    assert.equal(defaults.gamerPowerEnabled,true);
+    assert.equal(defaults.steamDbEnabled,true);
+    assert.equal(defaults.epicGamesStoreEnabled,true);
+    assert.equal(defaults.epicGamesCountry,'US');
     await setScenario(resetRoot,'newGiveaway');
     await invoke('check_now');
     await waitUntil(async()=>(await state()).counts.notificationHistory===1,'history entry before reset');
@@ -1832,11 +2224,12 @@ test('restore defaults keeps the native profile until saving and persists Rust d
     await invoke('update_settings',{settings:{
       ...initial,
       sourceCheckIntervals:{...initial.sourceCheckIntervals,freeSteamKeys:15,giveeClub:45},
-      httpTimeoutSeconds:60,httpRetryCount:4,epicGamesCountry:'DE',gamerPowerEnabled:true,
+      httpTimeoutSeconds:60,httpRetryCount:4,epicGamesCountry:'DE',epicGamesStoreEnabled:false,
+      gamerPowerEnabled:false,steamDbEnabled:false,
       automaticUpdateChecks:false,logMaxFileSizeMb:7,logFileCount:3,logDirectory:customLogs,
     }});
     await resetApp.stop();resetApp=null;
-    resetApp=await launchApp(resetRoot);
+    resetApp=await launchApp(resetRoot,{epicGamesRegion:'US'});
     const browser=resetApp.browser;
     const customLog=path.join(customLogs,'Giveaway Scout.log');
     await fs.access(customLog);
@@ -1856,7 +2249,10 @@ test('restore defaults keeps the native profile until saving and persists Rust d
       await reset().click();
       await save().waitForEnabled();
       assert.equal(await browser.$('#check-interval-freeSteamKeys').getValue(),String(defaults.sourceCheckIntervals.freeSteamKeys));
-      assert.equal(await browser.$('#source-enabled-gamerPower').isSelected(),false);
+      assert.equal(await browser.$('#source-enabled-gamerPower').isSelected(),true);
+      assert.equal(await browser.$('#source-enabled-steamDb').isSelected(),true);
+      assert.equal(await browser.$('#source-enabled-epicGamesStore').isSelected(),true);
+      assert.equal(await browser.$('#epic-games-country').getAttribute('data-value'),'DE');
       assert.equal(await browser.execute(()=>document.documentElement.lang),language);
       assert.deepEqual((await state()).settings,stored);
       assert.deepEqual(await history(),originalHistory);
@@ -1892,6 +2288,7 @@ test('restore defaults keeps the native profile until saving and persists Rust d
     }
 
     const expected={...defaults,
+      epicGamesCountry:'DE',
       initialSyncMode:initial.initialSyncMode,
       languageCode:await browser.execute(()=>navigator.language.toLowerCase().startsWith('ru')?'ru':'en'),
     };
@@ -1899,7 +2296,7 @@ test('restore defaults keeps the native profile until saving and persists Rust d
     assert.equal((await invoke('get_logging_state')).restartRequired,true);
     assert.deepEqual(await history(),originalHistory);
     await resetApp.stop();resetApp=null;
-    resetApp=await launchApp(resetRoot);
+    resetApp=await launchApp(resetRoot,{epicGamesRegion:'US'});
     assert.deepEqual((await state()).settings,expected);
     assert.deepEqual(await history(),originalHistory);
     const logging=await invoke('get_logging_state');

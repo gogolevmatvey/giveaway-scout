@@ -9,8 +9,8 @@ use std::{
 };
 
 use giveaway_scout_core::sources::{
-    EPIC_GAMES_STORE_FEED_ENDPOINT, GAMER_POWER_FEED_URL, STEAM_DB_FEED_URL,
-    STEAM_DB_STORE_REGION_URL, epic_games_store_feed_url,
+    EPIC_GAMES_STORE_FEED_ENDPOINT, GAMER_POWER_FEED_URL, GAMES_FOR_FARM_FEED_URL,
+    STEAM_DB_FEED_URL, STEAM_DB_STORE_REGION_URL, epic_games_store_feed_url,
 };
 use giveaway_scout_core::{AppSettings, InitialSyncMode, PageFetchError, PageFetcher};
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,7 @@ enum Scenario {
     CrossSourceGiveaway,
     GamerPowerGiveaways,
     EpicGamesStoreGiveaways,
+    EpicStoreOverlap,
     SteamDbGiveaways,
     SlowGivee,
     LargeHistory,
@@ -502,11 +503,27 @@ pub(crate) fn get_ui_test_identity() -> serde_json::Value {
     })
 }
 
+pub(crate) fn epic_games_region() -> Option<String> {
+    std::env::var("GIVEAWAY_SCOUT_UI_EPIC_GAMES_REGION")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+pub(crate) fn offer_startup_setup() -> bool {
+    std::env::var("GIVEAWAY_SCOUT_UI_OFFER_STARTUP_SETUP").as_deref() == Ok("1")
+        && std::env::var("GIVEAWAY_SCOUT_UI_UNCONFIGURED").as_deref() == Ok("1")
+}
+
 pub(crate) fn seed_settings() -> AppSettings {
     AppSettings {
-        initial_sync_mode: Some(InitialSyncMode::Silent),
+        initial_sync_mode: if std::env::var("GIVEAWAY_SCOUT_UI_UNCONFIGURED").as_deref() == Ok("1")
+        {
+            None
+        } else {
+            Some(InitialSyncMode::Silent)
+        },
         language_code: Some("en".into()),
-        ..AppSettings::default()
+        ..AppSettings::defaults_for_epic_country(epic_games_region().as_deref())
     }
 }
 
@@ -668,16 +685,28 @@ impl PageFetcher for UiPageFetcher {
         }
         match url {
             url if url.starts_with(EPIC_GAMES_STORE_FEED_ENDPOINT) => {
-                let offers = if matches!(scenario, Scenario::EpicGamesStoreGiveaways)
-                    && url == epic_games_store_feed_url("US")
-                {
-                    serde_json::json!([{
-                        "id": "bread-and-fred",
+                let product = if url == epic_games_store_feed_url("US") {
+                    match scenario {
+                        Scenario::EpicGamesStoreGiveaways => {
+                            Some(("bread-and-fred", "Bread and Fred", "bread-and-fred-1db362"))
+                        }
+                        Scenario::EpicStoreOverlap => {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            Some(("strange-antiquities", "Strange Antiquities", "strange-antiquities"))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let offers = match product {
+                    Some((id, title, slug)) => serde_json::json!([{
+                        "id": id,
                         "namespace": "fixture",
-                        "title": "Bread and Fred",
+                        "title": title,
                         "offerType": "BASE_GAME",
                         "catalogNs": {
-                            "mappings": [{"pageSlug": "bread-and-fred-1db362", "pageType": "productHome"}]
+                            "mappings": [{"pageSlug": slug, "pageType": "productHome"}]
                         },
                         "price": {"totalPrice": {"originalPrice": 1499, "discountPrice": 0}},
                         "promotions": {"promotionalOffers": [{"promotionalOffers": [{
@@ -685,11 +714,13 @@ impl PageFetcher for UiPageFetcher {
                             "endDate": "2099-01-01T00:00:00Z",
                             "discountSetting": {"discountType": "PERCENTAGE", "discountPercentage": 0}
                         }]}]}
-                    }])
-                } else {
-                    serde_json::json!([])
+                    }]),
+                    None => serde_json::json!([]),
                 };
-                Ok(serde_json::json!({"data": {"Catalog": {"searchStore": {"elements": offers}}}}).to_string())
+                Ok(
+                    serde_json::json!({"data": {"Catalog": {"searchStore": {"elements": offers}}}})
+                        .to_string(),
+                )
             }
             STEAM_DB_FEED_URL if matches!(scenario, Scenario::SteamDbGiveaways) => {
                 Ok(serde_json::json!({"feed": [{
@@ -704,17 +735,21 @@ impl PageFetcher for UiPageFetcher {
                             }]}]
                         }
                     }
-                }]}).to_string())
+                }]})
+                .to_string())
             }
             STEAM_DB_FEED_URL => Ok(r#"{"feed":[]}"#.into()),
-            STEAM_DB_STORE_REGION_URL => Ok(
-                r#"<div id="application_config" data-config='{"COUNTRY":"US"}'></div>"#.into()
-            ),
-            url if url.starts_with("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/") => {
+            STEAM_DB_STORE_REGION_URL => {
+                Ok(r#"<div id="application_config" data-config='{"COUNTRY":"US"}'></div>"#.into())
+            }
+            url if url
+                .starts_with("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/") =>
+            {
                 let expires = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .expect("current time is after the Unix epoch")
-                    .as_secs() + 2 * 86_400;
+                    .as_secs()
+                    + 2 * 86_400;
                 Ok(serde_json::json!({"response": {"store_items": [{
                     "item_type": 0, "id": 785890, "success": 1, "visible": true,
                     "name": "Hexologic", "appid": 785890, "type": 0,
@@ -722,8 +757,20 @@ impl PageFetcher for UiPageFetcher {
                         "packageid": 2000001, "final_price_in_cents": "0",
                         "is_free_to_keep": true, "free_to_keep_ends": expires
                     }]
-                }]}}).to_string())
+                }]}})
+                .to_string())
             }
+            GAMER_POWER_FEED_URL if matches!(scenario, Scenario::EpicStoreOverlap) => Ok(
+                serde_json::json!([{
+                    "id": 903003,
+                    "title": "STRANGE ANTIQUITIES (Epic Games) Giveaway",
+                    "type": "Game",
+                    "platforms": "PC, Epic Games Store",
+                    "status": "Active",
+                    "open_giveaway_url": "https://www.gamerpower.com/open/strange-antiquities-giveaway"
+                }])
+                .to_string(),
+            ),
             GAMER_POWER_FEED_URL => Ok(if matches!(scenario, Scenario::GamerPowerGiveaways) {
                 include_str!("../ui-fixtures/gamer-power-games.json").into()
             } else {
@@ -732,7 +779,10 @@ impl PageFetcher for UiPageFetcher {
             "https://givee.club/ru"
                 if matches!(scenario, Scenario::LargeHistory | Scenario::LargeHistoryNew) =>
             {
-                Ok(large_history_page(matches!(scenario, Scenario::LargeHistoryNew)))
+                Ok(large_history_page(matches!(
+                    scenario,
+                    Scenario::LargeHistoryNew
+                )))
             }
             "https://givee.club/ru" if matches!(scenario, Scenario::SourceFailure) => Err(
                 PageFetchError::Connection("UI_TEST_SOURCE_UNAVAILABLE".into()),
@@ -752,6 +802,12 @@ impl PageFetcher for UiPageFetcher {
             }
             "https://givee.club/ru" => {
                 let base = include_str!("../ui-fixtures/givee-baseline.html");
+                if matches!(scenario, Scenario::EpicStoreOverlap) {
+                    return Ok(format!(
+                        "{base}{}",
+                        r#"<a class="event-card" href="/event/900004"><div class="event-title">STRANGE ANTIQUITIES</div><i class="event-platform-epicgames"></i></a>"#
+                    ));
+                }
                 Ok(
                     if matches!(
                         scenario,
@@ -763,7 +819,7 @@ impl PageFetcher for UiPageFetcher {
                     },
                 )
             }
-            "https://freeanywhere.net/"
+            GAMES_FOR_FARM_FEED_URL
                 if matches!(scenario, Scenario::OrderFirst | Scenario::OrderSecond) =>
             {
                 let first = include_str!("../ui-fixtures/gff-order-first.html");
@@ -776,21 +832,21 @@ impl PageFetcher for UiPageFetcher {
                     first.into()
                 })
             }
-            "https://freeanywhere.net/" if matches!(scenario, Scenario::GamesForFarmFailure) => {
-                Err(PageFetchError::Connection(
-                    "https://freeanywhere.net/: error sending request: connection reset by peer (os error 10054)".into(),
-                ))
+            GAMES_FOR_FARM_FEED_URL if matches!(scenario, Scenario::GamesForFarmFailure) => {
+                Err(PageFetchError::Connection(format!(
+                    "{GAMES_FOR_FARM_FEED_URL}: error sending request: connection reset by peer (os error 10054)"
+                )))
             }
-            "https://freeanywhere.net/" if matches!(scenario, Scenario::GamesForFarmInvalidFeed) => {
+            GAMES_FOR_FARM_FEED_URL if matches!(scenario, Scenario::GamesForFarmInvalidFeed) => {
                 Ok("<html><body>UI_TEST_UNRECOGNIZED_FEED</body></html>".into())
             }
-            "https://freeanywhere.net/" if matches!(scenario, Scenario::GamesForFarmEmpty) => {
+            GAMES_FOR_FARM_FEED_URL if matches!(scenario, Scenario::GamesForFarmEmpty) => {
                 Ok(include_str!(
                     "../crates/giveaway-scout-core/tests/fixtures/html/games-for-farm-empty-en.html"
                 )
                 .into())
             }
-            "https://freeanywhere.net/" => {
+            GAMES_FOR_FARM_FEED_URL => {
                 let baseline = include_str!("../ui-fixtures/gff-baseline.html");
                 Ok(if matches!(scenario, Scenario::GamesForFarmHiddenAdult) {
                     format!(

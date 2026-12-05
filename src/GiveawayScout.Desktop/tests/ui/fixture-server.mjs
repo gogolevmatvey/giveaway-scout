@@ -11,14 +11,24 @@ giveeClubEnabled:true,gamesForFarmEnabled:true,zerosEnabled:false,freeSteamKeysE
 gamesForFarmAdultNotificationsEnabled:false,gamerPowerEnabled:false,epicGamesStoreEnabled:false,epicGamesCountry:null,steamDbEnabled:false,
 epicGamesNotificationsEnabled:true, gogNotificationsEnabled: true,notificationSoundEnabled:true,startAtLogin:false,autostartTarget:'gui',
 startInTray:false,keepRunningInTray:false,automaticUpdateChecks:true,languageCode:'en',verboseLogging:false,initialSyncMode:'silent',logMaxFileSizeMb:2,logFileCount:1,logDirectory:null};
-const defaultSettings = {...structuredClone(settings),languageCode:null,initialSyncMode:null};
 const params = new URLSearchParams(location.search);
+const epicRegion = params.get('epicRegion');
+const defaultSettings = {...structuredClone(settings),gamesForFarmAdultNotificationsEnabled:true,gamerPowerEnabled:true,
+  steamDbEnabled:true,languageCode:null,initialSyncMode:null};
 if(params.has('customSettings')) Object.assign(settings,{
   sourceCheckIntervals:{...settings.sourceCheckIntervals,freeSteamKeys:15,giveeClub:45},
   sourceDisplayOrder:['freeSteamKeys','gamerPower','giveeClub','gamesForFarm','epicGamesStore','zeros','steamDb'],
   httpTimeoutSeconds:60,httpRetryCount:4,zerosEnabled:true,epicGamesCountry:'DE',
   startAtLogin:true,startInTray:true,automaticUpdateChecks:false,initialSyncMode:'notifyCurrent',
   logMaxFileSizeMb:7,logFileCount:3,logDirectory:'C:/Fixture custom logs',
+});
+const firstLaunch = params.get('firstLaunch');
+if(firstLaunch==='startup') Object.assign(settings,{
+  ...structuredClone(defaultSettings),languageCode:params.get('language')==='ru'?'ru':'en',
+  epicGamesCountry:epicRegion,epicGamesStoreEnabled:epicRegion!==null,
+});
+if(firstLaunch==='legacy') Object.assign(settings,{
+  initialSyncMode:null,startAtLogin:true,autostartTarget:'cli',startInTray:true,keepRunningInTray:true,epicGamesCountry:'DE',
 });
 const logging = {requestedAtStartup:{maxFileSizeMb:2,fileCount:1,directory:null},effectiveDirectory:'C:/Fixture logs',activeFilePath:'C:/Fixture logs/Giveaway Scout.log',maxFileSizeMb:2,fileCount:1,restartRequired:false,lastError:null,usingFallback:false};
 const monitor={isChecking:false,lastStartedAtUtc:null,lastCompletedAtUtc:null,lastSuccessfulCheckUtc:null,lastError:null,lastNewItems:0,lastFailureCount:0,sourceFailures:[],sourceStates:Object.keys(settings.sourceCheckIntervals).map(source=>({source,phase:settings[source+'Enabled']?'waiting':'disabled',lastStartedAtUtc:null,lastCompletedAtUtc:null,lastSuccessfulCheckUtc:null,nextCheckAtUtc:null,lastError:null,lastNewItems:0,unresolvedLinks:0}))};
@@ -94,14 +104,16 @@ window.__TAURI_INTERNALS__ = {transformCallback:callback=>{callbacks.set(++callb
       if(window.__uiTest.pauseTestNotification) await new Promise(resolve=>{window.__uiTest.finishTestNotification=resolve;});
       if(window.__uiTest.failTestNotifications>0) {window.__uiTest.failTestNotifications--;throw new Error('Fixture notification failure');}
       return;
-    case 'get_storage_snapshot': return {settings:structuredClone(settings),counts:{trackedGiveaways:history.length,notificationHistory:history.length,unreadNotifications:history.filter(item=>!item.readAtUtc).length},dataSizeBytes:8192,databaseRecovery:null,initialSyncChoiceRequired:false,monitor:structuredClone(monitor)};
-    case 'get_default_settings':
+    case 'get_storage_snapshot': return {settings:structuredClone(settings),counts:{trackedGiveaways:history.length,notificationHistory:history.length,unreadNotifications:history.filter(item=>!item.readAtUtc).length},dataSizeBytes:8192,databaseRecovery:null,initialSyncChoiceRequired:settings.initialSyncMode===null,offerStartupChoice:firstLaunch==='startup'&&settings.initialSyncMode===null,monitor:structuredClone(monitor)};
+    case 'get_default_settings': {
       if(window.__uiTest.pauseDefaultSettings) await new Promise(resolve=>{window.__uiTest.finishDefaultSettings=resolve;});
       if(window.__uiTest.failDefaultSettings) {
         window.__uiTest.failDefaultSettings=false;
         throw new Error('Fixture defaults request failed');
       }
-      return structuredClone(defaultSettings);
+      const country = settings.epicGamesCountry ?? epicRegion;
+      return {...structuredClone(defaultSettings),epicGamesCountry:country,epicGamesStoreEnabled:country!==null};
+    }
     case 'update_settings':
       if(args.settings.epicGamesStoreEnabled&&!args.settings.epicGamesCountry) throw new Error('Fixture requires an Epic country');
       if (window.__uiTest.pauseSettingsWrite) {

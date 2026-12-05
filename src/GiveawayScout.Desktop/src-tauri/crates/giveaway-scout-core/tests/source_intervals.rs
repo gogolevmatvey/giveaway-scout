@@ -126,7 +126,9 @@ fn rejects_each_invalid_interval_without_saving_other_changes() {
                 GiveawaySource::GamesForFarm => &mut settings.source_check_intervals.games_for_farm,
                 GiveawaySource::Zeros => &mut settings.source_check_intervals.zeros,
                 GiveawaySource::GamerPower => &mut settings.source_check_intervals.gamer_power,
-                GiveawaySource::EpicGamesStore => &mut settings.source_check_intervals.epic_games_store,
+                GiveawaySource::EpicGamesStore => {
+                    &mut settings.source_check_intervals.epic_games_store
+                }
                 GiveawaySource::SteamDb => &mut settings.source_check_intervals.steam_db,
             };
             *interval = invalid;
@@ -425,6 +427,8 @@ fn published_v110_profile(path: &Path, interval: u32) -> AppSettings {
         http_retry_count: 4,
         games_for_farm_enabled: false,
         zeros_enabled: true,
+        gamer_power_enabled: false,
+        steam_db_enabled: false,
         epic_games_notifications_enabled: false,
         gog_notifications_enabled: false,
         notification_sound_enabled: false,

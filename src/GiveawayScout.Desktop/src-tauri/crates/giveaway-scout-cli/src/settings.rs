@@ -40,13 +40,13 @@ mod tests {
     }
 
     #[test]
-    fn hidden_games_for_farm_notifications_can_be_enabled_explicitly() {
+    fn hidden_games_for_farm_notifications_can_be_disabled_and_reenabled() {
         let settings = AppSettings::default();
-        assert!(!settings.games_for_farm_adult_notifications_enabled);
+        assert!(settings.games_for_farm_adult_notifications_enabled);
         let key = "gamesForFarmAdultNotificationsEnabled";
-        let enabled = changed(&settings, key, "true").unwrap();
-        assert!(enabled.games_for_farm_adult_notifications_enabled);
-        assert_eq!(changed(&enabled, key, "false").unwrap(), settings);
+        let disabled = changed(&settings, key, "false").unwrap();
+        assert!(!disabled.games_for_farm_adult_notifications_enabled);
+        assert_eq!(changed(&disabled, key, "true").unwrap(), settings);
         assert!(changed(&settings, key, "18+").is_err());
     }
 }

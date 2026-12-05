@@ -57,17 +57,31 @@ fn gleam_variants_share_case_sensitive_campaign_codes() {
 
 #[test]
 fn farm_aliases_require_one_concrete_giveaway_or_raffle_identifier() {
-    let first = known_destination("https://freeanywhere.net/game?n=00091&from=scout").unwrap();
-    let alias = known_destination("https://gamesforfarm.com/game?n=91").unwrap();
-    assert_eq!(first.key, alias.key);
+    let first =
+        known_destination("https://freeanywhere.net/game?n=00091&from=scout#claim").unwrap();
+    assert_eq!(first.key, "gamesForFarm:game:91");
+    assert_eq!(
+        first.url,
+        "https://give.gamesforfarm.com/game?n=00091&from=scout"
+    );
     assert_eq!(first.origin_source, Some(GiveawaySource::GamesForFarm));
     assert_eq!(first.origin_name.as_deref(), Some("Games for Farm"));
-    assert_ne!(
-        first.key,
-        known_destination("https://gamesforfarm.com/raffle?n=91")
-            .unwrap()
-            .key
-    );
+    for alias in [
+        "https://gamesforfarm.com/game?n=91",
+        "https://give.gamesforfarm.com/game?n=91",
+    ] {
+        assert_eq!(known_destination(alias).unwrap().key, first.key);
+    }
+    for raffle in [
+        "https://freeanywhere.net/raffle?n=91",
+        "https://gamesforfarm.com/raffle?n=91",
+        "https://give.gamesforfarm.com/raffle?n=91",
+    ] {
+        assert_eq!(
+            known_destination(raffle).unwrap().key,
+            "gamesForFarm:raffle:91"
+        );
+    }
     for non_campaign in [
         "https://gamesforfarm.com/",
         "https://gamesforfarm.com/game",
@@ -77,6 +91,12 @@ fn farm_aliases_require_one_concrete_giveaway_or_raffle_identifier() {
         "https://gamesforfarm.com/game?n=91&n=91",
         "https://gamesforfarm.com/game?n=word",
         "https://gamesforfarm.com/page?n=91",
+        "https://freeanywhere.net/user?n=91",
+        "https://freeanywhere.net/game?n=91&n=92",
+        "https://give.gamesforfarm.com/game?n=0",
+        "https://give.gamesforfarm.com.evil.example/game?n=91",
+        "https://user@freeanywhere.net/game?n=91",
+        "https://freeanywhere.net:8443/game?n=91",
     ] {
         assert!(known_destination(non_campaign).is_none(), "{non_campaign}");
     }

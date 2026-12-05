@@ -36,7 +36,7 @@ export async function createProfile() {
 }
 
 export async function setScenario(root, scenario) {
-  if(!['baseline','newGiveaway','sourceFailure','gamesForFarmFailure','gamesForFarmEmpty','gamesForFarmInvalidFeed','gamesForFarmHiddenAdult','zerosGiveaway','zerosConnectionLimit','orderFirst','orderSecond','freeSteamKeysGiveaway','freeSteamKeysFailure','crossSourceGiveaway','gamerPowerGiveaways','epicGamesStoreGiveaways','steamDbGiveaways','slowGivee','largeHistory','largeHistoryNew'].includes(scenario)) throw new Error('Unknown scenario');
+  if(!['baseline','newGiveaway','sourceFailure','gamesForFarmFailure','gamesForFarmEmpty','gamesForFarmInvalidFeed','gamesForFarmHiddenAdult','zerosGiveaway','zerosConnectionLimit','orderFirst','orderSecond','freeSteamKeysGiveaway','freeSteamKeysFailure','crossSourceGiveaway','gamerPowerGiveaways','epicGamesStoreGiveaways','epicStoreOverlap','steamDbGiveaways','slowGivee','largeHistory','largeHistoryNew'].includes(scenario)) throw new Error('Unknown scenario');
   const pending = path.join(root,'scenario.next.json');
   await fs.writeFile(pending,JSON.stringify(scenario));
   await fs.rename(pending,path.join(root,'scenario.json'));
@@ -82,12 +82,14 @@ export async function connectWhenWindowReady(connect, assertAlive, timeoutMs = 1
   }
 }
 
-export async function launchApp(root) {
+export async function launchApp(root, {unconfigured=false,epicGamesRegion,offerStartupSetup=false} = {}) {
   const executable = await verifiedArtifact();
   const port = await freePort();
   const startedAt = Date.now();
   const child = spawn(executable,[],{
-    env:{...process.env,GIVEAWAY_SCOUT_UI_ROOT:root,TAURI_WEBDRIVER_PORT:String(port),WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--force-renderer-accessibility'},
+    env:{...process.env,GIVEAWAY_SCOUT_UI_ROOT:root,GIVEAWAY_SCOUT_UI_UNCONFIGURED:unconfigured?'1':'0',
+      GIVEAWAY_SCOUT_UI_EPIC_GAMES_REGION:epicGamesRegion??'',GIVEAWAY_SCOUT_UI_OFFER_STARTUP_SETUP:offerStartupSetup?'1':'0',
+      TAURI_WEBDRIVER_PORT:String(port),WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--force-renderer-accessibility'},
     stdio:['ignore','pipe','pipe'],windowsHide:true,
   });
   let log = '';
@@ -112,7 +114,14 @@ export async function launchApp(root) {
       if(spawnError) throw spawnError;
       if(child.exitCode !== null || child.signalCode !== null) throw new Error(`Test app exited before window creation: ${log.slice(-5000)}`);
     }, 45_000);
-    await browser.$('.header-button').waitForEnabled();
+    if(unconfigured) {
+      await browser.waitUntil(async()=>
+        await browser.$('dialog[aria-labelledby="first-launch-title"][open]').isDisplayed() ||
+        await browser.$('.header-button').isEnabled(),
+      {timeoutMsg:'first-launch dialog or configured main window becomes available'});
+    } else {
+      await browser.$('.header-button').waitForEnabled();
+    }
     const identity=await browser.execute(() => window.__TAURI_INTERNALS__.invoke('get_ui_test_identity'));
     if(identity.processId!==child.pid || identity.profileId!==path.basename(root)) throw new Error('WebDriver connected to a different process or profile; refusing UI actions');
     const frontend = await browser.execute(() => ({title:document.title,app:document.querySelector('main')?.dataset.app}));
@@ -141,9 +150,24 @@ export async function launchApp(root) {
     browser, child,
     async stop() {
       try {
-        // A native window close uses the app's normal exit path. No image-name kill.
-        await browser.closeWindow();
-        await waitUntil(() => child.exitCode !== null,'test app clean exit',10_000);
+        if(child.exitCode === null && child.signalCode === null) {
+          // Use the verified app's normal window-close route. WebdriverIO 10
+          // throws when this successful command returns zero window handles.
+          const closeUrl = `http://127.0.0.1:${port}/session/${encodeURIComponent(browser.sessionId)}/window`;
+          try {
+            const response = await fetch(closeUrl,{
+              method:'DELETE',redirect:'error',signal:AbortSignal.timeout(10_000),
+            });
+            if(!response.ok) throw new Error(`WebDriver window close failed (HTTP ${response.status})`);
+            const {value:handles} = await response.json();
+            if(!Array.isArray(handles) || handles.length !== 0) throw new Error('Test app still has WebDriver windows after close');
+          } catch(error) {
+            // The app can exit before its embedded driver finishes the response.
+            if(!['ECONNRESET','UND_ERR_SOCKET'].includes(error?.cause?.code ?? error?.code)) throw error;
+          }
+        }
+        await waitUntil(() => child.exitCode !== null || child.signalCode !== null,'test app exit',10_000);
+        if(child.exitCode !== 0) throw new Error(`Test app did not exit cleanly (code ${child.exitCode}, signal ${child.signalCode})`);
       } finally {
         // closeWindow exits the server as well; DELETE after that is expected to
         // fail with ECONNREFUSED and would only add a misleading error to logs.

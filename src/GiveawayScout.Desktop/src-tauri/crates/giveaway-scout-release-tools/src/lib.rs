@@ -22,6 +22,16 @@ pub const TARGETS: [&str; 5] = [
 pub const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 type Result<T> = std::result::Result<T, String>;
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(&mut hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReleaseProfile {
@@ -308,7 +318,7 @@ pub fn prepare(input_path: &Path, public_key_path: &Path, output: &Path) -> Resu
         schema_version: 1,
         release_profile: input.release_profile,
         version: input.version.clone(),
-        updater_public_key_sha256: format!("{:x}", Sha256::digest(key.trim().as_bytes())),
+        updater_public_key_sha256: sha256_hex(key.trim().as_bytes()),
         updater_signatures_verified: true,
         platform_signing_verified: false,
         native_acceptance_verified: false,
@@ -348,7 +358,7 @@ pub fn prepare(input_path: &Path, public_key_path: &Path, output: &Path) -> Resu
             filename: name,
             download_filename,
             size: bytes.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            sha256: sha256_hex(&bytes),
             package_format_verified: false,
             payload_architecture_verified: false,
         });

@@ -121,6 +121,7 @@ export interface StorageSnapshot {
   dataSizeBytes: number;
   databaseRecovery: DatabaseRecoveryReport | null;
   initialSyncChoiceRequired: boolean;
+  offerStartupChoice: boolean;
   monitor: MonitorSnapshot;
 }
 

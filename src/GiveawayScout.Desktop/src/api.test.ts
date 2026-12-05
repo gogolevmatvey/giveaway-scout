@@ -116,6 +116,7 @@ describe("desktop API", () => {
       dataSizeBytes: 4096,
       databaseRecovery: null,
       initialSyncChoiceRequired: true,
+      offerStartupChoice: true,
       monitor: {
         isChecking: false,
         lastStartedAtUtc: null,

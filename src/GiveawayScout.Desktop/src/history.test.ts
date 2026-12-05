@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NotificationRecord } from "./api";
-import { detectedSources, notificationDetectorNames, notificationOriginName, sourceCatalog } from "./history";
+import { detectedSources, notificationDetectorNames, notificationOriginName, notificationStoreAndOrigin, sourceCatalog } from "./history";
 
 const merged: NotificationRecord = {
   id: "merged", trackingKey: "fsk:1", campaignId: "givee:123", source: "freeSteamKeys",
@@ -49,5 +49,23 @@ describe("campaign history", () => {
     const gamerPower = { ...merged, source: "gamerPower", originSource: null, originName: null, detectedSources: ["gamerPower"] } satisfies NotificationRecord;
     expect(notificationOriginName(gamerPower)).toBe("GamerPower");
     expect(notificationDetectorNames(gamerPower)).toBeNull();
+  });
+  it("uses one store label for an official Epic offer discovered by an aggregator", () => {
+    const epic = { ...merged, source: "gamerPower", originSource: "epicGamesStore", originName: "Epic Games Store",
+      detectedSources: ["gamerPower", "epicGamesStore"], store: "epicGames" } satisfies NotificationRecord;
+    expect(notificationStoreAndOrigin(epic, "Unknown platform", "Unknown source")).toBe("Epic Games Store");
+    expect(notificationDetectorNames(epic)).toBeNull();
+  });
+  it("uses one store label for a legacy Epic source-only record", () => {
+    const epic = { ...merged, source: "EpicGamesStore", originSource: null, originName: null,
+      detectedSources: undefined, store: "epicGames" } satisfies NotificationRecord;
+    expect(notificationStoreAndOrigin(epic, "Unknown platform", "Unknown source")).toBe("Epic Games Store");
+    expect(notificationDetectorNames(epic)).toBeNull();
+  });
+  it("keeps the store and the origin on aggregator offers", () => {
+    const gamerPower = { ...merged, source: "gamerPower", originSource: null, originName: null, store: "epicGames" } satisfies NotificationRecord;
+    expect(notificationStoreAndOrigin(gamerPower, "Unknown platform", "Unknown source")).toBe("Epic Games · GamerPower");
+    expect(notificationStoreAndOrigin(merged, "Unknown platform", "Unknown source")).toBe("Steam · Givee Club");
+    expect(notificationStoreAndOrigin(other, "Unknown platform", "Unknown source")).toBe("Unknown platform · Games for Farm");
   });
 });

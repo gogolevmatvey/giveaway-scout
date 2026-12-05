@@ -16,6 +16,7 @@ fn damaged_database_is_preserved_before_a_clean_database_is_created() {
     assert_eq!(fs::read(&recovery.backup_path).unwrap(), damaged_contents);
     assert!(recovery.original_error.contains("database"));
     assert_eq!(database.counts().unwrap().tracked_giveaways, 0);
+    assert!(!database.startup_setup_pending().unwrap());
     assert!(database_path.is_file());
 }
 

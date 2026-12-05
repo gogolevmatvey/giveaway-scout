@@ -34,6 +34,15 @@ fn lock(database: &Mutex<Database>) -> Result<MutexGuard<'_, Database>, Delivery
 /// activation callbacks. An already-started OS request cannot be recalled here.
 pub fn dispatch_pending_notifications(
     database: &Mutex<Database>,
+    deliver: impl FnMut(&NotificationRecord, &AppSettings) -> Result<(), String>,
+) -> Result<DeliveryReport, DeliveryError> {
+    dispatch_pending_notifications_where(database, |_| true, deliver)
+}
+
+/// Temporarily omit selected pending records without changing their state.
+pub fn dispatch_pending_notifications_where(
+    database: &Mutex<Database>,
+    mut include: impl FnMut(&NotificationRecord) -> bool,
     mut deliver: impl FnMut(&NotificationRecord, &AppSettings) -> Result<(), String>,
 ) -> Result<DeliveryReport, DeliveryError> {
     let ids: Vec<_> = lock(database)?
@@ -49,6 +58,9 @@ pub fn dispatch_pending_notifications(
                 report.skipped += 1;
                 continue;
             };
+            if !include(&notification) {
+                continue;
+            }
             (notification, database.settings()?)
         };
         report.attempted += 1;

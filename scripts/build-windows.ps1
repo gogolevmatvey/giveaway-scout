@@ -14,7 +14,7 @@ if ($DeferUpdaterSigning -and -not $UpdaterConfig) {
     throw "-DeferUpdaterSigning requires -UpdaterConfig."
 }
 
-$pnpm = Join-Path $env:APPDATA "npm\pnpm.cmd"
+$pnpm = (Get-Command pnpm.cmd -CommandType Application | Select-Object -First 1).Source
 $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
 $nodeDirectory = Split-Path -Parent $node
 $desktopDirectory = Resolve-Path (Join-Path $PSScriptRoot "..\src\GiveawayScout.Desktop")

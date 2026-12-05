@@ -282,6 +282,15 @@ fn default_log_file_count() -> u32 {
 }
 
 impl AppSettings {
+    pub fn defaults_for_epic_country(country: Option<&str>) -> Self {
+        let country = country.filter(|country| valid_epic_games_country(country));
+        Self {
+            epic_games_store_enabled: country.is_some(),
+            epic_games_country: country.map(str::to_owned),
+            ..Self::default()
+        }
+    }
+
     pub(crate) const fn allows_hidden_games_for_farm_adult(&self) -> bool {
         self.games_for_farm_enabled
             && self.steam_notifications_enabled
@@ -326,13 +335,13 @@ impl Default for AppSettings {
             http_retry_count: 2,
             givee_club_enabled: true,
             games_for_farm_enabled: true,
-            games_for_farm_adult_notifications_enabled: false,
+            games_for_farm_adult_notifications_enabled: true,
             zeros_enabled: false,
             free_steam_keys_enabled: true,
-            gamer_power_enabled: false,
+            gamer_power_enabled: true,
             epic_games_store_enabled: false,
             epic_games_country: None,
-            steam_db_enabled: false,
+            steam_db_enabled: true,
             steam_notifications_enabled: true,
             epic_games_notifications_enabled: true,
             gog_notifications_enabled: true,
@@ -350,6 +359,25 @@ impl Default for AppSettings {
             initial_sync_mode: None,
         }
     }
+}
+
+pub fn valid_epic_games_country(country: &str) -> bool {
+    // ISO 3166-1 alpha-2. Region is a separate preference from the UI language.
+    const COUNTRIES: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ \
+        BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ \
+        CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ \
+        DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR \
+        GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY \
+        HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP \
+        KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY \
+        MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ \
+        NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY \
+        QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ \
+        TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ \
+        VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW";
+    COUNTRIES
+        .split_ascii_whitespace()
+        .any(|code| code == country)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use giveaway_scout_core::{AppSettings, AutostartTarget, Database, StorageError};
+use giveaway_scout_core::{
+    AppSettings, AutostartTarget, Database, DatabaseRecoveryReport, StorageError,
+    models::valid_epic_games_country,
+};
 use thiserror::Error;
 
 #[cfg(windows)]
@@ -79,6 +82,32 @@ pub fn default_data_directory(development: bool) -> Result<PathBuf, PlatformErro
     root.filter(|root| root.is_absolute())
         .map(|root| root.join(identifier))
         .ok_or_else(|| PlatformError::System("cannot locate the application data directory".into()))
+}
+
+pub fn open_profile_database(
+    path: impl AsRef<Path>,
+) -> Result<(Database, Option<DatabaseRecoveryReport>), StorageError> {
+    let country = user_geographical_country();
+    Database::open_with_recovery_and_epic_country(path, country.as_deref())
+}
+
+pub fn default_settings_for_profile(saved_epic_country: Option<&str>) -> AppSettings {
+    let country = saved_epic_country
+        .filter(|country| valid_epic_games_country(country))
+        .map(str::to_owned)
+        .or_else(user_geographical_country);
+    AppSettings::defaults_for_epic_country(country.as_deref())
+}
+
+fn user_geographical_country() -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::user_geographical_country()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 pub fn target_executable(directory: &Path, target: AutostartTarget) -> PathBuf {
@@ -209,7 +238,7 @@ pub fn maintain_installation(
     {
         let directory = default_data_directory(false)?;
         let _guard = ProfileGuard::acquire(&directory)?;
-        let (database, _) = Database::open_with_recovery(directory.join("giveaway-scout.db"))?;
+        let (database, _) = open_profile_database(directory.join("giveaway-scout.db"))?;
         let previous = database.settings()?;
         let settings = settings_for_components(&previous, components, removing);
         windows::maintain(

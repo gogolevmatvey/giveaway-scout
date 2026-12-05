@@ -5,6 +5,7 @@ using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
 using FlaUI.Core.Input;
+using FlaUI.Core.WindowsAPI;
 using FlaUI.UIA3;
 
 // Bootstrap deliberately does not launch, close or click the user's application.
@@ -31,11 +32,12 @@ try
     var validArguments = args is ["--inspect-pid" or "--test-pid", _]
         or ["--folder-dialog", _, "cancel" or "select", _]
         or ["--watch-log-folder", _, "default" or "custom", _]
+        or ["--source-details", _, "pointer" or "keyboard" or "enter" or "space", _]
         or ["--drag-source-order", _, _, _];
     if (!validArguments
         || !int.TryParse(args[1], out var pid) || pid <= 0)
     {
-        Console.Error.WriteLine("Usage: --self-check | --inspect-pid <PID> | --test-pid <TEST PID> | --folder-dialog <TEST PID> cancel|select <owned root> | --watch-log-folder <TEST PID> default|custom <owned root> | --drag-source-order <TEST PID> <owned root> <viewport JSON>");
+        Console.Error.WriteLine("Usage: --self-check | --inspect-pid <PID> | --test-pid <TEST PID> | --folder-dialog <TEST PID> cancel|select <owned root> | --watch-log-folder <TEST PID> default|custom <owned root> | --drag-source-order <TEST PID> <owned root> <viewport JSON> | --source-details <TEST PID> pointer|keyboard|enter|space <owned root>");
         return 2;
     }
 
@@ -56,6 +58,11 @@ try
         if (args[0] == "--drag-source-order")
         {
             DragSourceOrder(window, pid, OwnedRoot(args[2]), args[3]);
+            return 0;
+        }
+        if (args[0] == "--source-details")
+        {
+            ExerciseSourceDetails(window, pid, args[2], OwnedRoot(args[3]));
             return 0;
         }
         if (args[0] is "--folder-dialog" or "--watch-log-folder")
@@ -162,7 +169,7 @@ static bool IsOwnedVisibleHandle(nint handle, int pid)
         && ownerPid == (uint)pid;
 }
 
-static void DragSourceOrder(Window ownedWindow, int pid, string root, string viewportJson)
+static void RequireOwnedVmInputRun(string root)
 {
     var vmRuns = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "GiveawayScoutVmTests", "runs");
@@ -170,7 +177,73 @@ static void DragSourceOrder(Window ownedWindow, int pid, string root, string vie
     var vmRun = vmTemp?.Parent;
     if (vmTemp?.Name != "temp" || vmRun is null || !Guid.TryParseExact(vmRun.Name, "N", out _)
         || !string.Equals(vmRun.Parent?.FullName, vmRuns, StringComparison.OrdinalIgnoreCase))
-        throw new InvalidOperationException("Real pointer gestures require an owned Windows VM test run.");
+        throw new InvalidOperationException("Real desktop input requires an owned Windows VM test run.");
+}
+
+static void ExerciseSourceDetails(Window ownedWindow, int pid, string action, string root)
+{
+    RequireOwnedVmInputRun(root);
+    var window = NativeHandle(ownedWindow);
+
+    void RequireForeground()
+    {
+        if (!IsOwnedVisibleHandle(window, pid) || OwnedWindowsApi.GetForegroundWindow() != window)
+            throw new InvalidOperationException("Refusing input outside the foreground TEST window.");
+    }
+
+    if (OwnedWindowsApi.GetForegroundWindow() != window)
+    {
+        ownedWindow.Focus();
+        _ = SpinWait.SpinUntil(() => OwnedWindowsApi.GetForegroundWindow() == window, 750);
+    }
+    RequireForeground();
+
+    var matches = ownedWindow.FindAllDescendants(cf => cf.ByName("Details").Or(cf.ByName("Подробности")))
+        .Where(element => element.IsEnabled && !element.IsOffscreen && element.Properties.IsKeyboardFocusable.ValueOrDefault)
+        .ToArray();
+    if (matches.Length != 1)
+        throw new InvalidOperationException($"Expected one visible TEST source details control, found {matches.Length}.");
+    var summary = matches[0];
+    if (action == "pointer")
+    {
+        var previousDpi = OwnedWindowsApi.SetThreadDpiAwarenessContext(new nint(-4));
+        if (previousDpi == 0) throw new InvalidOperationException("Could not use physical screen coordinates.");
+        try
+        {
+            if (!summary.TryGetClickablePoint(out var point))
+                throw new InvalidOperationException("The TEST source details control has no clickable point.");
+            Mouse.MoveTo(point.X, point.Y);
+            RequireForeground();
+            var screenPoint = new OwnedWindowsApi.Point { X = point.X, Y = point.Y };
+            if (OwnedWindowsApi.GetAncestor(OwnedWindowsApi.WindowFromPoint(screenPoint), 2) != window)
+                throw new InvalidOperationException("The source details point is outside the foreground TEST client.");
+            Mouse.Click(MouseButton.Left);
+        }
+        finally { _ = OwnedWindowsApi.SetThreadDpiAwarenessContext(previousDpi); }
+    }
+    else if (action == "keyboard")
+    {
+        var source = ownedWindow.FindFirstDescendant(cf => cf.ByName("Games for Farm").And(cf.ByControlType(ControlType.CheckBox)))
+            ?? throw new InvalidOperationException("The TEST Games for Farm source row is not accessible.");
+        source.Focus();
+        if (!SpinWait.SpinUntil(() => source.Properties.HasKeyboardFocus.ValueOrDefault, 750))
+            throw new InvalidOperationException("The TEST Games for Farm source row did not receive focus.");
+        RequireForeground();
+        Keyboard.Type([VirtualKeyShort.TAB]);
+    }
+    else
+    {
+        if (!summary.Properties.HasKeyboardFocus.ValueOrDefault)
+            throw new InvalidOperationException("The TEST source details control must have keyboard focus.");
+        RequireForeground();
+        Keyboard.Type([action == "enter" ? VirtualKeyShort.RETURN : VirtualKeyShort.SPACE]);
+    }
+    Console.WriteLine($"PASS: source details {action} on the isolated TEST window.");
+}
+
+static void DragSourceOrder(Window ownedWindow, int pid, string root, string viewportJson)
+{
+    RequireOwnedVmInputRun(root);
 
     using var document = JsonDocument.Parse(viewportJson);
     var viewport = document.RootElement;

@@ -34,8 +34,8 @@ export function windowsToolchain() {
   environment.VCToolsInstallDir = msvc + path.sep;
   environment.WindowsSdkDir = sdk + path.sep;
   environment.WindowsSDKVersion = sdkVersion + path.sep;
-  // Reuse the existing compiler cache, but never replace a Release EXE or dist.
-  environment.CARGO_TARGET_DIR = path.join(tauri,'target-windows-x64-next');
+  // Reuse the candidate's debug cache when supplied by the release checks.
+  environment.CARGO_TARGET_DIR = process.env.CARGO_TARGET_DIR ?? path.join(tauri,'target-windows-x64-next');
   return {environment, cargo:path.join(rust,'cargo.exe')};
 }
 

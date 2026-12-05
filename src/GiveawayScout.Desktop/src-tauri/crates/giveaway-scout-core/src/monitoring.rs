@@ -1,8 +1,8 @@
 use std::{cell::RefCell, error::Error as _, future::Future, io, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
 use thiserror::Error;
+use time::OffsetDateTime;
 
 tokio::task_local! {
     /// Each send future owns its redirect state, even when a shared client is
@@ -16,9 +16,9 @@ use crate::{
     sources::{
         EPIC_GAMES_STORE_FEED_ENDPOINT, FREE_STEAM_KEYS_FEED_URL, GAMER_POWER_FEED_URL,
         GAMES_FOR_FARM_FEED_URL, GIVEE_CLUB_FEED_URL, STEAM_DB_FEED_URL, STEAM_DB_STORE_REGION_URL,
-        ZEROS_FEED_URL,
-        epic_games_store_feed_url, fetch_zeros, parse_epic_games_store, parse_gamer_power,
-        parse_steam_db_feed, parse_steam_db_store_page, parse_steam_db_store_region,
+        ZEROS_FEED_URL, epic_games_store_feed_url, fetch_zeros, parse_epic_games_store,
+        parse_gamer_power, parse_steam_db_feed, parse_steam_db_store_page,
+        parse_steam_db_store_region,
     },
 };
 
@@ -39,10 +39,7 @@ pub enum PageFetchError {
 }
 
 pub trait PageFetcher: Sync {
-    fn get_text(
-        &self,
-        url: &str,
-    ) -> impl Future<Output = Result<String, PageFetchError>> + Send;
+    fn get_text(&self, url: &str) -> impl Future<Output = Result<String, PageFetchError>> + Send;
 }
 
 #[derive(Clone)]
@@ -372,22 +369,32 @@ async fn source_items(
             let url = epic_games_store_feed_url(country);
             return fetch_parsed(fetcher, &url, source, |page| {
                 parse_epic_games_store(page, OffsetDateTime::now_utc())
-            }).await;
+            })
+            .await;
         }
         GiveawaySource::SteamDb => {
             let candidates = fetch_parsed(fetcher, STEAM_DB_FEED_URL, source, |page| {
                 parse_steam_db_feed(page, OffsetDateTime::now_utc())
-            }).await?;
+            })
+            .await?;
             if candidates.is_empty() {
                 return Ok(Vec::new());
             }
-            let country = fetch_parsed(fetcher, STEAM_DB_STORE_REGION_URL, source, parse_steam_db_store_region).await?;
+            let country = fetch_parsed(
+                fetcher,
+                STEAM_DB_STORE_REGION_URL,
+                source,
+                parse_steam_db_store_region,
+            )
+            .await?;
             let mut items = Vec::new();
             for candidate in candidates {
                 let url = candidate.verification_url(&country);
                 if let Some(item) = fetch_parsed(fetcher, &url, source, |page| {
                     parse_steam_db_store_page(&candidate, page, OffsetDateTime::now_utc())
-                }).await? {
+                })
+                .await?
+                {
                     items.push(item);
                 }
             }
@@ -426,7 +433,9 @@ pub async fn check_sources(
             GiveawaySource::GiveeClub => givee_club_enabled,
             GiveawaySource::GamesForFarm => games_for_farm_enabled,
             GiveawaySource::Zeros => zeros_enabled,
-            GiveawaySource::GamerPower | GiveawaySource::EpicGamesStore | GiveawaySource::SteamDb => false,
+            GiveawaySource::GamerPower
+            | GiveawaySource::EpicGamesStore
+            | GiveawaySource::SteamDb => false,
         };
         if enabled {
             let checked = check_source(fetcher, source).await;

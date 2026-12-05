@@ -24,28 +24,27 @@ fn normal_card() -> GiveawayItem {
         source: SOURCE,
         source_id: "/game?n=1".to_owned(),
         title: "Public giveaway".to_owned(),
-        url: "https://freeanywhere.net/game?n=1".to_owned(),
+        url: format!("{LIST_URL}game?n=1"),
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
         details: None,
     }
 }
 
-fn enable(database: &Database) {
+fn notify_current_in_russian(database: &Database) {
     let mut settings = database.settings().unwrap();
     settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
-    settings.games_for_farm_adult_notifications_enabled = true;
     settings.language_code = Some("ru".to_owned());
     database.update_settings(&settings).unwrap();
 }
 
 #[test]
-fn migration_preserves_existing_settings_and_history_and_defaults_to_off() {
+fn migration_enables_missing_alert_preference_and_preserves_saved_opt_out_and_history() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("profile.db");
     let mut database = Database::open(&path).unwrap();
     let mut settings = database.settings().unwrap();
-    assert!(!settings.games_for_farm_adult_notifications_enabled);
+    assert!(settings.games_for_farm_adult_notifications_enabled);
     settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
     settings.source_check_intervals.games_for_farm = 42;
     database.update_settings(&settings).unwrap();
@@ -65,16 +64,16 @@ fn migration_preserves_existing_settings_and_history_and_defaults_to_off() {
     let database = Database::open(&path).unwrap();
     assert_eq!(database.settings().unwrap(), settings);
     assert_eq!(database.notifications().unwrap(), history);
-    enable(&database);
+    settings.games_for_farm_adult_notifications_enabled = false;
+    database.update_settings(&settings).unwrap();
     drop(database);
-    assert!(
-        Database::open(&path)
-            .unwrap()
-            .settings()
-            .unwrap()
-            .games_for_farm_adult_notifications_enabled
-    );
+    let database = Database::open(&path).unwrap();
+    assert_eq!(database.settings().unwrap(), settings);
+    assert_eq!(database.notifications().unwrap(), history);
+}
 
+#[test]
+fn legacy_settings_payload_that_omits_alert_preference_still_deserializes_as_off() {
     let mut old_json = serde_json::to_value(AppSettings::default()).unwrap();
     old_json
         .as_object_mut()
@@ -92,7 +91,7 @@ fn baseline_is_silent_and_reappearance_notifies_after_two_successful_misses() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("profile.db");
     let mut database = Database::open(&path).unwrap();
-    enable(&database);
+    notify_current_in_russian(&database);
     let baseline = hidden_card(100, GiveawayKind::Giveaway);
     let public = normal_card();
     let first = database
@@ -162,7 +161,7 @@ fn baseline_is_silent_and_reappearance_notifies_after_two_successful_misses() {
 #[test]
 fn settings_gate_delivery_and_reset_baseline_without_erasing_history() {
     let mut database = Database::open_in_memory().unwrap();
-    enable(&database);
+    notify_current_in_russian(&database);
     database.process_discovered_items(&[], &[SOURCE]).unwrap();
     database
         .process_discovered_items(&[hidden_card(100, GiveawayKind::Giveaway)], &[SOURCE])

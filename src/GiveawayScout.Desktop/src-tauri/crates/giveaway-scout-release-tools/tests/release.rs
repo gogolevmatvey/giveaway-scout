@@ -8,6 +8,13 @@ use giveaway_scout_release_tools::{
 use minisign::KeyPair;
 use sha2::{Digest, Sha256};
 
+fn expected_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     keys: KeyPair,
@@ -124,7 +131,7 @@ fn verifies_all_five_signatures_and_copies_the_exact_bytes_without_claiming_rele
     let key_text = fs::read_to_string(&fixture.public_path).unwrap();
     assert_eq!(
         report.updater_public_key_sha256,
-        format!("{:x}", Sha256::digest(key_text.trim().as_bytes()))
+        expected_sha256(key_text.trim().as_bytes())
     );
     let saved_report: serde_json::Value =
         serde_json::from_slice(&fs::read(fixture.output.join("verification.json")).unwrap())
@@ -150,7 +157,7 @@ fn verifies_all_five_signatures_and_copies_the_exact_bytes_without_claiming_rele
             bytes,
             fs::read(fixture.directory.path().join(&file.filename)).unwrap()
         );
-        assert_eq!(file.sha256, format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(file.sha256, expected_sha256(&bytes));
         assert!(!file.package_format_verified && !file.payload_architecture_verified);
         verify_signature(
             &fs::read_to_string(&fixture.public_path).unwrap(),
