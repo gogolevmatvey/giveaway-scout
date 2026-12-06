@@ -1,38 +1,50 @@
 # Giveaway Scout
 
-Приложение для отслеживания раздач игр и розыгрышей для Steam, Epic Games и GOG на FreeSteamKeys, Givee Club, Games for Farm и Zeros. Работает в графическом окне с системными уведомлениями или в консоли. Оба режима используют общее ядро, настройки и историю.
+**English** · [Русский](docs/ru/README.md)
 
-[Скачать для Windows](https://github.com/gogolevmatvey/giveaway-scout/releases/latest)
+Giveaway Scout tracks game giveaways and raffles for Steam, Epic Games, and GOG. It checks SteamDB, FreeSteamKeys, GamerPower, Givee Club, Games for Farm, Epic Games Store, and Zeros. The desktop app provides system notifications, and the CLI runs in your terminal. Both use the same core, settings, and history.
 
-![Главное окно Giveaway Scout: источники и история уведомлений](docs/images/giveaway-scout.png)
+[Download for Windows](https://github.com/gogolevmatvey/giveaway-scout/releases/latest)
 
-## Возможности
+![Giveaway Scout main window showing sources and notification history](docs/images/giveaway-scout.png)
 
-- Уведомления о новых раздачах игр и розыгрышах с переходом на страницу раздачи.
-- История раздач.
-- Выбор источников.
-- Выбор уведомлений для Steam, Epic Games и GOG.
-- Консольные команды для мониторинга, чтения истории, настройки и обновления приложения.
-- Русский и английский интерфейс.
-- Трей, автозапуск и запуск свёрнутым.
+## Features
 
-## Установка в Windows
+- Notifications for new giveaways and raffles, with links to their pages.
+- Giveaway history.
+- Source selection and ordering.
+- Notification filters for Steam, Epic Games, and GOG.
+- Command-line tools for monitoring, viewing history, changing settings, and updating the app.
+- English and Russian interfaces.
+- System tray support and automatic launch at Windows sign-in, with the option to start in the tray.
 
-Основная сборка — Windows x64. Скачайте установщик `*-setup.exe` из [последнего релиза](https://github.com/gogolevmatvey/giveaway-scout/releases/latest). Установщик позволяет выбрать графическое приложение, консольную версию или оба компонента; по умолчанию выбрано графическое приложение. Для установки только CLI WebView2 не требуется.
+## Installing on Windows
 
-Папка по умолчанию — `%LOCALAPPDATA%\Giveaway Scout`. Повторная установка использует ранее выбранный путь. Настройки и история сохраняются при обновлении и изменении набора компонентов.
+Windows x64 is the primary build. Download the `*-setup.exe` installer from the [latest release](https://github.com/gogolevmatvey/giveaway-scout/releases/latest). You can install the desktop app, the CLI, or both.
 
-В релизе публикуются установщик, его подпись `.sig`, описание обновления `latest.json` и контрольные суммы `SHA256SUMS.txt`.
+## Using the CLI
 
-## Статистика использования
+If you installed the CLI, open a new PowerShell window. If the desktop app is running, quit it from the system tray menu.
 
-Приложение автоматически отправляет статистику использования, чтобы оценивать количество активных пользователей. Передаются только случайный идентификатор установки и версия приложения.
+```powershell
+# Check the sources once
+giveaway-scout-cli check
 
-## Разработка в Windows
+# Monitor continuously until you press Ctrl+C
+giveaway-scout-cli watch
+```
 
-Требуются Node.js 26.14.0 LTS, pnpm 12.26.0, Rust 1.100.1, Visual Studio Build Tools с C++ и Windows SDK, а также Microsoft Edge WebView2 Runtime. Версия компилятора закреплена в `rust-toolchain.toml`. Минимальная версия Rust в Cargo-манифестах — 1.99.1.
+Run `giveaway-scout-cli --help` for the full list of commands.
 
-Из корня проекта:
+## Usage statistics
+
+The app automatically sends usage statistics to estimate the number of active users. It sends only a randomly generated installation ID and the app version.
+
+## Development on Windows
+
+You need Node.js 26.14.0 LTS, pnpm 12.26.0, Rust 1.100.1, Visual Studio Build Tools with C++ and the Windows SDK, and Microsoft Edge WebView2 Runtime. The Rust toolchain is pinned in `rust-toolchain.toml`. The Cargo manifests specify Rust 1.99.1 as the minimum version.
+
+From the repository root, run these commands.
 
 ```powershell
 cd src\GiveawayScout.Desktop
@@ -40,11 +52,11 @@ pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
 
-Интерфейс обновляется при сохранении файлов; Rust-часть пересобирается автоматически. Dev- и Release-профили данных разделены.
+The frontend reloads as you save changes, and Tauri rebuilds the Rust backend when its sources change. Development and release builds use separate data profiles.
 
-## Проверки и сборка
+## Testing and building
 
-Из каталога `src/GiveawayScout.Desktop`:
+From `src/GiveawayScout.Desktop`, run the frontend and UI checks.
 
 ```powershell
 pnpm test
@@ -53,9 +65,9 @@ pnpm test:ui:browser
 pnpm test:ui:native
 ```
 
-Для стенда нативных UI-тестов и проверки установщика требуется .NET SDK 10.0.404 LTS. Нативные UI-тесты используют отдельный профиль и контролируемые данные. Настоящие системные уведомления, автозапуск и установку обновлений проверяют отдельно.
+Native UI and installer tests require .NET SDK 10.0.404 LTS. Native UI tests use a separate profile and controlled test data. Windows notifications, launch at sign-in, and update installation are verified separately.
 
-Проверки Rust-ядра и инструментов выпуска:
+From the same directory, run the checks for the Rust core and release tools.
 
 ```powershell
 cd src-tauri
@@ -63,21 +75,21 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-Внутренняя Windows x64-сборка из корня проекта:
+To create an internal Windows x64 build, run this command from the repository root.
 
 ```powershell
 .\scripts\build-windows.ps1 -BuildLabel next
 ```
 
-EXE графического и консольного приложений и NSIS-установщик появятся в `src/GiveawayScout.Desktop/src-tauri/target-windows-x64-next/release/`. Обычная внутренняя сборка не подключает канал обновлений.
+The desktop and CLI executables are written to `src/GiveawayScout.Desktop/src-tauri/target-windows-x64-next/release/`. The `*-setup.exe` installer is in its `bundle/nsis/` subdirectory. The update channel is disabled in standard internal builds.
 
-CLI также можно собрать отдельно из исходников без frontend и Tauri:
+To build the CLI on its own with Cargo, run these commands from the repository root.
 
 ```powershell
 cd src\GiveawayScout.Desktop\src-tauri
 cargo build -p giveaway-scout-cli --release --locked
 ```
 
-## Лицензия
+## License
 
 [MIT](LICENSE).
