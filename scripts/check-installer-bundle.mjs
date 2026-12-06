@@ -32,6 +32,7 @@ export function verifyComponentInstallerScript(source) {
   const gui = section('"\\$\\(ScoutGuiComponent\\)" SEC_GUI');
   const cli = section('/o "\\$\\(ScoutCliComponent\\)" SEC_CLI');
   const preflight = section('"-EarlyChecks"');
+  const complete = section('"-Complete"');
   const page = source.indexOf('!insertmacro MUI_PAGE_COMPONENTS');
   const layout = source.search(/^!define MUI_COMPONENTSPAGE_SMALLDESC\s*$/m);
   assert(layout >= 0 && layout < page, 'Use the wide component list with descriptions below it');
@@ -87,15 +88,45 @@ export function verifyComponentInstallerScript(source) {
   assert.match(preflight, /Call ScoutValidateComponents/);
   assert.match(preflight, /Call ScoutCheckProcesses/);
   assert.match(preflight, /Call ScoutCheckProfile/);
-  assert.match(source, /__maintenance check-profile/);
-  assert.match(source, /WriteRegDWORD SHCTX "\$\{UNINSTKEY\}" "Components" \$ScoutComponents/);
+  const functionBody = name => {
+    const body = source.match(new RegExp('^Function ' + name.replaceAll('.', '\\.') + '\\r?\\n([\\s\\S]*?)^FunctionEnd', 'm'))?.[1];
+    assert(body, 'Missing installer function: ' + name);
+    return body;
+  };
+  const checkProfile = functionBody('ScoutCheckProfile');
+  const maintain = functionBody('ScoutMaintainInstallation');
+  const uninstallMaintenance = functionBody('un.ScoutMaintainInstallation');
+  const extractHelper = /^[ \t]*File\b[^\r\n]*\/oname=(?:[^"\r\n]*\\)?giveaway-scout-maintenance\.exe(?=[" \t\r\n]|$)/gm;
+  assert.equal([...maintain.matchAll(extractHelper)].length, 0, 'Reuse the extracted helper during installation maintenance');
+  assert.equal([...source.matchAll(extractHelper)].length, 2,
+    'Extract the maintenance helper once for setup and once for the separate uninstaller');
+  assert.equal([...checkProfile.matchAll(extractHelper)].length, 1, 'Extract the setup helper during profile preflight');
+  assert.equal([...uninstallMaintenance.matchAll(extractHelper)].length, 1, 'Extract the uninstaller helper independently');
+  const checkCommand = /nsExec::ExecToStack\b[^\r\n]*'"\$PLUGINSDIR\\giveaway-scout-maintenance\.exe" __maintenance check-profile'/;
+  const checkLaunch = checkProfile.search(checkCommand);
+  assert(checkLaunch >= 0, 'Run the profile check with the helper in the NSIS temporary directory');
+  assert.match(checkProfile.slice(0, checkLaunch),
+    /ClearErrors[\s\S]*?SetOverwrite try[\s\S]*?File\b[^\r\n]*giveaway-scout-maintenance\.exe[\s\S]*?SetOverwrite lastused[\s\S]*?\$\{If\} \$\{Errors\}[\s\S]*?Push "\$\(ScoutMaintenanceExtractFailed\)"[\s\S]*?Call ScoutFail/,
+    'Report helper extraction failure before launching the profile check and restore normal overwrite handling');
+  const syncCommand = /nsExec::ExecToStack\b[^\r\n]*'"\$PLUGINSDIR\\giveaway-scout-maintenance\.exe" __maintenance sync-autostart --components \$ScoutComponents --install-dir "\$INSTDIR"/;
+  assert.match(maintain, syncCommand);
+  assert.match(uninstallMaintenance, syncCommand);
+  assert.match(uninstallMaintenance, /--install-dir "\$INSTDIR" --remove'/);
+  const versionWrite = /^[ \t]*WriteRegStr SHCTX "\$\{UNINSTKEY\}" "DisplayVersion"/gm;
+  assert.equal([...source.matchAll(versionWrite)].length, 1, 'Register the installed version only once');
+  const versionRegistration = complete.search(/WriteRegStr SHCTX "\$\{UNINSTKEY\}" "DisplayVersion" "\$\{VERSION\}"/);
+  assert(versionRegistration >= 0, 'Register the version in the completion section');
+  for (const action of [/Call ScoutMaintainInstallation/, /WriteRegDWORD SHCTX "\$\{UNINSTKEY\}" "Components" \$ScoutComponents/,
+    /!insertmacro NSIS_HOOK_POSTINSTALL/]) {
+    const position = complete.search(action);
+    assert(position >= 0 && position < versionRegistration, 'Register the version after maintenance, components and post-install hooks');
+  }
+  assert(complete.indexOf('SetAutoClose true') > versionRegistration, 'Register the version before the passive installer closes');
   assert.match(source, /ReadRegDWORD \$ScoutComponents SHCTX "\$\{UNINSTKEY\}" "Components"/);
   assert.match(source, /"\/COMPONENTS="/);
   assert.match(source, /"\/WAITPID="/);
   assert.match(source, /QueryFullProcessImageNameW/);
   assert.match(source, /WaitForSingleObject\(p \$ScoutWaitHandle, i30000\)/);
-  assert.match(source, /__maintenance sync-autostart --components \$ScoutComponents --install-dir/);
-  assert.match(source, /--install-dir "\$INSTDIR" --remove/);
   assert.match(source, /Call un\.ScoutMaintainInstallation/);
   assert.doesNotMatch(source, /^\s*!insertmacro CheckIfAppIsRunning/m);
   assert.doesNotMatch(source, /System::Call ['"][^'"\r\n]*(?:RmShutdown|TerminateProcess)/);
@@ -115,7 +146,8 @@ export function verifyComponentInstallerTranslations(hooks) {
     translations.set(`${match[1]}:${match[2]}`, match[3]);
   }
   for (const key of ['ScoutGuiComponent', 'ScoutCliComponent', 'ScoutComponentsText',
-    'ScoutComponentsList', 'ScoutComponentsDescriptionInfo', 'ScoutGuiDescription', 'ScoutCliDescription']) {
+    'ScoutComponentsList', 'ScoutComponentsDescriptionInfo', 'ScoutGuiDescription', 'ScoutCliDescription',
+    'ScoutMaintenanceExtractFailed']) {
     for (const language of ['1033', '1049']) {
       assert(translations.get(`${key}:${language}`)?.trim(), `Missing ${key} translation for ${language}`);
     }

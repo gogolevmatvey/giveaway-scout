@@ -479,7 +479,6 @@ Section "-Complete"
   ; Registry information for add/remove programs
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "${PRODUCTNAME}"
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayIcon" "$\"$INSTDIR\uninstall.exe$\""
-  WriteRegStr SHCTX "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr SHCTX "${UNINSTKEY}" "Publisher" "${MANUFACTURER}"
   WriteRegStr SHCTX "${UNINSTKEY}" "InstallLocation" "$\"$INSTDIR$\""
   WriteRegStr SHCTX "${UNINSTKEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
@@ -515,6 +514,8 @@ Section "-Complete"
   !ifmacrodef NSIS_HOOK_POSTINSTALL
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif
+
+  WriteRegStr SHCTX "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
 
   ; Auto close this page for passive mode
   ${If} $PassiveMode = 1
@@ -999,10 +1000,8 @@ FunctionEnd
 !insertmacro ScoutProcessFunctions "un."
 
 Function ScoutMaintainInstallation
-  ; Extract a private helper even for GUI-only, without installing the CLI.
-  InitPluginsDir
+  ; Reuse the private helper extracted during preflight.
   SetOutPath $PLUGINSDIR
-  File /oname=giveaway-scout-maintenance.exe "${CLIBINARYSRCPATH}"
   nsExec::ExecToStack /TIMEOUT=30000 '"$PLUGINSDIR\giveaway-scout-maintenance.exe" __maintenance sync-autostart --components $ScoutComponents --install-dir "$INSTDIR"'
   Pop $0
   Pop $1
@@ -1019,7 +1018,14 @@ Function ScoutCheckProfile
   ; the installed executable paths themselves are idle. Check before file writes.
   InitPluginsDir
   SetOutPath $PLUGINSDIR
+  ClearErrors
+  SetOverwrite try
   File /oname=giveaway-scout-maintenance.exe "${CLIBINARYSRCPATH}"
+  SetOverwrite lastused
+  ${If} ${Errors}
+    Push "$(ScoutMaintenanceExtractFailed)"
+    Call ScoutFail
+  ${EndIf}
   nsExec::ExecToStack /TIMEOUT=30000 '"$PLUGINSDIR\giveaway-scout-maintenance.exe" __maintenance check-profile'
   Pop $0
   Pop $1

@@ -77,6 +77,26 @@ test('component setup keeps GUI optional, CLI opt-in, safe process checks and pr
   ]) assert.throws(()=>verifyComponentInstallerScript(mutated));
 });
 
+test('setup reuses the preflight maintenance helper and registers the version after maintenance',()=>{
+  const source=fs.readFileSync(path.join(tauri,'installer/components.nsi'),'utf8');
+  const extraction=source.match(/^[ \t]*File \/oname=giveaway-scout-maintenance\.exe[^\r\n]*/m)?.[0];
+  const versionWrite=source.match(/^[ \t]*WriteRegStr SHCTX "\$\{UNINSTKEY\}" "DisplayVersion"[^\r\n]*/m)?.[0];
+  assert(extraction && versionWrite);
+  verifyComponentInstallerScript(source);
+
+  for(const [mutated,error] of [
+    [source.replace(/^(Function ScoutMaintainInstallation)\r?$/m, '$1\n'+extraction), /Reuse the extracted helper/],
+    [source.replace('SetOverwrite try','SetOverwrite on'), /Report helper extraction failure/],
+    [source.replace('SetOverwrite lastused',''), /Report helper extraction failure/],
+    [source.replace('Push "$(ScoutMaintenanceExtractFailed)"','Push "Ignored extraction error"'), /Report helper extraction failure/],
+    [source.replace(versionWrite,'').replace(/^([ \t]*Call ScoutMaintainInstallation)\r?$/m,versionWrite+'\n$1'),
+      /Register the version after maintenance, components and post-install hooks/],
+  ]) {
+    assert.notEqual(mutated,source);
+    assert.throws(()=>verifyComponentInstallerScript(mutated),error);
+  }
+});
+
 test('component page keeps names wide and binds both hover descriptions after section declarations',()=>{
   const source=fs.readFileSync(path.join(tauri,'installer/components.nsi'),'utf8');
   const result=verifyComponentInstallerScript(source);
@@ -156,6 +176,7 @@ test('component instructions and descriptions are localized and Russian uses gui
     hooks.replace(/^LangString ScoutGuiDescription 1033 .*\r?$/m,''),
     hooks.replace(/^LangString ScoutCliDescription 1049 .*\r?$/m,''),
     hooks.replace(/^LangString ScoutComponentsDescriptionInfo 1049 .*\r?$/m,''),
+    hooks.replace(/^LangString ScoutMaintenanceExtractFailed 1049 .*\r?$/m,''),
     hooks.replace(/^LangString ScoutComponentsText 1049 .*$/m,line=>line.replace('«Далее»',String.raw`$\"Далее$\"`)),
     hooks.replace(/^(LangString ScoutComponentsText 1049 .*)«Далее»/m,'$1Далее'),
   ]) assert.throws(()=>verifyComponentInstallerTranslations(mutated));

@@ -34,6 +34,8 @@ LangString ScoutInvalidParent 1033 "The updater parent process is invalid or did
 LangString ScoutInvalidParent 1049 "Некорректный процесс обновления или приложение не завершилось за 30 секунд. Закройте Giveaway Scout и запустите установщик снова."
 LangString ScoutMaintenanceFailed 1033 "Could not reconcile console PATH and automatic startup. See the installation details."
 LangString ScoutMaintenanceFailed 1049 "Не удалось согласовать PATH консольного приложения и автозапуск. Подробности показаны в журнале установки."
+LangString ScoutMaintenanceExtractFailed 1033 "Could not extract the maintenance program to the installer's temporary directory."
+LangString ScoutMaintenanceExtractFailed 1049 "Не удалось распаковать служебную программу во временную папку установщика."
 LangString ScoutProfileCheckFailed 1033 "Could not check the application data profile."
 LangString ScoutProfileCheckFailed 1049 "Не удалось проверить профиль данных приложения."
 LangString ScoutMaintenanceStatus 1033 "Maintenance process result:"
