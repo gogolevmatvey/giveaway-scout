@@ -48,7 +48,6 @@ fn fresh_profile_source_defaults_require_a_valid_country_for_epic() {
         for source in GiveawaySource::ALL {
             let enabled = match source {
                 GiveawaySource::EpicGamesStore => expected_country.is_some(),
-                GiveawaySource::Zeros => false,
                 _ => true,
             };
             assert_eq!(settings.allows_source(source), enabled, "{source:?}");
@@ -174,6 +173,7 @@ fn source_display_order_survives_reopen_and_settings_updates_without_the_field()
     with_duplicate.push(GiveawaySource::SteamDb);
     settings.source_display_order = Some(with_duplicate);
     settings.source_check_intervals.givee_club = 47;
+    settings.zeros_enabled = false;
     database.update_settings(&settings).unwrap();
     drop(database);
 
@@ -181,6 +181,7 @@ fn source_display_order_survives_reopen_and_settings_updates_without_the_field()
     let saved = database.settings().unwrap();
     assert_eq!(saved.source_display_order, Some(order.clone()));
     assert_eq!(saved.source_check_intervals.givee_club, 47);
+    assert!(!saved.zeros_enabled);
 
     let mut legacy_json = serde_json::to_value(&saved).unwrap();
     legacy_json

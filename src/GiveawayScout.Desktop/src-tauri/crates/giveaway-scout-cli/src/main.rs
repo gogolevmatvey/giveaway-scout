@@ -21,7 +21,9 @@ use giveaway_scout_runtime::{RunMode, Runtime, RuntimeDependencies, RuntimeEvent
 use serde_json::json;
 
 macro_rules! diagnostic {
-    ($($argument:tt)*) => {{ let _ = writeln!(std::io::stderr().lock(), $($argument)*); }};
+    ($($argument:tt)*) => {{
+        let _ = output::write_diagnostic(&mut io::stderr().lock(), format_args!($($argument)*));
+    }};
 }
 
 #[derive(Debug)]

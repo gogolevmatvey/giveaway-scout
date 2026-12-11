@@ -4,7 +4,9 @@ use futures_util::{StreamExt, stream};
 use tokio::sync::Semaphore;
 use url::{Host, Url};
 
-use crate::{is_free_steam_keys_redirect, known_destination};
+use crate::{
+    is_free_steam_keys_redirect, is_gamer_power_redirect, known_destination, steam_store_app_id,
+};
 
 const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -85,15 +87,23 @@ impl<T: RedirectTransport> OriginResolver<T> {
     }
 
     pub async fn resolve(&self, original: &str) -> Result<String, OriginResolveError> {
-        if !is_free_steam_keys_redirect(original) {
+        let gamer_power = is_gamer_power_redirect(original);
+        if !gamer_power && !is_free_steam_keys_redirect(original) {
             return Err(OriginResolveError("unsupported redirect source".into()));
         }
-        tokio::time::timeout(RESOLUTION_TIMEOUT, self.resolve_inner(original))
-            .await
-            .map_err(|_| OriginResolveError("origin lookup timed out".into()))?
+        tokio::time::timeout(
+            RESOLUTION_TIMEOUT,
+            self.resolve_inner(original, gamer_power),
+        )
+        .await
+        .map_err(|_| OriginResolveError("origin lookup timed out".into()))?
     }
 
-    async fn resolve_inner(&self, original: &str) -> Result<String, OriginResolveError> {
+    async fn resolve_inner(
+        &self,
+        original: &str,
+        gamer_power: bool,
+    ) -> Result<String, OriginResolveError> {
         let _permit = self
             .permits
             .acquire()
@@ -124,6 +134,18 @@ impl<T: RedirectTransport> OriginResolver<T> {
                 return Err(OriginResolveError(
                     "unsupported redirect destination".into(),
                 ));
+            }
+            if gamer_power {
+                if steam_store_app_id(target.as_str()).is_some() {
+                    return Ok(target.into());
+                }
+                if is_gamer_power_redirect(target.as_str()) {
+                    current = target;
+                    continue;
+                }
+                // This lookup is only evidence for a Steam claim. Keep the
+                // publisher's opening link for any other destination.
+                return Ok(original.to_owned());
             }
             if let Some(identity) = known_destination(target.as_str()) {
                 return Ok(identity.url);
@@ -201,7 +223,7 @@ fn safe_destination(url: &Url) -> bool {
                 && !name.ends_with(".local")
         }
         // Never browse or promote addresses of local services from untrusted
-        // remote headers. Actual requests are restricted to FreeSteamKeys.
+        // remote headers. Actual requests stay on the original supported service.
         _ => false,
     }
 }

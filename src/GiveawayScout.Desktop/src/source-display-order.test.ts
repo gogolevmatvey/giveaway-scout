@@ -3,7 +3,7 @@ import type { GiveawaySource } from "./api";
 import { moveSource, orderedSources, saveSourceOrder, sourceOrderHasChanges } from "./source-display-order";
 
 const defaults: GiveawaySource[] = [
-  "steamDb", "freeSteamKeys", "gamerPower", "giveeClub", "gamesForFarm", "epicGamesStore", "zeros",
+  "steamDb", "freeSteamKeys", "gamerPower", "giveeClub", "gamesForFarm", "zeros", "epicGamesStore",
 ];
 
 describe("source display order", () => {

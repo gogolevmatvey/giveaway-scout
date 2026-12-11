@@ -9,7 +9,8 @@ use std::{
 };
 
 use giveaway_scout_core::{
-    OriginResolver, RedirectTransport, SourceCheckResult, is_free_steam_keys_redirect,
+    GameStore, GiveawayKind, GiveawaySource, OriginResolver, RedirectTransport, SourceCheckResult,
+    is_free_steam_keys_redirect, is_gamer_power_redirect,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Notify;
@@ -125,12 +126,26 @@ impl RedirectPipeline {
         if !result.failures.is_empty() {
             return (result, 0);
         }
+        let steam_db_enabled = result.checked_sources.contains(&GiveawaySource::GamerPower)
+            && self
+                .database
+                .lock()
+                .ok()
+                .and_then(|database| database.settings().ok())
+                .is_some_and(|settings| settings.steam_db_enabled);
         let mut seen = HashSet::new();
         let urls: Vec<_> = result
             .items
             .iter()
+            .filter(|item| {
+                is_free_steam_keys_redirect(&item.url)
+                    || (steam_db_enabled
+                        && item.source == GiveawaySource::GamerPower
+                        && item.kind == GiveawayKind::Giveaway
+                        && item.store == GameStore::Steam
+                        && is_gamer_power_redirect(&item.url))
+            })
             .map(|item| item.url.clone())
-            .filter(|url| is_free_steam_keys_redirect(url))
             .filter(|url| seen.insert(url.clone()))
             .collect();
         if urls.is_empty() {
@@ -184,7 +199,7 @@ impl RedirectPipeline {
             match database.pending_redirects(2) {
                 Ok(urls) => urls
                     .into_iter()
-                    .filter(|url| is_free_steam_keys_redirect(url))
+                    .filter(|url| is_free_steam_keys_redirect(url) || is_gamer_power_redirect(url))
                     .collect::<Vec<_>>(),
                 Err(error) => {
                     log::warn!("could not load pending origin lookups: {error}");

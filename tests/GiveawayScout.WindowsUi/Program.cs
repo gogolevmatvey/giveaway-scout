@@ -33,11 +33,12 @@ try
         or ["--folder-dialog", _, "cancel" or "select", _]
         or ["--watch-log-folder", _, "default" or "custom", _]
         or ["--source-details", _, "pointer" or "keyboard" or "enter" or "space", _]
+        or ["--history-focus", _, "click" or "wheel" or "tab", _, _]
         or ["--drag-source-order", _, _, _];
     if (!validArguments
         || !int.TryParse(args[1], out var pid) || pid <= 0)
     {
-        Console.Error.WriteLine("Usage: --self-check | --inspect-pid <PID> | --test-pid <TEST PID> | --folder-dialog <TEST PID> cancel|select <owned root> | --watch-log-folder <TEST PID> default|custom <owned root> | --drag-source-order <TEST PID> <owned root> <viewport JSON> | --source-details <TEST PID> pointer|keyboard|enter|space <owned root>");
+        Console.Error.WriteLine("Usage: --self-check | --inspect-pid <PID> | --test-pid <TEST PID> | --folder-dialog <TEST PID> cancel|select <owned root> | --watch-log-folder <TEST PID> default|custom <owned root> | --drag-source-order <TEST PID> <owned root> <viewport JSON> | --source-details <TEST PID> pointer|keyboard|enter|space <owned root> | --history-focus <TEST PID> click|wheel|tab <owned root> <viewport JSON>");
         return 2;
     }
 
@@ -63,6 +64,11 @@ try
         if (args[0] == "--source-details")
         {
             ExerciseSourceDetails(window, pid, args[2], OwnedRoot(args[3]));
+            return 0;
+        }
+        if (args[0] == "--history-focus")
+        {
+            ExerciseHistoryFocus(window, pid, args[2], OwnedRoot(args[3]), args[4]);
             return 0;
         }
         if (args[0] is "--folder-dialog" or "--watch-log-folder")
@@ -320,6 +326,59 @@ static void DragSourceOrder(Window ownedWindow, int pid, string root, string vie
         }
         finally { Mouse.Up(MouseButton.Left); }
         Console.WriteLine($"PASS: dragged in TEST PID {pid} from ({from.X},{from.Y}) to ({to.X},{to.Y}).");
+    }
+    finally { _ = OwnedWindowsApi.SetThreadDpiAwarenessContext(previousDpi); }
+}
+
+static void ExerciseHistoryFocus(Window ownedWindow, int pid, string action, string root, string viewportJson)
+{
+    RequireOwnedVmInputRun(root);
+    var window = NativeHandle(ownedWindow);
+    if (OwnedWindowsApi.GetForegroundWindow() != window)
+    {
+        ownedWindow.Focus();
+        _ = SpinWait.SpinUntil(() => OwnedWindowsApi.GetForegroundWindow() == window, 750);
+    }
+
+    void RequireForeground()
+    {
+        if (!IsOwnedVisibleHandle(window, pid) || OwnedWindowsApi.GetForegroundWindow() != window)
+            throw new InvalidOperationException("Refusing history input outside the foreground TEST window.");
+    }
+
+    RequireForeground();
+    if (action == "tab")
+    {
+        Keyboard.Type([VirtualKeyShort.TAB]);
+        return;
+    }
+
+    using var document = JsonDocument.Parse(viewportJson);
+    var viewport = document.RootElement;
+    var ratio = viewport.GetProperty("dpr").GetDouble();
+    var width = viewport.GetProperty("width").GetInt32();
+    var height = viewport.GetProperty("height").GetInt32();
+    var x = viewport.GetProperty("x").GetInt32();
+    var y = viewport.GetProperty("y").GetInt32();
+    if (!double.IsFinite(ratio) || ratio <= 0 || x < 0 || x >= width || y < 0 || y >= height)
+        throw new InvalidOperationException("The history input point is outside the measured viewport.");
+
+    var previousDpi = OwnedWindowsApi.SetThreadDpiAwarenessContext(new nint(-4));
+    if (previousDpi == 0) throw new InvalidOperationException("Could not use physical screen coordinates.");
+    try
+    {
+        var origin = new OwnedWindowsApi.Point();
+        if (!OwnedWindowsApi.GetClientRect(window, out var client) || !OwnedWindowsApi.ClientToScreen(window, ref origin)
+            || client.Left != 0 || client.Top != 0
+            || Math.Abs(client.Right - width * ratio) > 2 || Math.Abs(client.Bottom - height * ratio) > 2)
+            throw new InvalidOperationException("The history viewport does not match the owned client pixels.");
+        var point = new OwnedWindowsApi.Point { X = origin.X + (int)Math.Round(x * ratio), Y = origin.Y + (int)Math.Round(y * ratio) };
+        Mouse.MoveTo(point.X, point.Y);
+        RequireForeground();
+        if (OwnedWindowsApi.GetAncestor(OwnedWindowsApi.WindowFromPoint(point), 2) != window)
+            throw new InvalidOperationException("The history point does not hit the foreground TEST client.");
+        if (action == "click") Mouse.Click(MouseButton.Left);
+        else Mouse.Scroll(-3);
     }
     finally { _ = OwnedWindowsApi.SetThreadDpiAwarenessContext(previousDpi); }
 }

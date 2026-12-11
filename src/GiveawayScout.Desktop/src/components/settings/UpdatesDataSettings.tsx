@@ -3,6 +3,7 @@ import { HardDrive, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { UpdateSnapshot } from "../../api";
 import { formatBytes } from "../../format-bytes";
+import { releaseNotesForLanguage } from "../../update-notes";
 
 const ReleaseNotes = lazy(() => import("../ReleaseNotes"));
 
@@ -42,6 +43,9 @@ export function UpdatesDataSettings({
   const { t, i18n } = useTranslation();
   const update = updates.snapshot;
   const updatePhase = update?.phase;
+  const notes = update?.candidate
+    ? releaseNotesForLanguage(update.candidate, i18n.resolvedLanguage ?? i18n.language)
+    : "";
   return (
     <section className="settings-panel" role="tabpanel" id="settings-panel-updatesData"
       aria-labelledby="settings-tab-updatesData" hidden={hidden}>
@@ -69,9 +73,9 @@ export function UpdatesDataSettings({
           {update.lastCheckedAtUtc && !update.candidate && updatePhase === "idle" && <p role="status">{t("updatesUpToDate")}</p>}
           {update.candidate && <div className="update-candidate">
             <strong id="update-candidate-version">{t("updateAvailable", { version: update.candidate.version })}</strong>
-            {update.candidate.notes && (
+            {notes && (
               <Suspense fallback={null}>
-                <ReleaseNotes notes={update.candidate.notes} labelId="update-candidate-version" />
+                <ReleaseNotes notes={notes} labelId="update-candidate-version" />
               </Suspense>
             )}
             <button className="primary-button" type="button" aria-haspopup="dialog" disabled={updates.actionBlocked}

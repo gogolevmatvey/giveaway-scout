@@ -22,16 +22,16 @@ pub(crate) struct RunToken {
     epoch: u64,
     revision: u64,
     id: u64,
-    batch: u64,
+    pub batch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct EpicCheck {
+pub(crate) struct PreferredCheck {
     pub token: RunToken,
     pub deadline: Instant,
 }
 
-impl EpicCheck {
+impl PreferredCheck {
     pub(crate) fn shares_batch(self, token: RunToken) -> bool {
         self.token.batch == token.batch
     }
@@ -59,7 +59,7 @@ struct Entry {
 pub(crate) struct Coordinator {
     entries: Vec<Entry>,
     epic_country: Option<String>,
-    epic_check: Option<EpicCheck>,
+    preferred_checks: [Option<PreferredCheck>; 2],
     http_timeout: Duration,
     ready: bool,
     epoch: u64,
@@ -147,7 +147,7 @@ impl Coordinator {
         let mut result = Self {
             entries,
             epic_country: settings.epic_games_country.clone(),
-            epic_check: None,
+            preferred_checks: [None, None],
             http_timeout: Duration::from_secs(u64::from(settings.http_timeout_seconds)),
             ready,
             epoch: 0,
@@ -255,8 +255,12 @@ impl Coordinator {
                 id: self.next_id,
                 batch,
             };
-            if token.source == GiveawaySource::EpicGamesStore {
-                self.epic_check = Some(EpicCheck {
+            if let Some(slot) = match token.source {
+                GiveawaySource::EpicGamesStore => self.preferred_checks.get_mut(0),
+                GiveawaySource::SteamDb => self.preferred_checks.get_mut(1),
+                _ => None,
+            } {
+                *slot = Some(PreferredCheck {
                     token,
                     deadline: now + self.http_timeout,
                 });
@@ -289,8 +293,9 @@ impl Coordinator {
             .any(|entry| entry.enabled && entry.running == Some(token) && self.epoch == token.epoch)
     }
 
-    pub(crate) fn active_epic_check(&self) -> Option<EpicCheck> {
-        self.epic_check.filter(|check| self.accepts(check.token))
+    pub(crate) fn active_preferred_checks(&self) -> [Option<PreferredCheck>; 2] {
+        self.preferred_checks
+            .map(|check| check.filter(|check| self.accepts(check.token)))
     }
 
     pub(crate) fn finish(

@@ -19,6 +19,14 @@ test('one NSIS setup uses Windows language, RU/EN and English fallback without c
   assert.equal(nsis.template,undefined,'Experimental targets retain the upstream NSIS workflow');
 });
 
+test('the uninstall confirmation preserves English and uses Russian guillemets',()=>{
+  const source=fs.readFileSync(path.join(tauri,'installer/components.nsi'),'utf8');
+  const hooks=fs.readFileSync(path.join(tauri,'installer/hooks.nsh'),'utf8');
+  assert.match(source,/^!define MUI_UNCONFIRMPAGE_TEXT_TOP "\$\(ScoutUninstallConfirmText\)"\r?\n!insertmacro MUI_UNPAGE_CONFIRM\r?$/m);
+  assert.match(hooks,/^LangString ScoutUninstallConfirmText 1033 "\$\(\^NameDA\) will be uninstalled from the following folder\. Click Uninstall to start the uninstallation\."\r?$/m);
+  assert.match(hooks,/^LangString ScoutUninstallConfirmText 1049 "Программа \$\(\^NameDA\) будет удалена из вашего ПК\. Нажмите кнопку «Удалить», чтобы удалить программу\."\r?$/m);
+});
+
 test('Windows x64 uses a project-owned component template only at packaging time',()=>{
   const windows=JSON.parse(fs.readFileSync(path.join(tauri,'build-windows.conf.json'),'utf8'));
   assert.equal(windows.bundle.windows.nsis.template,'installer/components.nsi');

@@ -6,7 +6,7 @@ use giveaway_scout_core::{
 };
 
 fn items() -> Vec<GiveawayItem> {
-    // Original two-source fixture; Zeros delivery has its own opt-in regression tests.
+    // Zeros delivery is covered separately in tests/zeros.rs.
     [GiveawaySource::GiveeClub, GiveawaySource::GamesForFarm]
         .into_iter()
         .flat_map(|source| {

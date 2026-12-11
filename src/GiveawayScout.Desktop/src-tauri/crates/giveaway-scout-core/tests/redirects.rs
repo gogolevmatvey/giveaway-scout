@@ -116,6 +116,19 @@ async fn ordinary_external_destinations_are_opening_links_without_following_thei
 }
 
 #[tokio::test]
+async fn gamer_power_lookups_accept_only_the_exact_steam_product_without_following_it() {
+    let wrapper = "https://www.gamerpower.com/open/call-of-juarez-gunslinger";
+    let steam = "https://store.steampowered.com/app/204450/Call_of_Juarez_Gunslinger/";
+    for (location, expected) in [(steam, steam), ("https://example.com/claim", wrapper)] {
+        let transport =
+            ScriptedTransport::new([(wrapper.to_owned(), redirect(location))], Duration::ZERO);
+        let resolver = OriginResolver::with_transport(transport.clone());
+        assert_eq!(resolver.resolve(wrapper).await.unwrap(), expected);
+        assert_eq!(transport.calls(), [wrapper]);
+    }
+}
+
+#[tokio::test]
 async fn five_hops_are_allowed_and_a_sixth_request_is_never_issued() {
     for succeeds in [true, false] {
         let responses = (0..5).map(|index| {

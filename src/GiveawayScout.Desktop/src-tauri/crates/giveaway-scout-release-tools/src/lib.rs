@@ -20,6 +20,7 @@ pub const TARGETS: [&str; 5] = [
     "windows-x86_64",
 ];
 pub const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_NOTES_CHARS: usize = 20_000;
 type Result<T> = std::result::Result<T, String>;
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -66,6 +67,8 @@ pub struct ReleaseInput {
     pub version: String,
     pub previous_version: String,
     pub notes: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes_by_language: BTreeMap<String, String>,
     pub pub_date: String,
     pub artifacts: Vec<Artifact>,
 }
@@ -79,6 +82,8 @@ struct Platform {
 struct Manifest {
     version: String,
     notes: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    notes_by_language: BTreeMap<String, String>,
     pub_date: String,
     platforms: BTreeMap<String, Platform>,
 }
@@ -277,8 +282,16 @@ pub fn prepare(input_path: &Path, public_key_path: &Path, output: &Path) -> Resu
             "Release must be canonical semver and strictly newer than previousVersion".to_owned(),
         );
     }
-    if input.notes.chars().count() > 20_000 {
+    if input.notes.chars().count() > MAX_NOTES_CHARS {
         return Err("Release notes exceed the size limit".to_owned());
+    }
+    for (language, notes) in &input.notes_by_language {
+        if !matches!(language.as_str(), "ru" | "en") {
+            return Err(format!("Unsupported release notes language: {language}"));
+        }
+        if notes.trim().is_empty() || notes.chars().count() > MAX_NOTES_CHARS {
+            return Err(format!("Empty or oversized release notes for {language}"));
+        }
     }
     let date = OffsetDateTime::parse(&input.pub_date, &Rfc3339)
         .map_err(|_| "Invalid pubDate".to_owned())?;
@@ -311,6 +324,7 @@ pub fn prepare(input_path: &Path, public_key_path: &Path, output: &Path) -> Resu
     let mut manifest = Manifest {
         version: input.version.clone(),
         notes: input.notes,
+        notes_by_language: input.notes_by_language,
         pub_date: date.format(&Rfc3339).map_err(|error| error.to_string())?,
         platforms: BTreeMap::new(),
     };

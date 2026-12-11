@@ -2,11 +2,20 @@
 param(
     [Parameter(Mandatory)][string]$RunDirectory,
     [Parameter(Mandatory)][ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics')][string]$Suite,
-    [ValidateSet('auto', 'ru', 'en')][string]$Language = 'auto'
+    [ValidateSet('auto', 'ru', 'en')][string]$Language = 'auto',
+    [switch]$HistoryFocusOnly,
+    [switch]$NotificationTitlesOnly,
+    [switch]$UninstallConfirmation
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($HistoryFocusOnly -and $Suite -ne 'NativeUi') { throw '-HistoryFocusOnly applies only to NativeUi.' }
+if ($NotificationTitlesOnly -and $Suite -ne 'NativeUi') { throw '-NotificationTitlesOnly applies only to NativeUi.' }
+if ($HistoryFocusOnly -and $NotificationTitlesOnly) { throw 'Select only one NativeUi scenario.' }
+if ($UninstallConfirmation -and ($Suite -ne 'InstallerUi' -or $Language -eq 'auto')) {
+    throw '-UninstallConfirmation requires InstallerUi and -Language ru or en.'
+}
 
 if ($RunDirectory -notmatch '^[A-Za-z]:[\\/]') { throw 'Specify an absolute local VM run directory.' }
 $RunDirectory = (Get-Item -LiteralPath $RunDirectory -ErrorAction Stop).FullName.TrimEnd('\', '/')
@@ -167,6 +176,8 @@ try {
         $executable = Require-BundleFile 'tools/node/node.exe'
         $workDirectory = Join-Path $RunDirectory 'src/GiveawayScout.Desktop'
         $arguments = @(('"{0}"' -f $entry), '--no-build', '--prebuilt')
+        if ($HistoryFocusOnly) { $arguments += '--history-focus-only' }
+        if ($NotificationTitlesOnly) { $arguments += '--notification-titles-only' }
         $env:GIVEAWAY_SCOUT_DOTNET = $dotnet
         $env:GIVEAWAY_SCOUT_UI_REPORT = Join-Path $RunDirectory $reportDirectory
     } elseif ($Suite -eq 'PreviewDiagnostics') {
@@ -193,6 +204,7 @@ try {
             '--setup', ('"{0}"' -f $setup)
             '--language', $Language
         )
+        if ($UninstallConfirmation) { $arguments += '--uninstall-confirmation' }
     }
 
     $process = Start-Process -FilePath $executable -ArgumentList $arguments -WorkingDirectory $workDirectory `

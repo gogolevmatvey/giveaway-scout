@@ -124,6 +124,61 @@ fn epic_wins_in_both_arrival_orders_and_repeated_polls_preserve_the_link() {
 }
 
 #[test]
+fn a_revealed_deluxe_edition_unifies_gamer_power_and_givee_club_listings() {
+    let title = "Skull and Bones Deluxe Edition";
+    let edition = active_offer(
+        "641526672f1141f68b0c0d2ae293e523",
+        "skull-and-bones--deluxe-edition",
+        title,
+    );
+    let aggregate = gamer_power(
+        "120",
+        "skull-and-bones-deluxe-edition-epic-games",
+        "Skull and Bones Deluxe Edition (Epic Games) Giveaway",
+    );
+    let mut givee = givee(71);
+    givee.title = "Skull and Bones Deluxe Edition Epic Games giveaway".into();
+
+    for [first, second, third] in [
+        [&edition, &givee, &aggregate],
+        [&aggregate, &edition, &givee],
+        [&givee, &aggregate, &edition],
+    ] {
+        let mut database = Database::open_in_memory().unwrap();
+        configure(&database, "US");
+        database
+            .cache_redirect(&aggregate.url, Some(&edition.url), None)
+            .unwrap();
+        assert_eq!(discover(&mut database, first).len(), 1);
+        let id = database.notifications().unwrap()[0].id.clone();
+        assert!(database.mark_notification_read(&id).unwrap());
+        assert!(database.record_notification_delivered(&id).unwrap());
+
+        if third.source == GiveawaySource::EpicGamesStore {
+            discover(&mut database, second);
+        } else {
+            assert!(discover(&mut database, second).is_empty());
+        }
+        assert!(discover(&mut database, third).is_empty());
+        for item in [&givee, &edition, &aggregate] {
+            assert!(discover(&mut database, item).is_empty());
+        }
+
+        let records = database.notifications().unwrap();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.id, id);
+        assert_eq!(record.title, title);
+        assert_eq!(record.url, edition.url);
+        assert_eq!(record.expires_at_utc, edition.details);
+        assert_eq!(record.origin_source, Some(GiveawaySource::EpicGamesStore));
+        assert_eq!(record.detected_sources.len(), 3);
+        assert!(record.read_at_utc.is_some());
+        assert!(database.pending_notifications().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn exact_product_urls_can_confirm_an_alias_and_conflicting_links_block_the_title() {
     let mut database = Database::open_in_memory().unwrap();
     configure(&database, "US");
@@ -155,10 +210,20 @@ fn exact_product_urls_can_confirm_an_alias_and_conflicting_links_block_the_title
         )
         .unwrap();
     assert_eq!(discover(&mut database, &conflicting).len(), 1);
+    let mut conflicting_givee = givee(508);
+    conflicting_givee.title = "Strange Antiquities Epic Games giveaway".into();
+    database
+        .cache_redirect(
+            &conflicting_givee.url,
+            Some("https://store.epicgames.com/p/strange-antiquities-deluxe"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(discover(&mut database, &conflicting_givee).len(), 1);
     let mut raffle = givee(507);
     raffle.kind = GiveawayKind::Raffle;
     assert_eq!(discover(&mut database, &raffle).len(), 1);
-    assert_eq!(database.notifications().unwrap().len(), 3);
+    assert_eq!(database.notifications().unwrap().len(), 4);
 }
 
 #[test]

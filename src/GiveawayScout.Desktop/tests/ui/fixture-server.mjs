@@ -14,7 +14,7 @@ startInTray:false,keepRunningInTray:false,automaticUpdateChecks:true,languageCod
 const params = new URLSearchParams(location.search);
 const epicRegion = params.get('epicRegion');
 const defaultSettings = {...structuredClone(settings),gamesForFarmAdultNotificationsEnabled:true,gamerPowerEnabled:true,
-  steamDbEnabled:true,languageCode:null,initialSyncMode:null};
+  steamDbEnabled:true,zerosEnabled:true,languageCode:null,initialSyncMode:null};
 if(params.has('customSettings')) Object.assign(settings,{
   sourceCheckIntervals:{...settings.sourceCheckIntervals,freeSteamKeys:15,giveeClub:45},
   sourceDisplayOrder:['freeSteamKeys','gamerPower','giveeClub','gamesForFarm','epicGamesStore','zeros','steamDb'],

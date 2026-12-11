@@ -1,0 +1,320 @@
+use giveaway_scout_core::{
+    Database, GameStore, GiveawayItem, GiveawayKind, GiveawaySource, InitialSyncMode,
+    NotificationRecord, parse_givee_club,
+};
+use rusqlite::{Connection, params};
+use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+
+fn configure(database: &Database) {
+    let mut settings = database.settings().unwrap();
+    settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    settings.givee_club_enabled = true;
+    settings.gamer_power_enabled = true;
+    settings.epic_games_store_enabled = true;
+    settings.epic_games_country = Some("US".into());
+    database.update_settings(&settings).unwrap();
+}
+
+fn givee(id: u32, title: &str, store: GameStore, kind: GiveawayKind) -> GiveawayItem {
+    GiveawayItem {
+        source: GiveawaySource::GiveeClub,
+        source_id: format!("event/{id}"),
+        title: title.into(),
+        url: format!("https://givee.club/event/{id}"),
+        store,
+        kind,
+        details: None,
+    }
+}
+
+fn discover(database: &mut Database, item: &GiveawayItem) -> Vec<GiveawayItem> {
+    database
+        .process_discovered_items(std::slice::from_ref(item), &[item.source])
+        .unwrap()
+        .new_items
+}
+
+fn record_for(database: &Database, item: &GiveawayItem) -> NotificationRecord {
+    let key = item.tracking_key();
+    database
+        .notifications()
+        .unwrap()
+        .into_iter()
+        .find(|record| record.tracking_key.as_deref() == Some(key.as_str()))
+        .unwrap_or_else(|| panic!("missing history record for {key}"))
+}
+
+#[test]
+fn givee_suffixes_are_cleaned_for_discovery_history_and_pending_delivery() {
+    let mut database = Database::open_in_memory().unwrap();
+    configure(&database);
+    let items = parse_givee_club(
+        r#"
+        <a class="event-card" href="/event/1">
+          <span class="event-title">Melstorm game Steam cdkeys raffle</span>
+          <i class="event-type-icon raffle"></i>
+          <i class="event-platform-steam"></i>
+        </a>
+        <a class="event-card" href="/event/2">
+          <span class="event-title">Drunken Goddess Reflux Steam cdkeys raffle</span>
+          <i class="event-type-icon raffle"></i>
+          <i class="event-platform-steam"></i>
+        </a>
+        <a class="event-card" href="/event/3">
+          <span class="event-title">Skull and Bones Deluxe Edition Epic Games giveaway</span>
+          <i class="event-platform-epicgames"></i>
+        </a>
+        <a class="event-card" href="/event/4">
+          <span class="event-title">Call of Juarez: Gunslinger Steam giveaway</span>
+          <i class="event-platform-steam"></i>
+        </a>
+        "#,
+    )
+    .unwrap();
+    let titles = [
+        "Melstorm game",
+        "Drunken Goddess Reflux",
+        "Skull and Bones Deluxe Edition",
+        "Call of Juarez: Gunslinger",
+    ];
+    assert_eq!(items.len(), titles.len());
+
+    let outcome = database
+        .process_discovered_items(&items, &[GiveawaySource::GiveeClub])
+        .unwrap();
+    assert_eq!(outcome.new_items.len(), titles.len());
+    assert_eq!(
+        database.pending_notifications().unwrap().len(),
+        titles.len()
+    );
+    for (item, expected) in items.iter().zip(titles) {
+        let new_item = outcome
+            .new_items
+            .iter()
+            .find(|new_item| new_item.tracking_key() == item.tracking_key())
+            .unwrap();
+        assert_eq!(new_item.title, expected);
+        let record = record_for(&database, item);
+        assert_eq!(record.title, expected);
+        assert_eq!(record.store, item.store);
+        assert_eq!(record.kind, item.kind.storage_name());
+        assert_eq!(
+            database
+                .notification_for_delivery(&record.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            expected
+        );
+    }
+
+    assert!(
+        database
+            .process_discovered_items(&items, &[GiveawaySource::GiveeClub])
+            .unwrap()
+            .new_items
+            .is_empty()
+    );
+}
+
+#[test]
+fn cleanup_requires_an_eligible_suffix_and_keeps_real_title_text() {
+    let mut database = Database::open_in_memory().unwrap();
+    configure(&database);
+    use GameStore::{EpicGames, Steam};
+    use GiveawayKind::{Giveaway, Raffle};
+    for (id, title, store, kind, expected) in [
+        (
+            1,
+            "SteamWorld Dig sTeAm cDkEyS rAfFlE",
+            Steam,
+            Raffle,
+            "SteamWorld Dig",
+        ),
+        (2, "Steam Engine", Steam, Giveaway, "Steam Engine"),
+        (
+            3,
+            "Giveaway at Midnight",
+            Steam,
+            Giveaway,
+            "Giveaway at Midnight",
+        ),
+        (
+            4,
+            "Game Epic Games giveaway",
+            Steam,
+            Giveaway,
+            "Game Epic Games giveaway",
+        ),
+        (
+            5,
+            "Game Steam cdkeys raffle",
+            Steam,
+            Giveaway,
+            "Game Steam cdkeys raffle",
+        ),
+        (
+            6,
+            "Steam cdkeys raffle",
+            Steam,
+            Raffle,
+            "Steam cdkeys raffle",
+        ),
+        (
+            7,
+            "Game (Epic Games) Giveaway Edition",
+            EpicGames,
+            Giveaway,
+            "Game (Epic Games) Giveaway Edition",
+        ),
+        (
+            8,
+            "Game\tEPIC  Games Store Giveaway ",
+            EpicGames,
+            Giveaway,
+            "Game",
+        ),
+    ] {
+        let item = givee(id, title, store, kind);
+        let found = discover(&mut database, &item);
+        assert_eq!(found.len(), 1, "{title}");
+        assert_eq!(found[0].title, expected, "{title}");
+    }
+
+    let gamer_power = GiveawayItem {
+        source: GiveawaySource::GamerPower,
+        source_id: "8".into(),
+        title: "GamerPower Game (Epic Games) Giveaway".into(),
+        url: "https://www.gamerpower.com/open/sample-epic-giveaway".into(),
+        kind: Giveaway,
+        store: EpicGames,
+        details: None,
+    };
+    assert_eq!(
+        discover(&mut database, &gamer_power)[0].title,
+        "GamerPower Game"
+    );
+}
+
+#[test]
+fn migrating_a_v22_profile_updates_titles_without_recreating_notifications() {
+    const OFFICIAL_TITLE: &str = "Official Game Epic Games giveaway";
+    const OFFICIAL_URL: &str = "https://store.epicgames.com/p/official-game";
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profile.db");
+    let mut database = Database::open(&path).unwrap();
+    configure(&database);
+
+    let read = givee(
+        1,
+        "Melstorm game Steam cdkeys raffle",
+        GameStore::Steam,
+        GiveawayKind::Raffle,
+    );
+    let pending = givee(
+        2,
+        "Another Game Epic Games giveaway",
+        GameStore::EpicGames,
+        GiveawayKind::Giveaway,
+    );
+    for item in [&read, &pending] {
+        assert_eq!(discover(&mut database, item).len(), 1);
+    }
+    let read_id = record_for(&database, &read).id;
+    assert!(database.mark_notification_read(&read_id).unwrap());
+    assert!(database.record_notification_delivered(&read_id).unwrap());
+
+    let now = OffsetDateTime::now_utc();
+    let official = GiveawayItem {
+        source: GiveawaySource::EpicGamesStore,
+        source_id: format!(
+            "namespace:offer:{}",
+            (now - Duration::days(1)).unix_timestamp()
+        ),
+        title: OFFICIAL_TITLE.into(),
+        url: OFFICIAL_URL.into(),
+        kind: GiveawayKind::Giveaway,
+        store: GameStore::EpicGames,
+        details: Some((now + Duration::days(1)).format(&Rfc3339).unwrap()),
+    };
+    assert_eq!(discover(&mut database, &official)[0].title, OFFICIAL_TITLE);
+    let alias = givee(
+        3,
+        OFFICIAL_TITLE,
+        GameStore::EpicGames,
+        GiveawayKind::Giveaway,
+    );
+    database
+        .cache_redirect(&alias.url, Some(OFFICIAL_URL), None)
+        .unwrap();
+    assert!(discover(&mut database, &alias).is_empty());
+    assert!(
+        record_for(&database, &official)
+            .detected_sources
+            .contains(&GiveawaySource::GiveeClub)
+    );
+
+    let original_counts = database.counts().unwrap();
+    let mut expected_read = record_for(&database, &read);
+    expected_read.title = "Melstorm game".into();
+    let mut expected_pending = record_for(&database, &pending);
+    expected_pending.title = "Another Game".into();
+    let expected_official = record_for(&database, &official);
+    assert_eq!(expected_official.title, OFFICIAL_TITLE);
+    drop(database);
+
+    let sqlite = Connection::open(&path).unwrap();
+    for (item, record) in [(&read, &expected_read), (&pending, &expected_pending)] {
+        sqlite
+            .execute(
+                "UPDATE campaigns SET title=?1 WHERE anchor_history_id=?2",
+                params![item.title, record.id],
+            )
+            .unwrap();
+        sqlite
+            .execute(
+                "UPDATE notification_history SET title=?1 WHERE id=?2",
+                params![item.title, record.id],
+            )
+            .unwrap();
+    }
+    sqlite
+        .execute("DELETE FROM schema_migrations WHERE version=23", [])
+        .unwrap();
+    drop(sqlite);
+
+    for _ in 0..2 {
+        let database = Database::open(&path).unwrap();
+        assert_eq!(database.counts().unwrap(), original_counts);
+        for expected in [&expected_read, &expected_pending, &expected_official] {
+            assert_eq!(
+                database.notification(&expected.id).unwrap().as_ref(),
+                Some(expected)
+            );
+        }
+        assert!(
+            database
+                .notification_for_delivery(&expected_read.id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            database
+                .notification_for_delivery(&expected_pending.id)
+                .unwrap(),
+            Some(expected_pending.clone())
+        );
+    }
+
+    let sqlite = Connection::open(&path).unwrap();
+    for item in [&read, &pending, &alias] {
+        let raw_title: String = sqlite
+            .query_row(
+                "SELECT title FROM campaign_members WHERE tracking_key=?1",
+                [item.tracking_key()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_title, item.title);
+    }
+}

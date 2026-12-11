@@ -23,7 +23,7 @@ fn parses_public_period_configuration_without_using_task_games_as_rewards_or_url
     assert_eq!(items[0].source, GiveawaySource::Zeros);
     assert_eq!(items[0].title, "新的 Steam 游戏");
     assert_eq!(items[0].store, GameStore::Steam);
-    assert_eq!(items[0].url, ZEROS_FEED_URL);
+    assert_eq!(items[0].url, "https://zeros.group/free/");
     assert_eq!(items[0].tracking_key(), "Zeros:2026_1018");
 }
 
@@ -144,10 +144,12 @@ fn title_image_stock_and_deadline_changes_do_not_change_identity_or_repeat_notif
 #[test]
 fn enabling_zeros_on_existing_profile_is_silent_then_source_and_steam_filters_control_delivery() {
     let mut db = Database::open_in_memory().unwrap();
+    let mut settings = db.settings().unwrap();
+    assert!(settings.zeros_enabled);
+    settings.zeros_enabled = false;
+    db.update_settings(&settings).unwrap();
     db.process_discovered_items(&[], &[GiveawaySource::GiveeClub])
         .unwrap();
-    let mut settings = db.settings().unwrap();
-    assert!(!settings.zeros_enabled);
     assert!(
         !db.source_tracking_initialized(GiveawaySource::Zeros)
             .unwrap()
@@ -197,12 +199,52 @@ fn enabling_zeros_on_existing_profile_is_silent_then_source_and_steam_filters_co
 }
 
 #[test]
+fn saved_zeros_notifications_use_https_without_changing_history_or_delivery() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("profile.db");
+    let mut db = Database::open(&path).unwrap();
+    let mut settings = db.settings().unwrap();
+    settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    db.update_settings(&settings).unwrap();
+
+    let config = feed(vec![period("read"), period("pending")]);
+    let items = parse_zeros(&config).unwrap();
+    let mut legacy_items = items.clone();
+    for item in &mut legacy_items {
+        item.url = "http://zeros.group/free/".into();
+    }
+    db.process_discovered_items(&legacy_items, &[GiveawaySource::Zeros])
+        .unwrap();
+    let read = db.pending_notifications().unwrap().remove(0);
+    db.record_notification_delivered(&read.id).unwrap();
+    db.mark_notification_read(&read.id).unwrap();
+    let read = db.notification(&read.id).unwrap().unwrap();
+    let pending = db.pending_notifications().unwrap().remove(0);
+    drop(db);
+
+    let mut reopened = Database::open(&path).unwrap();
+    assert_eq!(read.url, ZEROS_FEED_URL);
+    assert_eq!(pending.url, ZEROS_FEED_URL);
+    assert_eq!(reopened.notification(&read.id).unwrap(), Some(read));
+    assert_eq!(reopened.pending_notifications().unwrap(), vec![pending]);
+    assert!(
+        reopened
+            .process_discovered_items(&items, &[GiveawaySource::Zeros])
+            .unwrap()
+            .new_items
+            .is_empty()
+    );
+    assert_eq!(reopened.notifications().unwrap().len(), 2);
+}
+
+#[test]
 fn v5_profile_migration_preserves_history_settings_and_read_state_with_zeros_off() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("v5.db");
     let mut db = Database::open(&path).unwrap();
     let mut settings = db.settings().unwrap();
     settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    settings.zeros_enabled = false;
     db.update_settings(&settings).unwrap();
     let mut item = parse_zeros(&feed(vec![period("old")])).unwrap().remove(0);
     item.source = GiveawaySource::GiveeClub;
@@ -247,7 +289,7 @@ impl PageFetcher for Fixture {
 #[tokio::test]
 async fn disabled_zeros_makes_no_request_and_invalid_or_rejected_data_defers_baseline() {
     let mut db = Database::open_in_memory().unwrap();
-    let fixture = Fixture(Err("one connection per IP"));
+    let fixture = Fixture(Err("Zeros rejected the connection"));
     assert!(
         check_sources(&fixture, false, false, false, false)
             .await
@@ -277,7 +319,7 @@ async fn disabled_zeros_makes_no_request_and_invalid_or_rejected_data_defers_bas
 }
 
 #[tokio::test]
-#[ignore = "live read-only check; close Zeros tabs first (one connection per IP)"]
+#[ignore = "live read-only check of the Zeros WSS feed"]
 async fn live_zeros_public_configuration_is_supported() {
     let result = check_sources(
         &HttpPageFetcher::with_policy(20, 0).unwrap(),

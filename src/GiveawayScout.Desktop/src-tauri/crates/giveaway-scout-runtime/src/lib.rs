@@ -1,5 +1,7 @@
 //! Tauri-independent scheduling, ingestion and notification delivery.
 mod coordinator;
+mod epic_region_checks;
+mod epic_regions;
 pub mod logging;
 pub mod operations;
 mod redirects;
@@ -19,8 +21,8 @@ use std::{
 use giveaway_scout_core::{
     AppSettings, Database, DeliveryReport, GameStore, GiveawayKind, HttpPageFetcher,
     MonitoringOutcome, NotificationRecord, PageFetcher, SourceCheckResult, SourceFailure,
-    SourceFailureReason, SourceStatus, apply_source_check, check_source_in_region,
-    dispatch_pending_notifications_where,
+    SourceFailureReason, SourceStatus, apply_source_check_in_batch, check_source_in_region,
+    dispatch_pending_notifications_with_settings, steam_store_app_id,
 };
 use serde::Serialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -30,7 +32,9 @@ use tokio::{
 };
 
 pub use coordinator::CheckStartResult;
-use coordinator::{Coordinator, EpicCheck, RunToken};
+use coordinator::{Coordinator, PreferredCheck, RunToken};
+use epic_region_checks::EpicRegionChecks;
+use epic_regions::EpicRegionLookup;
 pub use giveaway_scout_core::GiveawaySource;
 use operations::DataOperationGate;
 use redirects::RedirectPipeline;
@@ -68,6 +72,7 @@ pub type FetcherFactory =
 pub struct RuntimeDependencies {
     pub fetcher_factory: FetcherFactory,
     pub resolver: Arc<dyn RedirectResolver>,
+    pub(crate) epic_region_lookup: Option<Arc<dyn EpicRegionLookup>>,
     pub notification_sink: NotificationSink,
     pub observer: RuntimeObserver,
     /// Console output failures must terminate a pipe. Desktop transports keep
@@ -87,10 +92,16 @@ impl RuntimeDependencies {
                 .map_err(|error| error.to_string())
             }),
             resolver: redirects::production_resolver(),
+            epic_region_lookup: Some(epic_regions::production_epic_region_lookup()),
             notification_sink,
             observer,
             fail_on_delivery_error: false,
         }
+    }
+
+    /// Fixture profiles have deterministic transports and never use the public catalog.
+    pub fn disable_epic_region_lookup_for_fixtures(&mut self) {
+        self.epic_region_lookup = None;
     }
 }
 
@@ -132,10 +143,11 @@ struct CompletedCheck {
 
 // Holds are local to the current monitor loop. The notification remains
 // pending in SQLite, so cancellation or process exit cannot lose it.
-type EpicDeliveryWait = HashMap<String, EpicCheck>;
+type DeliveryWait = HashMap<String, PreferredCheck>;
+type PreferredChecks = [Option<PreferredCheck>; 2];
 
-fn is_waiting_for_epic(check: EpicCheck, active: Option<EpicCheck>, now: Instant) -> bool {
-    active == Some(check) && now < check.deadline
+fn is_waiting(check: PreferredCheck, active: PreferredChecks, now: Instant) -> bool {
+    active.contains(&Some(check)) && now < check.deadline
 }
 
 /// One profile owner. The application must hold its ProfileGuard until this
@@ -147,6 +159,7 @@ pub struct Runtime {
     coordinator: Mutex<Coordinator>,
     data_operation: Arc<DataOperationGate>,
     redirects: Arc<RedirectPipeline>,
+    epic_regions: Arc<EpicRegionChecks>,
     completions: mpsc::UnboundedSender<CompletedCheck>,
     completion_receiver: Mutex<Option<mpsc::UnboundedReceiver<CompletedCheck>>>,
     schedule_changed: Notify,
@@ -186,6 +199,9 @@ impl Runtime {
             dependencies.resolver.clone(),
             dependencies.observer.clone(),
         ));
+        let epic_regions = Arc::new(EpicRegionChecks::new(
+            dependencies.epic_region_lookup.clone(),
+        ));
         let (completions, completion_receiver) = mpsc::unbounded_channel();
         Ok(Arc::new(Self {
             database,
@@ -199,6 +215,7 @@ impl Runtime {
             )),
             data_operation: Arc::new(DataOperationGate::default()),
             redirects,
+            epic_regions,
             completions,
             completion_receiver: Mutex::new(Some(completion_receiver)),
             schedule_changed: Notify::new(),
@@ -282,6 +299,7 @@ impl Runtime {
             .try_acquire()
             .ok_or("data operation is already running")?;
         self.redirects.invalidate();
+        self.epic_regions.clear();
         let mut coordinator = self
             .coordinator
             .lock()
@@ -379,7 +397,7 @@ impl Runtime {
         receiver: &mut mpsc::UnboundedReceiver<CompletedCheck>,
     ) -> Result<RunReport, String> {
         let mut report = RunReport::default();
-        let mut waiting = EpicDeliveryWait::new();
+        let mut waiting = DeliveryWait::new();
         if mode == RunMode::Once && !self.stop_requested.load(Ordering::Acquire) {
             self.start_source_checks(true)?;
         }
@@ -392,7 +410,7 @@ impl Runtime {
             if mode == RunMode::Watch {
                 self.start_source_checks(false)?;
             }
-            let (running, next, active_epic) = {
+            let (running, next, active_preferred) = {
                 let coordinator = self
                     .coordinator
                     .lock()
@@ -400,13 +418,13 @@ impl Runtime {
                 (
                     coordinator.has_running(),
                     coordinator.next_deadline(),
-                    coordinator.active_epic_check(),
+                    coordinator.active_preferred_checks(),
                 )
             };
             let now = Instant::now();
             let release_due = waiting
                 .values()
-                .any(|check| !is_waiting_for_epic(*check, active_epic, now));
+                .any(|check| !is_waiting(*check, active_preferred, now));
             if mode == RunMode::Once && !running && !release_due {
                 return Ok(report);
             }
@@ -426,7 +444,10 @@ impl Runtime {
                     let Some(completed) = completed else { return Ok(report); };
                     let mut ready = vec![completed];
                     while let Ok(completed) = receiver.try_recv() { ready.push(completed); }
-                    ready.sort_by_key(|completed| coordinator::priority(completed.token.source));
+                    ready.sort_by_key(|completed| (
+                        completed.token.source != GiveawaySource::SteamDb,
+                        coordinator::priority(completed.token.source),
+                    ));
                     if !self.data_operation.is_available() {
                         for completed in ready { let _ = self.completions.send(completed); }
                         // Updates may hold the short-commit gate during their
@@ -437,14 +458,14 @@ impl Runtime {
                     // This result is already available. Prefer it to a
                     // fallback even if the data-operation gate just reopened
                     // after the wait's deadline.
-                    let ready_epic = self
+                    let ready_preferred = self
                         .coordinator
                         .lock()
                         .map_err(|_| "monitor status lock is unavailable")?
-                        .active_epic_check()
-                        .filter(|check| ready.iter().any(|completed| completed.token == check.token));
+                        .active_preferred_checks()
+                        .map(|check| check.filter(|check| ready.iter().any(|completed| completed.token == check.token)));
                     for completed in ready {
-                        if let Some(completed) = self.apply_completed_check(completed, &mut waiting, ready_epic)? {
+                        if let Some(completed) = self.apply_completed_check(completed, &mut waiting, ready_preferred)? {
                             report.completions.push(completed);
                         }
                     }
@@ -459,11 +480,11 @@ impl Runtime {
                     let (delivery, error) = self.deliver_pending(|record| {
                         record.tracking_key.as_ref().is_some_and(|key| {
                             waiting.get(key).is_some_and(|check| {
-                                !is_waiting_for_epic(*check, active_epic, now)
+                                !is_waiting(*check, active_preferred, now)
                             })
                         })
                     });
-                    waiting.retain(|_, check| is_waiting_for_epic(*check, active_epic, now));
+                    waiting.retain(|_, check| is_waiting(*check, active_preferred, now));
                     if let Some(completed) = report.completions.last_mut() {
                         completed.delivery.attempted += delivery.attempted;
                         completed.delivery.delivered += delivery.delivered;
@@ -545,6 +566,7 @@ impl Runtime {
             let fetcher = fetcher.clone();
             let sender = self.completions.clone();
             let redirects = self.redirects.clone();
+            let runtime = self.clone();
             self.spawn(async move {
                 let _slot = tokio::select! {
                     biased;
@@ -556,7 +578,9 @@ impl Runtime {
                     () = launch.cancel.notified() => {},
                     (result, unresolved_links) = async {
                         let result = fetcher.check(launch.token.source, launch.epic_country.clone()).await;
-                        redirects.prepare_source_check(result).await
+                        let (result, unresolved_links) = redirects.prepare_source_check(result).await;
+                        runtime.prepare_epic_regions(&result).await;
+                        (result, unresolved_links)
                     } => {
                         let _ = sender.send(CompletedCheck {
                             token: launch.token,
@@ -573,6 +597,45 @@ impl Runtime {
             self.schedule_changed.notify_one();
         }
         Ok(report)
+    }
+
+    async fn prepare_epic_regions(&self, result: &SourceCheckResult) {
+        if !self.epic_regions.enabled() {
+            return;
+        }
+        let (urls, timeout) = {
+            let Ok(database) = self.database.lock() else {
+                return;
+            };
+            let Ok(settings) = database.settings() else {
+                return;
+            };
+            if settings.epic_games_country.is_none() {
+                return;
+            }
+            let mut urls: Vec<_> = result
+                .items
+                .iter()
+                .filter(|item| {
+                    item.store == GameStore::EpicGames
+                        && item.kind == GiveawayKind::Giveaway
+                        && item.source != GiveawaySource::EpicGamesStore
+                })
+                .map(|item| item.url.clone())
+                .collect();
+            if let Ok(pending) = database.pending_notifications() {
+                urls.extend(
+                    pending
+                        .into_iter()
+                        .filter(|record| {
+                            record.store == GameStore::EpicGames && record.kind == "giveaway"
+                        })
+                        .map(|record| record.url),
+                );
+            }
+            (urls, settings.http_timeout_seconds)
+        };
+        self.epic_regions.prepare(urls, timeout).await;
     }
 
     fn reconcile_monitor(&self) -> Result<(), String> {
@@ -614,8 +677,8 @@ impl Runtime {
     fn apply_completed_check(
         &self,
         completed: CompletedCheck,
-        waiting: &mut EpicDeliveryWait,
-        ready_epic: Option<EpicCheck>,
+        waiting: &mut DeliveryWait,
+        ready_preferred: PreferredChecks,
     ) -> Result<Option<SourceCompletion>, String> {
         let Some(_guard) = self.data_operation.try_acquire() else {
             let _ = self.completions.send(completed);
@@ -640,8 +703,42 @@ impl Runtime {
                     return Ok(None);
                 }
                 Err(error) => Err(error.to_string()),
-                Ok(_) => apply_source_check(&mut database, completed.result)
-                    .map_err(|error| error.to_string()),
+                Ok(settings) => {
+                    let mut source_result = completed.result;
+                    let country = settings.epic_games_country.as_deref();
+                    source_result.items.retain(|item| {
+                        item.store != GameStore::EpicGames
+                            || item.kind != GiveawayKind::Giveaway
+                            || item.source == GiveawaySource::EpicGamesStore
+                            || !self.epic_regions.blocked(&item.url, country)
+                    });
+                    let product_links = source_result
+                        .items
+                        .iter()
+                        .filter(|item| {
+                            item.store == GameStore::EpicGames
+                                && item.kind == GiveawayKind::Giveaway
+                                && item.source != GiveawaySource::EpicGamesStore
+                        })
+                        .filter_map(|item| {
+                            self.epic_regions
+                                .product_url(&item.url)
+                                .map(|url| (&item.url, url))
+                        });
+                    product_links
+                        .into_iter()
+                        .try_for_each(|(original, product)| {
+                            database.cache_epic_product_link(original, &product)
+                        })
+                        .and_then(|_| {
+                            apply_source_check_in_batch(
+                                &mut database,
+                                source_result,
+                                Some(completed.token.batch),
+                            )
+                        })
+                        .map_err(|error| error.to_string())
+                }
             },
             Err(_) => Err("database lock is unavailable".to_owned()),
         };
@@ -657,17 +754,40 @@ impl Runtime {
             .as_ref()
             .map_or(0, |outcome| outcome.new_items.len() as u64);
         let now = Instant::now();
-        if let Ok(outcome) = &result
-            && matches!(
-                completed.token.source,
-                GiveawaySource::GamerPower | GiveawaySource::GiveeClub
-            )
-            && let Some(check) = coordinator.active_epic_check()
-            && check.shares_batch(completed.token)
-            && (now < check.deadline || ready_epic == Some(check))
-        {
+        if let Ok(outcome) = &result {
+            let checks = coordinator.active_preferred_checks();
             for item in &outcome.new_items {
-                if item.store == GameStore::EpicGames && item.kind == GiveawayKind::Giveaway {
+                if item.kind != GiveawayKind::Giveaway {
+                    continue;
+                }
+                let preferred = match (item.store, item.source) {
+                    (
+                        GameStore::EpicGames,
+                        GiveawaySource::GamerPower | GiveawaySource::GiveeClub,
+                    ) => Some(GiveawaySource::EpicGamesStore),
+                    (
+                        GameStore::Steam,
+                        GiveawaySource::FreeSteamKeys | GiveawaySource::GamerPower,
+                    ) if steam_store_app_id(&item.url).is_some()
+                        || self
+                            .database
+                            .lock()
+                            .ok()
+                            .and_then(|db| db.cached_redirect(&item.url).ok().flatten())
+                            .and_then(|entry| entry.url)
+                            .as_deref()
+                            .and_then(steam_store_app_id)
+                            .is_some() =>
+                    {
+                        Some(GiveawaySource::SteamDb)
+                    }
+                    _ => None,
+                };
+                if let Some(check) = checks.into_iter().flatten().find(|check| {
+                    Some(check.token.source) == preferred
+                        && check.shares_batch(completed.token)
+                        && (now < check.deadline || ready_preferred.contains(&Some(*check)))
+                }) {
                     waiting.insert(item.tracking_key(), check);
                 }
             }
@@ -680,19 +800,22 @@ impl Runtime {
             now,
         );
         self.persist_source_states(coordinator.states());
-        let active_epic = coordinator.active_epic_check();
+        let active_preferred = coordinator.active_preferred_checks();
         drop(coordinator);
         let before = waiting.len();
         waiting.retain(|_, check| {
-            active_epic == Some(*check) && (now < check.deadline || ready_epic == Some(*check))
+            active_preferred.contains(&Some(*check))
+                && (now < check.deadline || ready_preferred.contains(&Some(*check)))
         });
         let (delivery, delivery_error) = if result.is_ok() || waiting.len() < before {
             self.deliver_pending(|record| {
-                record.origin_source == Some(GiveawaySource::EpicGamesStore)
-                    || record
-                        .tracking_key
-                        .as_ref()
-                        .is_none_or(|key| !waiting.contains_key(key))
+                matches!(
+                    record.origin_source,
+                    Some(GiveawaySource::EpicGamesStore | GiveawaySource::SteamDb)
+                ) || record
+                    .tracking_key
+                    .as_ref()
+                    .is_none_or(|key| !waiting.contains_key(key))
             })
         } else {
             (DeliveryReport::default(), None)
@@ -719,12 +842,19 @@ impl Runtime {
 
     fn deliver_pending(
         &self,
-        include: impl FnMut(&NotificationRecord) -> bool,
+        mut include: impl FnMut(&NotificationRecord) -> bool,
     ) -> (DeliveryReport, Option<String>) {
         let mut delivery_error = None;
-        let delivery = match dispatch_pending_notifications_where(
+        let delivery = match dispatch_pending_notifications_with_settings(
             &self.database,
-            include,
+            |record, settings| {
+                include(record)
+                    && (record.store != GameStore::EpicGames
+                        || record.kind != "giveaway"
+                        || !self
+                            .epic_regions
+                            .blocked(&record.url, settings.epic_games_country.as_deref()))
+            },
             |record, settings| {
                 let delivered = (self.dependencies.notification_sink)(record, settings);
                 if let Err(error) = &delivered {
@@ -764,7 +894,14 @@ pub fn source_failure_description(failure: &SourceFailure) -> String {
         GiveawaySource::EpicGamesStore => "Epic Games Store",
         GiveawaySource::SteamDb => "SteamDB",
     };
-    let message = failure.message.replace('\r', "\\r").replace('\n', "\\n");
+    let mut message = String::with_capacity(failure.message.len());
+    for character in failure.message.chars() {
+        if character.is_control() {
+            message.extend(character.escape_debug());
+        } else {
+            message.push(character);
+        }
+    }
     format!("{source}: {message}")
 }
 

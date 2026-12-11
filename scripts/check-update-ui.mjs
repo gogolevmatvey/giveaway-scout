@@ -126,6 +126,15 @@ try {
   assert.equal(await evaluate(`document.querySelector('.update-notes ul li code').textContent`), 'check');
   assert.equal(await evaluate(`document.querySelectorAll('.update-notes img, .update-notes a, .update-notes script, .update-notes iframe').length`), 0);
   assert.equal(await evaluate(`window.__noteExecuted===true`), false);
+  await evaluate(`window.__smoke.update.candidate.notesByLanguage={ru:'# Русские примечания',en:'# English notes'}`);
+  await waitFor(`document.querySelector('.update-notes h1')?.textContent==='Русские примечания'`, 'localized Russian notes');
+  await evaluate(`window.__smoke.language='en'`);
+  await waitFor(`document.querySelector('.update-notes h1')?.textContent==='English notes'`, 'localized English notes after a language change');
+  await evaluate(`delete window.__smoke.update.candidate.notesByLanguage.en`);
+  await waitFor(`document.querySelector('.update-notes h1')?.textContent==='Giveaway Scout 0.2.0'`, 'legacy notes when English is missing');
+  assert.equal(await evaluate(`window.__smoke.calls.filter(call=>call.command==='check_for_updates').length`), 0);
+  await evaluate(`window.__smoke.language='ru'`);
+  await waitFor(`document.querySelector('.update-notes h1')?.textContent==='Русские примечания'`, 'localized Russian notes after restoring Russian UI');
   await evaluate(`document.querySelector('.update-candidate .primary-button').click()`);
   await waitFor(`!!document.querySelector('dialog.update-confirmation[open]')`, 'update confirmation from settings');
   assert.equal(await evaluate(`window.__smoke.calls.filter(call=>call.command==='install_update').length`), 0);
@@ -150,7 +159,7 @@ try {
   await evaluate(`window.__smoke.update.mode='notConfigured'`);
   await waitFor(`document.querySelector('.app-updates').textContent.includes('not configured')`, 'unconfigured signing message');
   assert.equal(await evaluate(`document.querySelectorAll('.app-updates button').length`), 0);
-  console.log('PASS: update banner at 950x600 and 1100x900, safe Markdown, app confirmation, cancel/confirm token, progress and data lock UI, English APT and unconfigured mode.');
+  console.log('PASS: update banner at 950x600 and 1100x900, localized Markdown and fallback, app confirmation, cancel/confirm token, progress and data lock UI, English APT and unconfigured mode.');
 } finally {
   websocket?.close();
   // A failed spawn has no PID and never emits 'exit'. Do not wait forever in

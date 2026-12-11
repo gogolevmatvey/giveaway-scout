@@ -1,6 +1,8 @@
 //! Campaign identity and aliases keep old activation UUIDs valid while history
 //! and delivery expose one card for each confirmed giveaway.
 pub(super) mod epic;
+pub(super) mod steam;
+pub(super) mod titles;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use url::Url;
@@ -9,6 +11,7 @@ use super::{StorageError, now_utc};
 use crate::{
     campaign_identity::{canonical_legacy_games_for_farm_url, identify_campaign},
     models::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource, NotificationRecord},
+    sources::ZEROS_FEED_URL,
 };
 
 pub(super) const SCHEMA: &str = r#"
@@ -161,7 +164,7 @@ pub(super) fn migrate(transaction: &Transaction<'_>) -> Result<(), StorageError>
                 "https://freeanywhere.net/{}",
                 source_id.trim_start_matches('/')
             ),
-            GiveawaySource::Zeros => "http://zeros.group/free/".to_owned(),
+            GiveawaySource::Zeros => ZEROS_FEED_URL.to_owned(),
             GiveawaySource::FreeSteamKeys
             | GiveawaySource::GamerPower
             | GiveawaySource::EpicGamesStore
@@ -240,12 +243,39 @@ pub(super) fn upsert_member(
         )
         .optional()?
         .flatten();
-    let effective_url = resolved.as_deref().unwrap_or(&item.url);
-    let identity = epic::identity(item)
+    let epic_product =
+        epic::is_listing(item) && resolved.as_deref().and_then(epic::product_slug).is_some();
+    let steam_product = item.source == GiveawaySource::GamerPower
+        && resolved
+            .as_deref()
+            .and_then(crate::steam_store_app_id)
+            .is_some();
+    let effective_url = if epic_product || steam_product {
+        // A product link corroborates a listing while its opening link stays
+        // with the aggregator until the store confirms the giveaway.
+        &item.url
+    } else {
+        resolved.as_deref().unwrap_or(&item.url)
+    };
+    let identity = steam::identity(item)
+        .or_else(|| epic::identity(item))
         .or_else(|| identify_campaign(item.source, &item.source_id, effective_url));
     let mut existing = previous.as_ref().map(|row| row.campaign_id.clone());
     let mut previous_identity = previous.as_ref().and_then(|row| row.identity.clone());
     if let Some(previous) = &previous {
+        let attached_to_steam = previous.origin.as_deref() == Some("steamDb")
+            && matches!(
+                item.source,
+                GiveawaySource::FreeSteamKeys | GiveawaySource::GamerPower
+            );
+        if attached_to_steam
+            && steam::is_listing(item)
+            && steam::listing_app(&item.url, resolved.as_deref())
+                .is_some_and(|app| crate::steam_store_app_id(&previous.canonical_url) == Some(app))
+        {
+            write_member(transaction, item, &previous.campaign_id)?;
+            return Ok((previous.campaign_id.clone(), false));
+        }
         let attached_to_epic = previous.origin.as_deref() == Some("epicGamesStore")
             && item.source != GiveawaySource::EpicGamesStore;
         if attached_to_epic
@@ -276,25 +306,12 @@ pub(super) fn upsert_member(
                     && !previous.starts_with("local:")
                     && previous != &next.key
             });
-        if attached_to_epic || retargeted {
+        if attached_to_epic || attached_to_steam || retargeted {
             // A publisher may edit an old post to point at another campaign. This
             // is evidence of reassignment, never evidence that two confirmed IDs
             // are equal. Keep historical attribution/activation UUIDs on the old
             // campaign and move only the current source membership.
-            let archived_source_id =
-                format!("archived:{}:{}", item.source_id, previous.campaign_id);
-            let archived_tracking =
-                format!("{}:{}", item.source.tracking_prefix(), archived_source_id);
-            transaction.execute(
-            "INSERT OR IGNORE INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store)
-             SELECT ?1,m.campaign_id,m.source,?2,c.url,m.title,m.kind,m.store
-             FROM campaign_members m JOIN campaigns c ON c.id=m.campaign_id WHERE m.tracking_key=?3",
-            params![archived_tracking,archived_source_id,tracking],
-        )?;
-            transaction.execute(
-                "DELETE FROM campaign_members WHERE tracking_key=?1",
-                [&tracking],
-            )?;
+            archive_member(transaction, item, &previous.campaign_id)?;
             existing = None;
             previous_identity = None;
         }
@@ -366,7 +383,8 @@ pub(super) fn upsert_member(
         || (origin_source.is_none() && item.source != GiveawaySource::FreeSteamKeys);
     // Only the two store-verified connectors place a UTC deadline in details.
     let expires_at = match item.source {
-        GiveawaySource::EpicGamesStore | GiveawaySource::SteamDb => item.details.as_deref(),
+        GiveawaySource::EpicGamesStore => item.details.as_deref(),
+        GiveawaySource::SteamDb if identity.is_some() => item.details.as_deref(),
         _ => None,
     };
     transaction.execute(
@@ -386,7 +404,7 @@ pub(super) fn upsert_member(
             origin_source.map(GiveawaySource::storage_name),
             origin_name,
             direct,
-            epic::notification_title(item.source, item.kind, item.store, &item.title),
+            titles::display_title(item),
             item.kind.storage_name(),
             item.store.storage_name(),
             campaign_id,
@@ -396,6 +414,26 @@ pub(super) fn upsert_member(
     )?;
     synchronize(transaction, &campaign_id)?;
     Ok((campaign_id, newly_created))
+}
+
+fn archive_member(
+    transaction: &Transaction<'_>,
+    item: &GiveawayItem,
+    previous_campaign: &str,
+) -> Result<(String, String), StorageError> {
+    let archived_source_id = format!("archived:{}:{previous_campaign}", item.source_id);
+    let archived_tracking = format!("{}:{archived_source_id}", item.source.tracking_prefix());
+    transaction.execute(
+        "INSERT OR IGNORE INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store)
+         SELECT ?1,m.campaign_id,m.source,?2,c.url,m.title,m.kind,m.store
+         FROM campaign_members m JOIN campaigns c ON c.id=m.campaign_id WHERE m.tracking_key=?3",
+        params![archived_tracking, archived_source_id, item.tracking_key()],
+    )?;
+    transaction.execute(
+        "DELETE FROM campaign_members WHERE tracking_key=?1",
+        [item.tracking_key()],
+    )?;
+    Ok((archived_tracking, archived_source_id))
 }
 
 fn write_member(
@@ -464,8 +502,10 @@ pub(super) fn enrich(
     mut record: NotificationRecord,
 ) -> Result<NotificationRecord, StorageError> {
     // Historical records and pending toasts can outlive a campaign's last
-    // appearance in the feed. Keep their original IDs and open the new host.
-    if let Ok(url) = Url::parse(&record.url)
+    // appearance in the feed. Keep their original IDs and open the current URL.
+    if record.url == "http://zeros.group/free/" {
+        record.url = ZEROS_FEED_URL.to_owned();
+    } else if let Ok(url) = Url::parse(&record.url)
         && let Some(url) = canonical_legacy_games_for_farm_url(&url)
     {
         record.url = url.into();
@@ -549,8 +589,34 @@ impl super::Database {
         )?;
         Ok(())
     }
+
+    /// Record a freshly verified Epic product link for reconciliation. This
+    /// also replaces old wrapper self-mappings made by the redirect resolver.
+    pub fn cache_epic_product_link(
+        &self,
+        original_url: &str,
+        product_url: &str,
+    ) -> Result<(), StorageError> {
+        if original_url == product_url || epic::product_slug(product_url).is_none() {
+            return Ok(());
+        }
+        self.connection.execute(
+            "INSERT INTO redirect_cache(original_url,resolved_url,retry_after_utc,updated_at_utc)
+             VALUES(?1,?2,NULL,?3) ON CONFLICT(original_url) DO UPDATE SET
+               resolved_url=excluded.resolved_url,retry_after_utc=NULL,
+               updated_at_utc=excluded.updated_at_utc
+             WHERE redirect_cache.resolved_url IS NOT excluded.resolved_url",
+            params![original_url, product_url, now_utc()?],
+        )?;
+        Ok(())
+    }
     pub fn pending_redirects(&self, limit: usize) -> Result<Vec<String>, StorageError> {
-        let mut statement=self.connection.prepare("SELECT DISTINCT m.url FROM campaign_members m LEFT JOIN redirect_cache r ON r.original_url=m.url WHERE m.source='freeSteamKeys' AND m.url LIKE '%freesteamkeys.com/open/%' AND r.resolved_url IS NULL AND (r.retry_after_utc IS NULL OR r.retry_after_utc<=?1) ORDER BY m.rowid DESC LIMIT ?2")?;
+        let mut statement=self.connection.prepare("SELECT DISTINCT m.url FROM campaign_members m LEFT JOIN redirect_cache r ON r.original_url=m.url
+            WHERE ((m.source='freeSteamKeys' AND m.url LIKE '%freesteamkeys.com/open/%')
+                OR (m.source='gamerPower' AND m.store='steam' AND m.kind='giveaway' AND m.url LIKE '%gamerpower.com/open/%'
+                    AND EXISTS(SELECT 1 FROM settings WHERE id=1 AND steam_db_enabled AND gamer_power_enabled)))
+              AND r.resolved_url IS NULL AND (r.retry_after_utc IS NULL OR r.retry_after_utc<=?1)
+            ORDER BY m.rowid DESC LIMIT ?2")?;
         Ok(statement
             .query_map(
                 params![now_utc()?, i64::try_from(limit).unwrap_or(i64::MAX)],
@@ -563,6 +629,8 @@ impl super::Database {
         original_url: &str,
         resolved_url: &str,
     ) -> Result<(), StorageError> {
+        let steam_db_enabled = self.settings()?.steam_db_enabled;
+        let observed_at = now_utc()?;
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -585,22 +653,23 @@ impl super::Database {
         };
         for (source, source_id, title, kind, store) in members {
             if let Some(source) = parse_source(&source) {
-                upsert_member(
-                    &transaction,
-                    &GiveawayItem {
-                        source,
-                        source_id,
-                        title,
-                        url: original_url.to_owned(),
-                        kind: if kind == "raffle" {
-                            GiveawayKind::Raffle
-                        } else {
-                            GiveawayKind::Giveaway
-                        },
-                        store: GameStore::from_storage_name(&store),
-                        details: None,
+                let item = GiveawayItem {
+                    source,
+                    source_id,
+                    title,
+                    url: original_url.to_owned(),
+                    kind: if kind == "raffle" {
+                        GiveawayKind::Raffle
+                    } else {
+                        GiveawayKind::Giveaway
                     },
-                )?;
+                    store: GameStore::from_storage_name(&store),
+                    details: None,
+                };
+                upsert_member(&transaction, &item)?;
+                if steam_db_enabled && steam::is_listing(&item) {
+                    steam::reconcile_listing(&transaction, &item.tracking_key(), &observed_at)?;
+                }
             }
         }
         transaction.commit()?;

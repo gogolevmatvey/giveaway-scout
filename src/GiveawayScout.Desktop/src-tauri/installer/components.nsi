@@ -286,6 +286,7 @@ Function un.ConfirmLeave
   SendMessage $DeleteAppDataCheckbox ${BM_GETCHECK} 0 0 $DeleteAppDataCheckboxState
 FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "$(ScoutUninstallConfirmText)"
 !insertmacro MUI_UNPAGE_CONFIRM
 
 ; 2. Uninstalling Page

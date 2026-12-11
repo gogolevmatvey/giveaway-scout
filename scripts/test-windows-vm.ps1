@@ -5,13 +5,22 @@ param(
     [ValidateSet('auto', 'ru', 'en')][string]$Language = 'auto',
     [PSCredential]$Credential,
     [ValidateRange(1, 120)][int]$TimeoutMinutes = 30,
-    [switch]$SaveCredential
+    [switch]$SaveCredential,
+    [switch]$HistoryFocusOnly,
+    [switch]$NotificationTitlesOnly,
+    [switch]$UninstallConfirmation
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 if ($env:OS -ne 'Windows_NT') { throw 'Run this script from Windows on the Hyper-V host.' }
+if ($HistoryFocusOnly -and $Suite -ne 'NativeUi') { throw '-HistoryFocusOnly applies only to NativeUi.' }
+if ($NotificationTitlesOnly -and $Suite -ne 'NativeUi') { throw '-NotificationTitlesOnly applies only to NativeUi.' }
+if ($HistoryFocusOnly -and $NotificationTitlesOnly) { throw 'Select only one NativeUi scenario.' }
+if ($UninstallConfirmation -and ($Suite -ne 'InstallerUi' -or $Language -eq 'auto')) {
+    throw '-UninstallConfirmation requires InstallerUi, an extracted uninstaller EXE in -Setup, and -Language ru or en.'
+}
 if ($Suite -eq 'InstallerUi') {
     if (-not $Setup) { throw 'InstallerUi requires -Setup <path to setup.exe>.' }
     $setupFile = Get-Item -LiteralPath $Setup
@@ -116,8 +125,8 @@ try {
     $bundleHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
     Copy-Item -LiteralPath $archive -Destination $guestDirectory -ToSession $session
 
-    Invoke-Command -Session $session -ArgumentList $guestDirectory, $bundleHash, $taskName, $Suite, $Language, $TimeoutMinutes -ScriptBlock {
-        param($Directory, $ExpectedHash, $TaskName, $Suite, $Language, $TimeoutMinutes)
+    Invoke-Command -Session $session -ArgumentList $guestDirectory, $bundleHash, $taskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly.IsPresent, $NotificationTitlesOnly.IsPresent, $UninstallConfirmation.IsPresent -ScriptBlock {
+        param($Directory, $ExpectedHash, $TaskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly, $NotificationTitlesOnly, $UninstallConfirmation)
         $ErrorActionPreference = 'Stop'
         $archive = Join-Path $Directory 'bundle.tar'
         if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $ExpectedHash) {
@@ -129,6 +138,9 @@ try {
         $runner = Join-Path $Directory 'run-windows-vm-test-guest.ps1'
         $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -RunDirectory "{1}" -Suite {2} -Language {3}' -f $runner, $Directory, $Suite, $Language
+        if ($HistoryFocusOnly) { $arguments += ' -HistoryFocusOnly' }
+        if ($NotificationTitlesOnly) { $arguments += ' -NotificationTitlesOnly' }
+        if ($UninstallConfirmation) { $arguments += ' -UninstallConfirmation' }
         $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $Directory
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
         $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
@@ -252,5 +264,11 @@ $proof = switch ($Suite) {
 }
 if (-not (Test-Path -LiteralPath (Join-Path $runDirectory $proof) -PathType Leaf)) {
     throw "The guest reported success but '$proof' was missing from the collected artifacts."
+}
+if ($HistoryFocusOnly -and -not (Test-Path -LiteralPath (Join-Path $runDirectory 'reports\native\history-focus\result.json') -PathType Leaf)) {
+    throw 'The guest reported success without the history focus measurements.'
+}
+if ($NotificationTitlesOnly -and -not (Test-Path -LiteralPath (Join-Path $runDirectory 'reports\native\notification-titles\result.json') -PathType Leaf)) {
+    throw 'The guest reported success without the notification title measurements.'
 }
 Write-Host "PASS: $Suite in $vmName. Results: $runDirectory"

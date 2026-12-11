@@ -7,14 +7,15 @@ pub mod sources;
 pub mod storage;
 
 pub use campaign_identity::{
-    CampaignIdentity, identify_campaign, is_free_steam_keys_redirect, known_destination,
+    CampaignIdentity, identify_campaign, is_free_steam_keys_redirect, is_gamer_power_redirect,
+    known_destination, steam_store_app_id,
 };
 
 use serde::Serialize;
 
 pub use delivery::{
     DeliveryError, DeliveryReport, dispatch_pending_notifications,
-    dispatch_pending_notifications_where,
+    dispatch_pending_notifications_where, dispatch_pending_notifications_with_settings,
 };
 
 pub use models::{
@@ -24,8 +25,8 @@ pub use models::{
 };
 pub use monitoring::{
     HttpPageFetcher, MonitoringOutcome, PageFetchError, PageFetcher, SourceCheckResult,
-    SourceFailure, SourceFailureReason, apply_source_check, check_source, check_source_in_region,
-    check_sources,
+    SourceFailure, SourceFailureReason, apply_source_check, apply_source_check_in_batch,
+    check_source, check_source_in_region, check_sources,
 };
 pub use redirects::{
     HttpRedirectTransport, OriginResolveError, OriginResolver, RedirectResponse, RedirectTransport,

@@ -37,6 +37,7 @@ pub(crate) fn dependencies(
         });
         dependencies.resolver =
             giveaway_scout_runtime::resolver_from_transport(UiRedirectTransport);
+        dependencies.disable_epic_region_lookup_for_fixtures();
     }
     dependencies
 }

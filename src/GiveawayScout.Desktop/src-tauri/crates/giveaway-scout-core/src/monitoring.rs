@@ -3,11 +3,12 @@ use std::{cell::RefCell, error::Error as _, future::Future, io, time::Duration};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::OffsetDateTime;
+use url::Url;
 
 tokio::task_local! {
     /// Each send future owns its redirect state, even when a shared client is
     /// polled concurrently or several requests run inside the same Tokio task.
-    static REDIRECT_STATE: (bool, RefCell<Option<url::Url>>);
+    static REDIRECT_STATE: (bool, RefCell<Option<Url>>);
 }
 
 use crate::{
@@ -22,6 +23,9 @@ use crate::{
     },
 };
 
+const MAX_FEED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FEED_REDIRECTS: usize = 10;
+
 #[derive(Debug, Error)]
 pub enum PageFetchError {
     #[error("{0}")]
@@ -34,7 +38,9 @@ pub enum PageFetchError {
     Connection(String),
     #[error("HTTP {status}: {message}")]
     Http { status: u16, message: String },
-    #[error("Zeros permits only one connection per IP; close the site's tab and retry")]
+    #[error("{url}: response exceeds the {limit}-byte feed size limit")]
+    ResponseTooLarge { url: Url, limit: usize },
+    #[error("Zeros rejected the connection; retry later")]
     ZerosConnectionLimit,
 }
 
@@ -60,6 +66,7 @@ impl HttpPageFetcher {
             client: reqwest::Client::builder()
                 .connect_timeout(timeout.min(Duration::from_secs(10)))
                 .timeout(timeout)
+                .https_only(true)
                 .redirect(tracked_redirect_policy())
                 .user_agent(concat!("GiveawayScout/", env!("CARGO_PKG_VERSION")))
                 .build()?,
@@ -72,7 +79,7 @@ impl HttpPageFetcher {
 impl PageFetcher for HttpPageFetcher {
     async fn get_text(&self, url: &str) -> Result<String, PageFetchError> {
         if url == ZEROS_FEED_URL {
-            // No immediate retry: Zeros permits only one connection per public IP.
+            // Leave retry timing to the next scheduled check for Zeros.
             return fetch_zeros(self.timeout).await;
         }
         if url == GAMER_POWER_FEED_URL {
@@ -134,19 +141,16 @@ impl HttpPageFetcher {
                     if is_empty_free_steam_keys_response(url, status) {
                         return Ok("[]".to_owned());
                     }
-                    // Reading the body can fail after a redirect. Preserve the
-                    // response URL rather than reporting the original feed URL.
-                    let response_url = response.url().clone();
-                    match response.text().await {
+                    match read_http_text(response, MAX_FEED_RESPONSE_BYTES).await {
                         Ok(text) => return Ok(text),
-                        Err(error) if attempt < self.retry_count => {
+                        Err(PageFetchError::Request(error)) if attempt < self.retry_count => {
                             log::debug!(
                                 "HTTP response body failed on attempt {} for {url}: {error}",
                                 attempt + 1
                             );
                             wait_before_retry(attempt).await;
                         }
-                        Err(error) => return Err(error.with_url(response_url).into()),
+                        Err(error) => return Err(error),
                     }
                 }
                 Err(error) if should_retry_error(&error) && attempt < self.retry_count => {
@@ -166,20 +170,77 @@ impl HttpPageFetcher {
     }
 }
 
+async fn read_http_text(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<String, PageFetchError> {
+    let response_url = response.url().clone();
+    let too_large = || PageFetchError::ResponseTooLarge {
+        url: response_url.clone(),
+        limit,
+    };
+    let declared_size = response.content_length().or_else(|| {
+        response
+            .headers()
+            .get(http::header::CONTENT_LENGTH)?
+            .to_str()
+            .ok()?
+            .parse::<u64>()
+            .ok()
+    });
+    if declared_size.is_some_and(|size| size > limit as u64) {
+        return Err(too_large());
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| error.with_url(response_url.clone()))?
+    {
+        if chunk.len() > limit - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    // Keep reqwest's Content-Type and BOM decoding for the bounded body.
+    let mut bounded = http::Response::new(body);
+    if let Some(content_type) = response.headers().get(http::header::CONTENT_TYPE) {
+        bounded
+            .headers_mut()
+            .insert(http::header::CONTENT_TYPE, content_type.clone());
+    }
+    reqwest::Response::from(bounded)
+        .text()
+        .await
+        .map_err(|error| error.with_url(response_url).into())
+}
+
 fn tracked_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        // The default policy still decides whether to follow or reject the
-        // redirect. Rejected redirects retain reqwest's own error URL above.
-        let follow = REDIRECT_STATE.try_with(|(follow, target)| {
-            *target.borrow_mut() = Some(attempt.url().clone());
-            *follow
-        });
-        if follow == Ok(false) {
-            attempt.stop()
-        } else {
-            reqwest::redirect::Policy::default().redirect(attempt)
+        let Ok(follow) = REDIRECT_STATE.try_with(|(follow, _)| *follow) else {
+            return attempt.error("missing feed redirect policy");
+        };
+        if !follow {
+            return attempt.stop();
         }
+        if !attempt
+            .previous()
+            .first()
+            .is_some_and(|initial| same_origin_redirect(initial, attempt.url()))
+        {
+            return attempt.error("feed redirect changes origin or contains credentials");
+        }
+        if attempt.previous().len() <= MAX_FEED_REDIRECTS {
+            REDIRECT_STATE.with(|(_, target)| *target.borrow_mut() = Some(attempt.url().clone()));
+        }
+        reqwest::redirect::Policy::limited(MAX_FEED_REDIRECTS).redirect(attempt)
     })
+}
+
+fn same_origin_redirect(initial: &Url, next: &Url) -> bool {
+    next.username().is_empty() && next.password().is_none() && next.origin() == initial.origin()
 }
 
 fn should_retry_status(status: reqwest::StatusCode) -> bool {
@@ -244,6 +305,7 @@ impl SourceFailure {
             PageFetchError::Timeout(_) => SourceFailureReason::Timeout,
             PageFetchError::Connection(_) => SourceFailureReason::Connection,
             PageFetchError::Http { status, .. } => SourceFailureReason::Http { status: *status },
+            PageFetchError::ResponseTooLarge { .. } => SourceFailureReason::InvalidFeed,
             PageFetchError::ZerosConnectionLimit => SourceFailureReason::ZerosConnectionLimit,
             PageFetchError::Request(error) if error.is_timeout() => SourceFailureReason::Timeout,
             PageFetchError::Request(error) if error.status().is_some() => {
@@ -451,6 +513,14 @@ pub fn apply_source_check(
     database: &mut Database,
     source_result: SourceCheckResult,
 ) -> Result<MonitoringOutcome, StorageError> {
+    apply_source_check_in_batch(database, source_result, None)
+}
+
+pub fn apply_source_check_in_batch(
+    database: &mut Database,
+    source_result: SourceCheckResult,
+    batch: Option<u64>,
+) -> Result<MonitoringOutcome, StorageError> {
     if source_result.checked_sources.is_empty() {
         return Ok(MonitoringOutcome::default());
     }
@@ -476,7 +546,11 @@ pub fn apply_source_check(
                 .any(|failure| failure.source == *source)
         })
         .collect();
-    let discovery = database.process_discovered_items(&source_result.items, &successful_sources)?;
+    let discovery = database.process_discovered_items_in_batch(
+        &source_result.items,
+        &successful_sources,
+        batch,
+    )?;
     Ok(MonitoringOutcome {
         check_performed: true,
         is_initial_synchronization: discovery.is_initial_synchronization,
@@ -497,8 +571,8 @@ mod tests {
     };
 
     use super::{
-        HttpPageFetcher, is_empty_free_steam_keys_response, should_retry_status,
-        tracked_redirect_policy,
+        HttpPageFetcher, MAX_FEED_RESPONSE_BYTES, is_empty_free_steam_keys_response,
+        read_http_text, same_origin_redirect, should_retry_status, tracked_redirect_policy,
     };
     use crate::{
         FREE_STEAM_KEYS_FEED_URL, GIVEE_CLUB_FEED_URL, GiveawaySource, PageFetchError,
@@ -574,6 +648,91 @@ mod tests {
         assert!(!is_empty_free_steam_keys_response(
             GIVEE_CLUB_FEED_URL,
             reqwest::StatusCode::NO_CONTENT
+        ));
+    }
+
+    #[test]
+    fn feed_redirects_stay_on_the_initial_origin_without_credentials() {
+        let initial = url::Url::parse("https://feed.example/initial").unwrap();
+        assert!(same_origin_redirect(
+            &initial,
+            &initial.join("/current").unwrap()
+        ));
+        for destination in [
+            "http://feed.example/current",
+            "https://other.example/current",
+            "https://feed.example:8443/current",
+            "https://reader@feed.example/current",
+        ] {
+            let destination = url::Url::parse(destination).unwrap();
+            assert!(!same_origin_redirect(&initial, &destination));
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_body_accepts_the_limit_and_preserves_reqwest_text_decoding() {
+        let response = http::Response::builder()
+            .header(
+                http::header::CONTENT_TYPE,
+                "text/plain; charset=windows-1252",
+            )
+            .body(b"caf\xe9".to_vec())
+            .unwrap();
+        let text = read_http_text(reqwest::Response::from(response), 4)
+            .await
+            .unwrap();
+        assert_eq!(text, "café");
+
+        let response = http::Response::new(vec![0xff, 0xfe, b'A', 0]);
+        let text = read_http_text(reqwest::Response::from(response), 4)
+            .await
+            .unwrap();
+        assert_eq!(text, "A");
+    }
+
+    #[tokio::test]
+    async fn oversized_declared_body_is_a_feed_error_without_retries() {
+        let (url, server) = local_server(|listener| {
+            write!(
+                accept_request(&listener),
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_FEED_RESPONSE_BYTES + 1
+            )
+            .unwrap();
+        });
+        let mut fetcher = local_fetcher(Duration::from_secs(2));
+        fetcher.retry_count = 1;
+        let error = fetcher.get_http_text(&url).await.unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(
+            &error,
+            PageFetchError::ResponseTooLarge { url: response_url, limit }
+                if response_url.as_str() == url && *limit == MAX_FEED_RESPONSE_BYTES
+        ));
+        let failure = SourceFailure::from_fetch(GiveawaySource::GiveeClub, error);
+        assert_eq!(failure.reason, SourceFailureReason::InvalidFeed);
+    }
+
+    #[tokio::test]
+    async fn streaming_body_is_limited_without_a_content_length() {
+        let (url, server) = local_server(|listener| {
+            accept_request(&listener)
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n")
+                .unwrap();
+        });
+        let response = local_fetcher(Duration::from_secs(2))
+            .client
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.content_length(), None);
+        let error = read_http_text(response, 5).await.unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(
+            error,
+            PageFetchError::ResponseTooLarge { url: response_url, limit: 5 }
+                if response_url.as_str() == url
         ));
     }
 
@@ -798,40 +957,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redirected_connection_refusal_reports_the_target_instead_of_the_initial_url() {
-        let refused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let target = format!(
-            "http://{}/refused-target",
-            refused_listener.local_addr().unwrap()
-        );
-        let redirect_target = target.clone();
+    async fn cross_origin_redirect_fails_with_the_last_requested_url() {
+        let other_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_origin = other_listener.local_addr().unwrap();
         let (url, server) = local_server(move |listener| {
             write!(
                 accept_request(&listener),
-                "HTTP/1.1 302 Found\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: http://{other_origin}/current\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             )
             .unwrap();
         });
-        // Keep the refused port reserved until the redirect server has a
-        // different port, then close it before starting the actual request.
-        drop(refused_listener);
-        let error = local_fetcher(Duration::from_secs(10))
+        let error = local_fetcher(Duration::from_secs(2))
             .get_http_text(&url)
             .await
             .unwrap_err();
         server.join().unwrap();
         let PageFetchError::Request(request_error) = &error else {
-            panic!("expected real HTTP request error");
+            panic!("expected reqwest redirect policy error");
         };
-        let cause = last_cause(request_error);
+        assert!(request_error.is_redirect());
         let failure = SourceFailure::from_fetch(GiveawaySource::GamesForFarm, error);
-        assert_eq!(failure.reason, SourceFailureReason::Connection);
-        assert!(
-            failure.message.starts_with(&format!("{target}:")),
-            "{failure:?}"
-        );
-        assert!(failure.message.contains(&cause));
-        assert!(!failure.message.contains(&url));
+        assert!(failure.message.starts_with(&format!("{url}:")));
+        assert!(failure.message.contains("feed redirect changes origin"));
     }
 
     #[tokio::test]

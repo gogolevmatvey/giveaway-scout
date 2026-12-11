@@ -148,7 +148,7 @@ try {
   assert.equal(await evaluate(`window.__uiTest.calls.filter(call=>call.command==='update_settings').at(-1).args.settings.verboseLogging`),true);
   assert.equal(await evaluate(`document.querySelectorAll('.logging-status').length`),0);
   const labels = await evaluate(`Array.from(document.querySelectorAll('.source-row div > span')).map(node=>node.textContent)`);
-  assert.deepEqual(labels,['Steam','Steam · Epic Games · GOG','Steam','Steam · HTTP · one connection per IP']);
+  assert.deepEqual(labels,['Steam','Steam · Epic Games · GOG','Steam','Steam']);
   await checkCalls();
   console.log('PASS: logging defaults/validation, folder cancel/select/default/discard, actual folder Open, persistence/restart notice, fallback/disabled file logging, immediate detailed logging and source labels. RU/EN at 760x600 and 960x600. Renderer with fake Tauri only; no native dialog, file writes or production data.');
 

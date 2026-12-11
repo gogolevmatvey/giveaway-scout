@@ -5,8 +5,8 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 
-// This harness owns only the setup process that it starts. It never invokes the
-// Install button, changes Windows language/DPI, or closes another application.
+// This harness owns only the installer process it starts. It never invokes
+// Install or Uninstall, changes Windows language/DPI, or closes another application.
 if (!OperatingSystem.IsWindows()) return 2;
 Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); // Per-monitor V2, this process only.
 try
@@ -20,9 +20,11 @@ try
         Console.WriteLine("PASS: GDI text/layout measurements at 96/144/192 DPI. No setup was launched; these are not real DPI UI tests.");
         return 0;
     }
-    var result = new Probe(options).Run();
+    var probe = new Probe(options);
+    var result = options.UninstallConfirmation ? probe.RunUninstallConfirmation() : probe.Run();
     Probe.WriteJson(Path.Combine(options.Output, "acceptance.json"), result);
-    Console.WriteLine($"PASS: component page {result.Language}, real window DPI {result.ActualDpi}. No installation was started.");
+    var page = options.UninstallConfirmation ? "uninstall confirmation" : "component page";
+    Console.WriteLine($"PASS: {page} {result.Language}, real window DPI {result.ActualDpi}.");
     return 0;
 }
 catch (Exception error)
@@ -31,17 +33,19 @@ catch (Exception error)
     return error is ArgumentException ? 2 : 1;
 }
 
-record Options(string Workspace, string Setup, string Output, string Language, bool MeasureOnly)
+record Options(string Workspace, string Setup, string Output, string Language, bool MeasureOnly, bool UninstallConfirmation)
 {
     public static Options Parse(string[] args)
     {
         var values = new Dictionary<string, string>();
         bool measure = false;
+        bool uninstallConfirmation = false;
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--measure-only") { measure = true; continue; }
+            if (args[i] == "--uninstall-confirmation") { uninstallConfirmation = true; continue; }
             if (args[i] is not ("--workspace" or "--setup" or "--output" or "--language") || ++i == args.Length)
-                throw new ArgumentException("Usage: --workspace <root> --output <root/artifacts/...> [--measure-only | --setup <exe> --language auto|ru|en]");
+                throw new ArgumentException("Usage: --workspace <root> --output <root/artifacts/...> [--measure-only | --setup <exe> --language auto|ru|en [--uninstall-confirmation]]");
             if (!values.TryAdd(args[i - 1], args[i])) throw new ArgumentException("Duplicate option.");
         }
         string workspace = Path.TrimEndingDirectorySeparator(Path.GetFullPath(values.GetValueOrDefault("--workspace") ?? Directory.GetCurrentDirectory()));
@@ -59,7 +63,9 @@ record Options(string Workspace, string Setup, string Output, string Language, b
             throw new ArgumentException("Setup must be an existing workspace EXE.");
         string language = values.GetValueOrDefault("--language") ?? "auto";
         if (language is not ("auto" or "ru" or "en")) throw new ArgumentException("Invalid --language.");
-        return new(workspace, setup, output, language, measure);
+        if (uninstallConfirmation && (measure || language == "auto"))
+            throw new ArgumentException("Uninstall confirmation requires an unpacked NSIS uninstaller and an explicit language.");
+        return new(workspace, setup, output, language, measure, uninstallConfirmation);
     }
 
     static string OwnedPath(string root, string value)
@@ -92,6 +98,55 @@ sealed class Probe(Options options)
     readonly List<object> checks = [];
     string Language = "";
     string RegistryBefore = "";
+
+    public AcceptanceResult RunUninstallConfirmation()
+    {
+        const string languageValue = "Installer Language";
+        const string applicationKey = @"Software\giveawayscout\Giveaway Scout";
+        string target = Directory.CreateDirectory(Path.Combine(options.Output, "empty-installation")).FullName;
+        string registration = RegistryFingerprint();
+        using var key = Registry.CurrentUser.OpenSubKey(applicationKey, writable: true)
+            ?? throw new InvalidOperationException("The test user needs an existing Giveaway Scout installation registration.");
+        var savedLanguage = key.GetValue(languageValue);
+        var savedKind = savedLanguage is null ? RegistryValueKind.None : key.GetValueKind(languageValue);
+        uint dpi;
+        int pid;
+        ControlSnapshot[] controls;
+        bool ru = options.Language == "ru";
+        try
+        {
+            key.SetValue(languageValue, ru ? "1049" : "1033", RegistryValueKind.String);
+            // _?= points NSIS at an empty directory and keeps the wizard in the owned process.
+            process = Process.Start(new ProcessStartInfo(options.Setup) { Arguments = "_?=" + target })
+                ?? throw new InvalidOperationException("Uninstaller did not start.");
+            pid = process.Id;
+            string button = ru ? "Удалить" : "Uninstall";
+            window = WaitFor(() => OwnedWindows().FirstOrDefault(w =>
+                Native.Text(Native.GetDlgItem(w, 1)).Replace("&", "").Trim() == button), "uninstall confirmation");
+            controls = VisibleControls();
+            string instruction = ru
+                ? "Программа Giveaway Scout будет удалена из вашего ПК. Нажмите кнопку «Удалить», чтобы удалить программу."
+                : "Giveaway Scout will be uninstalled from the following folder. Click Uninstall to start the uninstallation.";
+            Check(controls.Any(control => control.Class == "Static" && control.Text == instruction), "Localized instructions match exactly");
+            Check(controls.Any(control => control.Class == "Edit" && control.Text == target), "Uninstall path points to an empty test directory");
+            dpi = Native.GetDpiForWindow(window);
+            Native.SaveWindowBmp(window, Path.Combine(options.Output, "uninstall-confirmation.bmp"));
+        }
+        finally
+        {
+            try { Cancel(); }
+            finally
+            {
+                if (savedLanguage is null) key.DeleteValue(languageValue, throwOnMissingValue: false);
+                else key.SetValue(languageValue, savedLanguage, savedKind);
+                process?.Dispose();
+            }
+        }
+        Check(RegistryFingerprint() == registration, "Installation registration and user PATH are unchanged after cancellation");
+        Check(Directory.Exists(target), "No uninstallation was started");
+        return new(options.Language, dpi, pid, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(options.Setup))),
+            checks.ToArray(), controls, [], true, false, false);
+    }
 
     public AcceptanceResult Run()
     {

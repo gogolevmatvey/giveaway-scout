@@ -186,7 +186,7 @@ pub struct AppSettings {
     pub games_for_farm_enabled: bool,
     #[serde(default)]
     pub games_for_farm_adult_notifications_enabled: bool,
-    /// Opt-in: this source does not provide an encrypted connection.
+    /// Settings sent by an older client may omit this source; keep it disabled in that case.
     #[serde(default)]
     pub zeros_enabled: bool,
     #[serde(default = "enabled_by_default")]
@@ -336,7 +336,7 @@ impl Default for AppSettings {
             givee_club_enabled: true,
             games_for_farm_enabled: true,
             games_for_farm_adult_notifications_enabled: true,
-            zeros_enabled: false,
+            zeros_enabled: true,
             free_steam_keys_enabled: true,
             gamer_power_enabled: true,
             epic_games_store_enabled: false,

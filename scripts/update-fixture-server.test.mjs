@@ -170,6 +170,10 @@ test('existing project verifier authenticates package and signed version/filenam
       const stage = loadFrozenStage(f.options);
       const pin = hash(fs.readFileSync(verifier));
       assert.doesNotThrow(() => verifyWithReleaseTool(stage, verifier, pin));
+      f.manifest.notes_by_language = { en: '# Update', ru: '# Обновление' };
+      const localized = loadFrozenStage(f.save());
+      assert.doesNotThrow(() => verifyWithReleaseTool(localized, verifier, pin));
+      assert.deepEqual(request(localized, manifestPath).body, localized.manifestBytes);
       assert.throws(() => verifyWithReleaseTool({ ...stage, packageBytes: Buffer.from('altered') }, verifier, pin), /rejected/);
       assert.throws(() => verifyWithReleaseTool({ ...stage, manifest: { ...stage.manifest, version: '1.2.4' } }, verifier, pin), /rejected/);
       assert.throws(() => verifyWithReleaseTool({ ...stage, signedFilename: 'Giveaway Scout_1.2.4_x64-setup.exe' }, verifier, pin), /rejected/);

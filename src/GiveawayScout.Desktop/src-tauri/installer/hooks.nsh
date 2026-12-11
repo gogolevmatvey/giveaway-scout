@@ -7,6 +7,9 @@ LangString ScoutDirectoryText 1033 "Setup will install $(^NameDA) in the followi
 LangString ScoutDirectoryText 1049 "Программа установит $(^NameDA) в указанную папку. Чтобы установить приложение в другую папку, нажмите кнопку «Обзор» и укажите её. Нажмите кнопку «Далее» для продолжения."
 !define MUI_DIRECTORYPAGE_TEXT_TOP "$(ScoutDirectoryText)"
 
+LangString ScoutUninstallConfirmText 1033 "$(^NameDA) will be uninstalled from the following folder. Click Uninstall to start the uninstallation."
+LangString ScoutUninstallConfirmText 1049 "Программа $(^NameDA) будет удалена из вашего ПК. Нажмите кнопку «Удалить», чтобы удалить программу."
+
 ; Project component template strings; the experimental upstream template ignores them.
 LangString ScoutGuiComponent 1033 "Graphical application"
 LangString ScoutGuiComponent 1049 "Графическое приложение"

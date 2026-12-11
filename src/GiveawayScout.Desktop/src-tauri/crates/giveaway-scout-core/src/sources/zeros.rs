@@ -1,4 +1,4 @@
-//! Public, anonymous `getConfig` protocol used by http://zeros.group/free/.
+//! Public, anonymous `getConfig` protocol used by https://zeros.group/free/.
 //! Never executes the page's JavaScript or sends login/claim commands.
 use std::{collections::HashSet, time::Duration};
 
@@ -13,8 +13,8 @@ use tokio_tungstenite::{
 use super::{SourceParseError, normalize_text};
 use crate::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource, PageFetchError};
 
-pub const ZEROS_FEED_URL: &str = "http://zeros.group/free/";
-const SOCKET_URL: &str = "ws://zeros.group:8863/";
+pub const ZEROS_FEED_URL: &str = "https://zeros.group/free/";
+const SOCKET_URL: &str = "wss://zeros.group/giveaway-ws/";
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 pub(crate) async fn fetch_zeros(timeout: Duration) -> Result<String, PageFetchError> {
@@ -62,7 +62,7 @@ async fn fetch_config_from(endpoint: &str) -> Result<String, PageFetchError> {
         ))
     }
     .await;
-    // Release the site's single-connection slot; do not keep a background session.
+    // Close the public configuration session as soon as the check finishes.
     let _ = socket.close(None).await;
     result
 }
@@ -221,7 +221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_ip_rejection_is_an_error_and_is_not_retried() {
+    async fn connection_rejection_is_an_error_and_is_not_retried() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -232,7 +232,7 @@ mod tests {
                 Message::text("getConfig")
             );
             socket
-                .send(Message::text("connectionRejected one connection per IP"))
+                .send(Message::text("connectionRejected"))
                 .await
                 .unwrap();
             assert!(matches!(
@@ -248,7 +248,7 @@ mod tests {
         let error = fetch_with_timeout(&endpoint, Duration::from_secs(2))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("one connection per IP"));
+        assert!(matches!(error, PageFetchError::ZerosConnectionLimit));
         server.await.unwrap();
     }
 

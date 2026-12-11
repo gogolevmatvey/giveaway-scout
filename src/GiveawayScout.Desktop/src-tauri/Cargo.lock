@@ -1662,6 +1662,7 @@ name = "giveaway-scout-core"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "http",
  "log",
  "reqwest",
  "rusqlite",
@@ -1727,6 +1728,7 @@ dependencies = [
  "giveaway-scout-core",
  "log",
  "reqwest",
+ "scraper",
  "serde",
  "serde_json",
  "tempfile",
@@ -5177,7 +5179,11 @@ checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
 ]
 
@@ -5363,6 +5369,8 @@ dependencies = [
  "httparse",
  "log",
  "rand",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.21",
 ]

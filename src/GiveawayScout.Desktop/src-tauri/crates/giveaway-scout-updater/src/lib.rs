@@ -432,6 +432,23 @@ mod tests {
     }
 
     #[test]
+    fn cli_manifest_keeps_the_legacy_notes_when_translations_are_present() {
+        let response = serde_json::json!({
+            "version": "1.2.3",
+            "notes": "Legacy notes",
+            "notes_by_language": { "ru": "Обновление", "en": "Update" },
+            "platforms": { "windows-x86_64": {
+                "url": "https://example.invalid/Giveaway.Scout_1.2.3_x64-setup.exe",
+                "signature": "fixture",
+            }}
+        });
+        let candidate = parse_manifest(&serde_json::to_vec(&response).unwrap(), "1.2.2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.notes, "Legacy notes");
+    }
+
+    #[test]
     fn rejects_unsafe_transport() {
         for value in [
             "http://example.invalid/a",

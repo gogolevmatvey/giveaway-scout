@@ -43,6 +43,15 @@ pub fn dispatch_pending_notifications(
 pub fn dispatch_pending_notifications_where(
     database: &Mutex<Database>,
     mut include: impl FnMut(&NotificationRecord) -> bool,
+    deliver: impl FnMut(&NotificationRecord, &AppSettings) -> Result<(), String>,
+) -> Result<DeliveryReport, DeliveryError> {
+    dispatch_pending_notifications_with_settings(database, |record, _| include(record), deliver)
+}
+
+/// Evaluate delivery policy against the same settings snapshot as the transport.
+pub fn dispatch_pending_notifications_with_settings(
+    database: &Mutex<Database>,
+    mut include: impl FnMut(&NotificationRecord, &AppSettings) -> bool,
     mut deliver: impl FnMut(&NotificationRecord, &AppSettings) -> Result<(), String>,
 ) -> Result<DeliveryReport, DeliveryError> {
     let ids: Vec<_> = lock(database)?
@@ -58,10 +67,11 @@ pub fn dispatch_pending_notifications_where(
                 report.skipped += 1;
                 continue;
             };
-            if !include(&notification) {
+            let settings = database.settings()?;
+            if !include(&notification, &settings) {
                 continue;
             }
-            (notification, database.settings()?)
+            (notification, settings)
         };
         report.attempted += 1;
         let result = deliver(&notification, &settings);

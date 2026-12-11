@@ -7,7 +7,8 @@ fn reset_defaults_prioritize_the_saved_epic_country() {
     assert!(settings.epic_games_store_enabled);
     assert!(settings.gamer_power_enabled);
     assert!(settings.steam_db_enabled);
-    assert!(!settings.zeros_enabled);
+    assert!(settings.zeros_enabled);
+    assert_eq!(settings.source_display_order, Some(Vec::new()));
 }
 
 #[test]

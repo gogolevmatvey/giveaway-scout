@@ -57,10 +57,9 @@ export function SourcesSettings({
                     <label className="check-setting" htmlFor={`source-enabled-${source}`}>
                       <input id={`source-enabled-${source}`} type="checkbox" checked={settingsDraft[settingKey]}
                         onChange={event => onDraftChange({ [settingKey]: event.target.checked })} />
-                      <span>{name}{source === "zeros" ? " (HTTP)" : ""}</span>
+                      <span>{name}</span>
                     </label>
                     {source === "zeros" && <div className="source-setting-note">
-                      <p className="setting-hint">{t("zerosConnectionSummary")}</p>
                       <details className="settings-explanation"><summary>{t("connectionDetails")}</summary><p>{t("zerosWarning")}</p></details>
                     </div>}
                     {source === "gamerPower" && <div className="source-setting-note">

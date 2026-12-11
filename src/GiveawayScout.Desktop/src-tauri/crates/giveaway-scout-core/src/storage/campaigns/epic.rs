@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
-use super::{merge, parse_source, synchronize};
+use super::{merge, parse_source, synchronize, titles::notification_title};
 use crate::{
     CampaignIdentity, GameStore, GiveawayItem, GiveawayKind, GiveawaySource, StorageError,
 };
@@ -38,35 +38,6 @@ struct Listing {
     first_seen: String,
 }
 
-pub(super) fn notification_title(
-    source: GiveawaySource,
-    kind: GiveawayKind,
-    store: GameStore,
-    title: &str,
-) -> &str {
-    if source != GiveawaySource::GamerPower || kind != GiveawayKind::Giveaway {
-        return title;
-    }
-    let suffixes: &[&str] = match store {
-        GameStore::EpicGames => &[" (Epic Games) Giveaway", " (Epic Games Store) Giveaway"],
-        GameStore::Gog => &[" (GOG) Giveaway"],
-        GameStore::Steam => &[" (Steam) Giveaway"],
-        GameStore::Unknown => return title,
-    };
-    let trimmed = title.trim_end();
-    suffixes
-        .iter()
-        .find_map(|suffix| {
-            let split = trimmed.len().checked_sub(suffix.len())?;
-            if !trimmed.get(split..)?.eq_ignore_ascii_case(suffix) {
-                return None;
-            }
-            let name = trimmed[..split].trim_end();
-            (!name.trim().is_empty()).then_some(name)
-        })
-        .unwrap_or(title)
-}
-
 fn title_key(title: &str) -> String {
     title
         .split_whitespace()
@@ -82,7 +53,7 @@ fn valid_slug(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn product_slug(value: &str) -> Option<String> {
+pub(super) fn product_slug(value: &str) -> Option<String> {
     let url = Url::parse(value.trim()).ok()?;
     if url.scheme() != "https"
         || url.host_str() != Some("store.epicgames.com")
@@ -536,13 +507,20 @@ pub(in crate::storage) fn reconcile_existing(
         let Some(campaign_id) = campaign_id else {
             continue;
         };
+        // The v21 migration reconciles old records without a confirmed region.
+        // Keep its original Givee Club title matching policy.
+        let title = if country.is_none() && source == GiveawaySource::GiveeClub {
+            title
+        } else {
+            notification_title(source, GiveawayKind::Giveaway, GameStore::EpicGames, &title)
+                .to_owned()
+        };
         let listing = Listing {
             campaign_id,
             url,
             resolved_url,
             first_seen,
-            title: notification_title(source, GiveawayKind::Giveaway, GameStore::EpicGames, &title)
-                .to_owned(),
+            title,
         };
         if let Some(offer) = matching_offer(&offers, &listing)
             && attach(transaction, &listing.campaign_id, offer)?.1

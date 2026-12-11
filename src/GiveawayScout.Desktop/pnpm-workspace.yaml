@@ -6,6 +6,8 @@ overrides:
   mocha@12.0.3>glob: 14.0.7
   mocha@12.0.3>minimatch: 11.0.10
   archiver@8.0.0>readdir-glob: 4.0.0
+  cheerio-select@2.1.0>css-what: 8.1.0
+  css-select@5.2.2>css-what: 8.1.0
 
 # Keep installation fail-closed for any unreviewed lifecycle scripts.
 allowBuilds:

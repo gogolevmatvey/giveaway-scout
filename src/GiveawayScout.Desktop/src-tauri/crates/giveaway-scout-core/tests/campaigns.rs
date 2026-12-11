@@ -484,6 +484,7 @@ fn initial_notify_choice_survives_other_sources_completion_and_restart() {
     let mut database = Database::open(&path).unwrap();
     let mut settings = database.settings().unwrap();
     settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    settings.zeros_enabled = false;
     database.update_settings(&settings).unwrap();
     database
         .process_discovered_items(&[], &[GiveawaySource::FreeSteamKeys])

@@ -1,8 +1,28 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use giveaway_scout_core::{GameStore, GiveawayItem, GiveawayKind, InitialSyncMode, SourcePhase};
+use tokio::sync::Semaphore;
 
 use super::*;
+use crate::epic_regions::{EpicRegionLookup, Restrictions};
+
+#[test]
+fn source_failure_diagnostics_escape_controls_in_log_messages() {
+    let result = Ok(MonitoringOutcome {
+        failures: vec![SourceFailure {
+            source: GiveawaySource::FreeSteamKeys,
+            message: "Игра 🎮\tцена\r\nдетали\u{7f}\u{85}ok".into(),
+            reason: SourceFailureReason::InvalidFeed,
+        }],
+        ..MonitoringOutcome::default()
+    });
+    let messages = check_result_diagnostics(&result);
+    assert_eq!(messages[0].0, log::Level::Warn);
+    assert_eq!(
+        messages[0].1,
+        r"giveaway source check failed: FreeSteamKeys: Игра 🎮\tцена\r\nдетали\u{7f}\u{85}ok"
+    );
+}
 
 struct NoResolver;
 impl RedirectResolver for NoResolver {
@@ -72,6 +92,7 @@ fn dependencies(
         notification_sink: sink,
         observer,
         fail_on_delivery_error: false,
+        epic_region_lookup: None,
     }
 }
 
@@ -117,20 +138,113 @@ async fn one_shot_shares_ingestion_delivery_and_unread_state() {
     assert!(runtime.is_stopped());
 }
 
-struct DelayedEpicFetcher {
+struct DelayedFetcher {
     fetcher: StaticFetcher,
     release: Arc<Notify>,
+    delayed_source: GiveawaySource,
 }
 
-impl SourceFetcher for DelayedEpicFetcher {
+impl SourceFetcher for DelayedFetcher {
     fn check(&self, source: GiveawaySource, _: Option<String>) -> SourceFuture<'_> {
         Box::pin(async move {
-            if source == GiveawaySource::EpicGamesStore {
+            if source == self.delayed_source {
                 self.release.notified().await;
             }
             self.fetcher.check(source, None).await
         })
     }
+}
+
+#[tokio::test]
+async fn steamdb_waits_only_for_co_launched_gunslinger_aliases() {
+    let database = database(None);
+    let steam = "https://store.steampowered.com/app/204450/";
+    let destination = "https://store.steampowered.com/app/204450/Call_of_Juarez_Gunslinger/";
+    let gp = "https://www.gamerpower.com/open/call-of-juarez-gunslinger";
+    let fsk = "https://www.freesteamkeys.com/open/call-of-juarez-gunslinger";
+    let unrelated = "https://example.com/claim";
+    {
+        let database = database.lock().unwrap();
+        let mut settings = database.settings().unwrap();
+        settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+        settings.steam_db_enabled = true;
+        settings.gamer_power_enabled = true;
+        settings.free_steam_keys_enabled = true;
+        settings.givee_club_enabled = false;
+        database.update_settings(&settings).unwrap();
+        database
+            .cache_redirect(gp, Some(destination), None)
+            .unwrap();
+        database
+            .cache_redirect(fsk, Some(destination), None)
+            .unwrap();
+    }
+    let mut steamdb = item(GiveawaySource::SteamDb, "204450:1929633");
+    steamdb.url = steam.to_owned();
+    steamdb.title = "Call of Juarez: Gunslinger".to_owned();
+    steamdb.details = Some(
+        (OffsetDateTime::now_utc() + time::Duration::days(1))
+            .format(&Rfc3339)
+            .unwrap(),
+    );
+    let mut free_steam_keys = item(GiveawaySource::FreeSteamKeys, "288");
+    free_steam_keys.url = fsk.to_owned();
+    let mut gamer_power = item(GiveawaySource::GamerPower, "1302");
+    gamer_power.url = gp.to_owned();
+    let mut other = item(GiveawaySource::GamerPower, "9999");
+    other.url = unrelated.to_owned();
+
+    let release = Arc::new(Notify::new());
+    let (sent, mut deliveries) = mpsc::unbounded_channel();
+    let (checked, mut completions) = mpsc::unbounded_channel();
+    let runtime = Runtime::new(
+        database.clone(),
+        dependencies(
+            Arc::new(DelayedFetcher {
+                fetcher: StaticFetcher(vec![steamdb, free_steam_keys, gamer_power, other]),
+                release: release.clone(),
+                delayed_source: GiveawaySource::SteamDb,
+            }),
+            Arc::new(move |record, _| {
+                sent.send(record.clone()).unwrap();
+                Ok(())
+            }),
+            Arc::new(move |event| {
+                if let RuntimeEvent::SourceCompleted(completed) = event {
+                    checked.send(completed).unwrap();
+                }
+            }),
+        ),
+    )
+    .unwrap();
+    let monitor = tokio::spawn(runtime.run(RunMode::Once));
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for _ in 0..2 {
+            let completed = completions.recv().await.unwrap();
+            assert_ne!(completed.source, GiveawaySource::SteamDb);
+            assert!(completed.outcome.is_ok(), "{completed:?}");
+            if completed.source == GiveawaySource::GamerPower {
+                assert_eq!(completed.delivery.delivered, 1, "{completed:?}");
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(deliveries.try_recv().unwrap().url, unrelated);
+    assert!(deliveries.try_recv().is_err());
+    release.notify_one();
+    let report = tokio::time::timeout(Duration::from_secs(8), monitor)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.completions.len(), 3);
+    let record = deliveries.try_recv().unwrap();
+    assert_eq!(record.url, steam);
+    assert_eq!(record.origin_source, Some(GiveawaySource::SteamDb));
+    assert_eq!(record.detected_sources.len(), 3);
+    assert!(deliveries.try_recv().is_err());
+    assert_eq!(database.lock().unwrap().notifications().unwrap().len(), 2);
 }
 
 fn epic_items() -> Vec<GiveawayItem> {
@@ -185,6 +299,351 @@ fn enable_epic(database: &SharedDatabase, gamer_power: bool, timeout_seconds: u3
     database.update_settings(&settings).unwrap();
 }
 
+const SKULL_TITLE: &str = "Skull and Bones Deluxe Edition";
+const SKULL_PRODUCT: &str = "https://store.epicgames.com/p/skull-and-bones--deluxe-edition";
+const SKULL_GAMERPOWER: &str =
+    "https://www.gamerpower.com/open/skull-and-bones-deluxe-edition-epic-games-giveaway";
+const SKULL_GIVEE: &str = "https://givee.club/event/1537";
+const PINLODY_PRODUCT: &str = "https://store.epicgames.com/p/pinlody-midnight-gold-0befd9";
+const PINLODY_GAMERPOWER: &str =
+    "https://www.gamerpower.com/open/pinlody-midnight-gold-epic-games-giveaway";
+
+#[derive(Default)]
+struct FixtureEpicRegions {
+    blocked_lookup: Option<(Arc<Notify>, Arc<Notify>)>,
+    restriction_calls: AtomicUsize,
+}
+
+impl EpicRegionLookup for FixtureEpicRegions {
+    fn resolve<'a>(
+        &'a self,
+        original: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async move {
+            match original {
+                SKULL_GAMERPOWER | SKULL_GIVEE | SKULL_PRODUCT => Some(SKULL_PRODUCT.to_owned()),
+                PINLODY_GAMERPOWER | PINLODY_PRODUCT => Some(PINLODY_PRODUCT.to_owned()),
+                _ => None,
+            }
+        })
+    }
+
+    fn restrictions<'a>(
+        &'a self,
+        product_url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<Restrictions>> + Send + 'a>> {
+        Box::pin(async move {
+            let first = self.restriction_calls.fetch_add(1, Ordering::SeqCst) == 0;
+            if first && let Some((started, release)) = &self.blocked_lookup {
+                started.notify_one();
+                release.notified().await;
+            }
+            let blocked: &[&str] = match product_url {
+                SKULL_PRODUCT => &["RU", "BY", "CN"],
+                PINLODY_PRODUCT => &["BR", "DE", "RU", "AU", "KR"],
+                _ => return None,
+            };
+            Restrictions::from_country_lists(
+                None,
+                Some(
+                    blocked
+                        .iter()
+                        .map(|country| (*country).to_owned())
+                        .collect(),
+                ),
+            )
+        })
+    }
+}
+
+fn epic_listing(source: GiveawaySource, id: &str, title: &str, url: &str) -> GiveawayItem {
+    GiveawayItem {
+        title: title.to_owned(),
+        url: url.to_owned(),
+        store: GameStore::EpicGames,
+        ..item(source, id)
+    }
+}
+
+fn set_epic_region(database: &SharedDatabase, country: &str, official_enabled: bool) {
+    let database = database.lock().unwrap();
+    let mut settings = database.settings().unwrap();
+    settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    settings.epic_games_country = Some(country.to_owned());
+    settings.epic_games_store_enabled = official_enabled;
+    settings.gamer_power_enabled = true;
+    database.update_settings(&settings).unwrap();
+}
+
+fn skull_listings() -> [GiveawayItem; 2] {
+    [
+        epic_listing(
+            GiveawaySource::GamerPower,
+            "1537",
+            &format!("{SKULL_TITLE} (Epic Games) Giveaway"),
+            SKULL_GAMERPOWER,
+        ),
+        epic_listing(
+            GiveawaySource::GiveeClub,
+            "event/1537",
+            &format!("{SKULL_TITLE} Epic Games giveaway"),
+            SKULL_GIVEE,
+        ),
+    ]
+}
+
+struct OrderedEpicFetcher {
+    fetcher: StaticFetcher,
+    release: Arc<Semaphore>,
+    defer_official: bool,
+}
+
+impl SourceFetcher for OrderedEpicFetcher {
+    fn check(&self, source: GiveawaySource, country: Option<String>) -> SourceFuture<'_> {
+        Box::pin(async move {
+            if (source == GiveawaySource::EpicGamesStore) == self.defer_official {
+                self.release.acquire().await.unwrap().forget();
+            }
+            self.fetcher.check(source, country).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn epic_region_merges_the_official_deluxe_offer_and_two_listings_in_either_order() {
+    for defer_official in [false, true] {
+        let database = database(None);
+        set_epic_region(&database, "US", true);
+        let now = OffsetDateTime::now_utc();
+        let mut offer = epic_listing(
+            GiveawaySource::EpicGamesStore,
+            &format!(
+                "namespace:deluxe:{}",
+                (now - time::Duration::days(1)).unix_timestamp()
+            ),
+            SKULL_TITLE,
+            SKULL_PRODUCT,
+        );
+        offer.details = Some((now + time::Duration::days(1)).format(&Rfc3339).unwrap());
+        let deadline = offer.details.clone();
+        let release = Arc::new(Semaphore::new(0));
+        let (sent, mut deliveries) = mpsc::unbounded_channel();
+        let (checked, mut completions) = mpsc::unbounded_channel();
+        let mut dependencies = dependencies(
+            Arc::new(OrderedEpicFetcher {
+                fetcher: StaticFetcher(skull_listings().into_iter().chain([offer]).collect()),
+                release: release.clone(),
+                defer_official,
+            }),
+            Arc::new(move |record, _| {
+                sent.send(record.clone()).unwrap();
+                Ok(())
+            }),
+            Arc::new(move |event| {
+                if let RuntimeEvent::SourceCompleted(completed) = event {
+                    checked.send(completed.source).unwrap();
+                }
+            }),
+        );
+        dependencies.epic_region_lookup = Some(Arc::new(FixtureEpicRegions::default()));
+        let runtime = Runtime::new(database.clone(), dependencies).unwrap();
+        let monitor = tokio::spawn(runtime.run(RunMode::Once));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let first_sources = if defer_official { 2 } else { 1 };
+            for _ in 0..first_sources {
+                let source = completions.recv().await.unwrap();
+                assert_eq!(source == GiveawaySource::EpicGamesStore, !defer_official);
+            }
+        })
+        .await
+        .unwrap();
+        if defer_official {
+            assert!(deliveries.try_recv().is_err());
+        }
+        release.add_permits(2);
+        let report = tokio::time::timeout(Duration::from_secs(8), monitor)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.completions.len(), 3);
+        assert!(
+            report
+                .completions
+                .iter()
+                .all(|result| result.outcome.is_ok())
+        );
+
+        let delivered = deliveries.try_recv().unwrap();
+        assert_eq!(delivered.url, SKULL_PRODUCT);
+        assert_eq!(delivered.title, SKULL_TITLE);
+        assert_eq!(
+            delivered.origin_source,
+            Some(GiveawaySource::EpicGamesStore)
+        );
+        assert_eq!(delivered.expires_at_utc, deadline);
+        assert!(deliveries.try_recv().is_err());
+        let history = database.lock().unwrap().notifications().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, delivered.id);
+        assert_eq!(history[0].url, SKULL_PRODUCT);
+        assert_eq!(history[0].detected_sources.len(), 3);
+        assert_eq!(history[0].delivery_state, "delivered");
+    }
+}
+
+#[tokio::test]
+async fn epic_region_rejects_proven_blocks_but_keeps_unknown_and_rechecks_later() {
+    let database = database(None);
+    let [gamer_power, givee] = skull_listings();
+    let pinlody = epic_listing(
+        GiveawaySource::GamerPower,
+        "1301",
+        "PInlody Midnight Gold (Epic Games) Giveaway",
+        PINLODY_GAMERPOWER,
+    );
+    let unknown = epic_listing(
+        GiveawaySource::GiveeClub,
+        "event/2000",
+        "Publisher Promo Epic Games giveaway",
+        "https://givee.club/event/2000",
+    );
+    let items = vec![gamer_power, givee, pinlody, unknown.clone()];
+    database
+        .lock()
+        .unwrap()
+        .cache_redirect(SKULL_GAMERPOWER, Some(SKULL_GAMERPOWER), None)
+        .unwrap();
+
+    for (country, expected_urls, tracked) in [
+        ("RU", vec![unknown.url.as_str()], 1),
+        (
+            "US",
+            vec![SKULL_GAMERPOWER, PINLODY_GAMERPOWER, SKULL_GIVEE],
+            4,
+        ),
+    ] {
+        set_epic_region(&database, country, false);
+        let (sent, mut deliveries) = mpsc::unbounded_channel();
+        let mut dependencies = dependencies(
+            Arc::new(StaticFetcher(items.clone())),
+            Arc::new(move |record, _| {
+                sent.send(record.url.clone()).unwrap();
+                Ok(())
+            }),
+            Arc::new(|_| {}),
+        );
+        dependencies.epic_region_lookup = Some(Arc::new(FixtureEpicRegions::default()));
+        let runtime = Runtime::new(database.clone(), dependencies).unwrap();
+        let report = runtime.run(RunMode::Once).await.unwrap();
+        assert!(
+            report
+                .completions
+                .iter()
+                .all(|result| result.outcome.is_ok())
+        );
+        let mut urls = Vec::new();
+        while let Ok(url) = deliveries.try_recv() {
+            urls.push(url);
+        }
+        urls.sort();
+        let mut expected_urls = expected_urls;
+        expected_urls.sort_unstable();
+        assert_eq!(urls, expected_urls, "{country}");
+        let database = database.lock().unwrap();
+        assert_eq!(database.counts().unwrap().tracked_giveaways, tracked);
+        assert_eq!(database.notifications().unwrap().len() as u64, tracked);
+    }
+}
+
+#[tokio::test]
+async fn epic_region_uses_the_country_changed_during_an_inflight_lookup() {
+    let database = database(None);
+    set_epic_region(&database, "US", false);
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let [gamer_power, _] = skull_listings();
+    let mut dependencies = dependencies(
+        Arc::new(StaticFetcher(vec![gamer_power])),
+        Arc::new(|record, _| panic!("delivered after the country changed: {record:?}")),
+        Arc::new(|_| {}),
+    );
+    dependencies.epic_region_lookup = Some(Arc::new(FixtureEpicRegions {
+        blocked_lookup: Some((started.clone(), release.clone())),
+        ..FixtureEpicRegions::default()
+    }));
+    let runtime = Runtime::new(database.clone(), dependencies).unwrap();
+    let monitor = tokio::spawn(runtime.clone().run(RunMode::Once));
+    tokio::time::timeout(Duration::from_secs(4), started.notified())
+        .await
+        .unwrap();
+    set_epic_region(&database, "RU", false);
+    runtime.reconfigure().unwrap();
+    release.notify_one();
+    let report = tokio::time::timeout(Duration::from_secs(8), monitor)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        report
+            .completions
+            .iter()
+            .all(|result| result.outcome.is_ok())
+    );
+    let database = database.lock().unwrap();
+    assert!(database.notifications().unwrap().is_empty());
+    assert_eq!(database.counts().unwrap().tracked_giveaways, 0);
+}
+
+#[tokio::test]
+async fn epic_region_checks_pending_history_and_delivers_the_same_record_when_allowed() {
+    let database = database(None);
+    set_epic_region(&database, "US", false);
+    let [_, givee] = skull_listings();
+    let pending = {
+        let mut database = database.lock().unwrap();
+        database
+            .process_discovered_items(&[givee], &[GiveawaySource::GiveeClub])
+            .unwrap();
+        database.notifications().unwrap().pop().unwrap()
+    };
+    assert_eq!(pending.delivery_state, "pending");
+
+    for country in ["RU", "US"] {
+        set_epic_region(&database, country, false);
+        let (sent, mut deliveries) = mpsc::unbounded_channel();
+        let mut dependencies = dependencies(
+            Arc::new(StaticFetcher(vec![])),
+            Arc::new(move |record, _| {
+                sent.send(record.id.clone()).unwrap();
+                Ok(())
+            }),
+            Arc::new(|_| {}),
+        );
+        dependencies.epic_region_lookup = Some(Arc::new(FixtureEpicRegions::default()));
+        let runtime = Runtime::new(database.clone(), dependencies).unwrap();
+        let report = runtime.run(RunMode::Once).await.unwrap();
+        assert!(
+            report
+                .completions
+                .iter()
+                .all(|result| result.outcome.is_ok())
+        );
+        let history = database.lock().unwrap().notifications().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, pending.id);
+        if country == "RU" {
+            assert!(deliveries.try_recv().is_err());
+            assert_eq!(history[0], pending);
+        } else {
+            assert_eq!(deliveries.try_recv().unwrap(), pending.id);
+            assert!(deliveries.try_recv().is_err());
+            assert_eq!(history[0].delivery_state, "delivered");
+        }
+    }
+}
+
 #[tokio::test]
 async fn ready_epic_result_wins_after_gate_blocked_delivery_past_deadline() {
     let database = database(Some(InitialSyncMode::NotifyCurrent));
@@ -206,9 +665,10 @@ async fn ready_epic_result_wins_after_gate_blocked_delivery_past_deadline() {
     let runtime = Runtime::new(
         database.clone(),
         dependencies(
-            Arc::new(DelayedEpicFetcher {
+            Arc::new(DelayedFetcher {
                 fetcher: StaticFetcher(items),
                 release: release.clone(),
+                delayed_source: GiveawaySource::EpicGamesStore,
             }),
             Arc::new(move |record, _| {
                 sent.send(record.clone()).unwrap();
@@ -286,9 +746,10 @@ async fn epic_delivery_deadline_releases_fallback_before_late_official_result() 
     let runtime = Runtime::new(
         database.clone(),
         dependencies(
-            Arc::new(DelayedEpicFetcher {
+            Arc::new(DelayedFetcher {
                 fetcher: StaticFetcher(items),
                 release: release.clone(),
+                delayed_source: GiveawaySource::EpicGamesStore,
             }),
             Arc::new(move |record, _| {
                 sent.send(record.clone()).unwrap();
@@ -340,9 +801,10 @@ async fn disabling_epic_releases_pending_giveaway_before_one_shot_exits() {
     let runtime = Runtime::new(
         database.clone(),
         dependencies(
-            Arc::new(DelayedEpicFetcher {
+            Arc::new(DelayedFetcher {
                 fetcher: StaticFetcher(vec![epic_items().remove(0)]),
                 release: Arc::new(Notify::new()),
+                delayed_source: GiveawaySource::EpicGamesStore,
             }),
             Arc::new(move |record, _| {
                 sent.send(record.url.clone()).unwrap();

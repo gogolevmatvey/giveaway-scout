@@ -36,7 +36,7 @@ export async function createProfile() {
 }
 
 export async function setScenario(root, scenario) {
-  if(!['baseline','newGiveaway','sourceFailure','gamesForFarmFailure','gamesForFarmEmpty','gamesForFarmInvalidFeed','gamesForFarmHiddenAdult','zerosGiveaway','zerosConnectionLimit','orderFirst','orderSecond','freeSteamKeysGiveaway','freeSteamKeysFailure','crossSourceGiveaway','gamerPowerGiveaways','epicGamesStoreGiveaways','epicStoreOverlap','steamDbGiveaways','slowGivee','largeHistory','largeHistoryNew'].includes(scenario)) throw new Error('Unknown scenario');
+  if(!['baseline','newGiveaway','sourceFailure','gamesForFarmFailure','gamesForFarmEmpty','gamesForFarmInvalidFeed','gamesForFarmHiddenAdult','zerosGiveaway','zerosConnectionLimit','orderFirst','orderSecond','freeSteamKeysGiveaway','freeSteamKeysFailure','crossSourceGiveaway','gamerPowerGiveaways','epicGamesStoreGiveaways','epicStoreOverlap','steamDbGiveaways','slowGivee','notificationTitles','largeHistory','largeHistoryNew'].includes(scenario)) throw new Error('Unknown scenario');
   const pending = path.join(root,'scenario.next.json');
   await fs.writeFile(pending,JSON.stringify(scenario));
   await fs.rename(pending,path.join(root,'scenario.json'));

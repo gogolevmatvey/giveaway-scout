@@ -181,3 +181,37 @@ pub fn is_free_steam_keys_redirect(value: &str) -> bool {
             && url.path().len() > "/open/".len()
     })
 }
+
+pub fn is_gamer_power_redirect(value: &str) -> bool {
+    Url::parse(value).is_ok_and(|url| {
+        is_web_campaign_address(&url)
+            && url.scheme() == "https"
+            && matches!(
+                url.host_str(),
+                Some("www.gamerpower.com" | "gamerpower.com")
+            )
+            && url.query().is_none()
+            && url.path().starts_with("/open/")
+            && gamer_power_giveaway_slug(url.path()).is_some()
+    })
+}
+
+/// A product URL can corroborate an active offer, never identify its period.
+pub fn steam_store_app_id(value: &str) -> Option<u64> {
+    let url = Url::parse(value).ok()?;
+    if !is_web_campaign_address(&url)
+        || url.scheme() != "https"
+        || url.host_str() != Some("store.steampowered.com")
+    {
+        return None;
+    }
+    let mut parts = url.path().trim_end_matches('/').split('/');
+    if parts.next()? != "" || parts.next()? != "app" {
+        return None;
+    }
+    let id = numeric_identifier(parts.next()?)?;
+    if parts.next().is_some_and(str::is_empty) || parts.next().is_some() {
+        return None;
+    }
+    Some(id)
+}

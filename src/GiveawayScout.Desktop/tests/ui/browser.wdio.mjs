@@ -10,7 +10,7 @@ import path from 'node:path';
 // Deliberately not named *.test.*: Vitest must not collect node:test suites.
 let server;
 let browser;
-const sourceIds = ['steamDb','freeSteamKeys','gamerPower','giveeClub','gamesForFarm','epicGamesStore','zeros'];
+const sourceIds = ['steamDb','freeSteamKeys','gamerPower','giveeClub','gamesForFarm','zeros','epicGamesStore'];
 async function selectSettingsSection(section) {
   const tab=browser.$(`[data-settings-section="${section}"]`);
   await tab.waitForEnabled();
@@ -756,11 +756,11 @@ test('polished layout uses matching scrollbars, separates source actions and bal
 
 test('compact main screen shows sources in priority order and preserves supported stores',async()=>{
   assert.equal(await browser.$('main h1').isExisting(),false);
-  assert.deepEqual(await browser.$$('.source-row strong').map(row=>row.getText()),['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Epic Games Store','Zeros']);
+  assert.deepEqual(await browser.$$('.source-row strong').map(row=>row.getText()),['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Zeros','Epic Games Store']);
   assert.equal(await browser.$('[data-source="freeSteamKeys"] .source-row div > span').getText(),'Steam');
   assert.equal(await browser.$('[data-source="giveeClub"] .source-row div > span').getText(),'Steam · Epic Games · GOG');
   assert.equal(await browser.$('[data-source="gamerPower"] .source-row div > span').getText(),'Steam · Epic Games · GOG');
-  assert.match(await browser.$('[data-source="zeros"]').getText(),/HTTP/);
+  assert.equal(await browser.$('[data-source="zeros"] .source-row div > span').getText(),'Steam');
   assert.equal(await browser.$('.status-panel .header-button').isExisting(),true);
 });
 
@@ -818,7 +818,7 @@ test('source display order supports dragging, keyboard changes, reset and the se
   assert.equal(await browser.$('#source-enabled-steamDb').isSelected(),false);
   await edit();
   await browser.$(handle).waitForDisplayed();
-  await dragTo('[data-source-order-item="zeros"]',"bottom");
+  await dragTo('[data-source-order-item="epicGamesStore"]',"bottom");
   await browser.waitUntil(async()=>(await editorOrder()).at(-1)==='steamDb',{timeoutMsg:'Dragging the first grip below the last source'});
   assert.deepEqual(await editorOrder(),[...sourceIds.slice(1),sourceIds[0]]);
   await reset();
@@ -841,7 +841,7 @@ test('source display order supports dragging, keyboard changes, reset and the se
   await edit();
   assert.deepEqual(await editorOrder(),sourceIds);
   assert.equal(await browser.$(steamDb+' [data-testid="source-order-move-up"]').getAttribute('aria-disabled'),'true');
-  assert.equal(await browser.$('[data-source-order-item="zeros"] [data-testid="source-order-move-down"]').getAttribute('aria-disabled'),'true');
+  assert.equal(await browser.$('[data-source-order-item="epicGamesStore"] [data-testid="source-order-move-down"]').getAttribute('aria-disabled'),'true');
   assert.equal(await browser.$(moveDown).getAttribute('aria-label'),'Move SteamDB down');
   await browser.execute(selector=>document.querySelector(selector).focus(),moveDown);
   await browser.keys('Enter');
@@ -898,13 +898,13 @@ test('existing Zeros error is retranslated after switching UI language without e
   });window.__uiTest.emit('monitor-changed');});
   await browser.waitUntil(async()=>await browser.$('[data-source="zeros"] .source-details').isExisting());
   await browser.$('[data-source="zeros"] summary').click();
-  assert.match(await browser.$('[data-source="zeros"]').getText(),/one connection per public IP/);
+  assert.match(await browser.$('[data-source="zeros"]').getText(),/Zeros rejected the connection/);
   await browser.$('.header-button').click();
   await selectSettingsSection('application');
   await browser.$('button=Русский').click();
   await browser.$('.dialog-actions .primary-button').click();
   await browser.$('[role="dialog"]').waitForExist({reverse:true});
-  await browser.waitUntil(async()=>(await browser.$('[data-source="zeros"]').getText()).includes('одно подключение на внешний IP'));
+  await browser.waitUntil(async()=>(await browser.$('[data-source="zeros"]').getText()).includes('Zeros отклонил подключение'));
   assert.equal((await browser.$('.status-panel').getText()).includes('RAW_CONNECTION_REJECTED'),false);
   assert.equal(await browser.$('.connection-dot.error').isExisting(),true);
 });
@@ -919,18 +919,46 @@ test('source checkbox actually changes checked state and mock settings', async (
   assert.equal(writes[0].args.settings.giveeClubEnabled, false);
 });
 
-test('Zeros is opt-in and its connection limits are explained in settings', async () => {
+test('Zeros preserves the saved disabled state and explains its secure connection in settings', async () => {
   const source=await browser.$('[data-source="zeros"] .source-row');
   assert.equal(await source.getAttribute('aria-checked'),'false');
-  assert.match(await source.getText(),/HTTP/);
   await browser.$('.header-button').click();
-  assert.match(await browser.$('[role="dialog"]').getText(),/one connection per public IP/i);
+  await selectSettingsSection('sources');
+  const zerosDetails=browser.$('[data-source-setting="zeros"] .settings-explanation');
+  await zerosDetails.$('summary').click();
+  assert.match(await zerosDetails.getText(),/WebSocket \(WSS\).*HTTPS/s);
   await browser.$('[role="dialog"]').$('#source-enabled-zeros').click();
   await browser.$('.dialog-actions .primary-button').click();
   await browser.$('[role="dialog"]').waitForExist({reverse:true});
   await browser.waitUntil(async ()=>(await source.getAttribute('aria-checked'))==='true');
   const writes=await browser.execute(()=>window.__uiTest.calls.filter(call=>call.command==='update_settings'));
   assert.equal(writes.at(-1).args.settings.zerosEnabled,true);
+  const report=process.env.GIVEAWAY_SCOUT_BROWSER_REPORT;
+  if(report) {
+    await mkdir(report,{recursive:true});
+    const frame=await browser.execute(()=>({width:outerWidth-innerWidth,height:outerHeight-innerHeight}));
+    for(const language of ['en','ru']) {
+      if(language==='ru') {
+        await browser.$('.header-button').click();
+        await selectSettingsSection('application');
+        await browser.$('button=Русский').click();
+        await saveOrCloseSettings();
+      }
+      await browser.$('.header-button').click();
+      await selectSettingsSection('sources');
+      await zerosDetails.$('summary').click();
+      for(const width of [960,1100]) {
+        await browser.setWindowSize(width+frame.width,600+frame.height);
+        assert.deepEqual(await browser.execute(()=>[innerWidth,innerHeight]),[width,600]);
+        await zerosDetails.scrollIntoView({block:'center'});
+        assert.match((await zerosDetails.getText()).replace(/\s+/g,' '),/WSS.*HTTPS/);
+        await browser.saveScreenshot(path.join(report,`${language}-${width}x600-zeros-settings.png`));
+      }
+      await browser.$('.settings-footer .dialog-actions .secondary-button').click();
+      await browser.$('[role="dialog"]').waitForExist({reverse:true});
+    }
+    await browser.setWindowSize(1100,900);
+  }
 });
 
 test('FreeSteamKeys is enabled by default and its main/settings toggles stay in sync after saving',async()=>{
@@ -1976,6 +2004,47 @@ test('history page failures offer retry, retain loaded rows and clearing discard
   assert.equal(await browser.$('.history-load-more-retry').isExisting(),false);
 },{timeout:120_000});
 
+test('history focus is hidden for pointer scrolling and visible for keyboard navigation',async()=>{
+  await browser.url(server.url+'?history');
+  await browser.$('.history-open').waitForDisplayed();
+  assert.equal(await browser.$('.history-list').getAttribute('tabindex'),'-1');
+  const outline=(selector,pseudo)=>browser.execute(({selector,pseudo})=>{
+    const element=document.querySelector(selector);
+    const style=getComputedStyle(element,pseudo);
+    return {
+      focused:document.activeElement===element,
+      visible:element.matches(':focus-visible'),
+      style:style.outlineStyle,
+      width:style.outlineWidth,
+      color:style.outlineColor,
+    };
+  },{selector,pseudo});
+  const point=await browser.execute(()=>{
+    const list=document.querySelector('.history-list');
+    const bounds=list.getBoundingClientRect();
+    return {x:Math.round(bounds.left+list.clientWidth-4),y:Math.round(bounds.top+list.clientHeight/2)};
+  });
+  await browser.performActions([{type:'pointer',id:'history-focus-pointer',parameters:{pointerType:'mouse'},actions:[
+    {type:'pointerMove',duration:0,origin:'viewport',...point},
+    {type:'pointerDown',button:0},{type:'pointerUp',button:0},
+  ]}]);
+  await browser.releaseActions();
+  assert.equal((await outline('.history-list')).focused,true,'clicking the list gutter focuses the scroll container');
+  assert.equal((await outline('.history-list')).style,'none');
+  await scrollHistory(browser,160);
+  await browser.waitUntil(async()=>(await historyViewport(browser)).top>0);
+  assert.equal((await outline('.history-list')).style,'none','wheel scrolling shows no list outline');
+
+  await browser.keys('Tab');
+  await browser.execute(()=>document.querySelector('.history-list').focus());
+  const keyboardOutline={focused:true,visible:true,style:'solid',width:'2px',color:'rgb(120, 137, 219)'};
+  assert.deepEqual(await outline('.history-list'),keyboardOutline);
+  await browser.keys('Tab');
+  assert.deepEqual(await outline('.history-open:focus','::after'),keyboardOutline,'the card shows the ring');
+  await browser.keys('Tab');
+  assert.deepEqual(await outline('.mark-read-button:focus'),keyboardOutline,'the read action shows its own ring');
+});
+
 test('keyboard focus crosses virtual rows and long history remains readable after Russian resize',async()=>{
   try {
     await browser.url(server.url+'?largeHistory');
@@ -2062,7 +2131,7 @@ test('restore defaults repairs invalid drafts, supports retry and applies only o
   assert.equal(await browser.$('.settings-validation-link').isExisting(),false);
   assert.equal(await browser.$('.settings-draft-status').getText(),'You have unsaved changes');
   await selectSettingsSection('sources');
-  assert.equal(await browser.$('#source-enabled-zeros').isSelected(),false);
+  assert.equal(await browser.$('#source-enabled-zeros').isSelected(),true);
   for(const source of ['gamerPower','steamDb','epicGamesStore']) {
     assert.equal(await browser.$('#source-enabled-'+source).isSelected(),true);
   }
@@ -2090,7 +2159,7 @@ test('restore defaults repairs invalid drafts, supports retry and applies only o
     ...before.settings,
     sourceCheckIntervals:Object.fromEntries(sourceIds.map(source=>[source,60])),
     sourceDisplayOrder:[],
-    httpTimeoutSeconds:30,httpRetryCount:2,zerosEnabled:false,gamerPowerEnabled:true,steamDbEnabled:true,
+    httpTimeoutSeconds:30,httpRetryCount:2,zerosEnabled:true,gamerPowerEnabled:true,steamDbEnabled:true,
     epicGamesCountry:'DE',epicGamesStoreEnabled:true,
     startAtLogin:false,startInTray:false,automaticUpdateChecks:true,gamesForFarmAdultNotificationsEnabled:true,
     languageCode:await browser.execute(()=>navigator.language.toLowerCase().startsWith('ru')?'ru':'en'),

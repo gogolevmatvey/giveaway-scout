@@ -15,7 +15,12 @@ export function notificationErrorKey(error: unknown) {
   }
 }
 
-export interface UpdateCandidate { token: string; version: string; notes: string }
+export interface UpdateCandidate {
+  token: string;
+  version: string;
+  notes: string;
+  notesByLanguage?: Partial<Record<"ru" | "en", string>>;
+}
 export interface UpdateSnapshot {
   mode: "enabled" | "development" | "manual" | "packageManager" | "notConfigured" | "invalidConfiguration";
   phase: "idle" | "checking" | "available" | "downloading" | "installing" | "failed";

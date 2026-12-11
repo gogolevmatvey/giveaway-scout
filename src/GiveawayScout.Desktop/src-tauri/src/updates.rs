@@ -1,7 +1,7 @@
 //! Application-owned updater API: no arbitrary URLs/keys or install commands in JS.
 #[cfg(target_os = "linux")]
 use std::path::Path;
-use std::{sync::Mutex, time::Duration};
+use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
@@ -44,6 +44,21 @@ pub(crate) struct Candidate {
     token: String,
     version: String,
     notes: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    notes_by_language: BTreeMap<&'static str, String>,
+}
+
+fn localized_notes(manifest: &serde_json::Value) -> BTreeMap<&'static str, String> {
+    ["ru", "en"]
+        .into_iter()
+        .filter_map(|language| {
+            let notes = manifest.get("notes_by_language")?.get(language)?.as_str()?;
+            if notes.trim().is_empty() {
+                return None;
+            }
+            Some((language, notes.chars().take(MAX_NOTES_CHARS).collect()))
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -437,6 +452,7 @@ fn banner_fixture(app: &AppHandle, service: &Service) -> Option<Snapshot> {
             "- Сохранённые настройки, история и выбор компонентов переносятся при обновлении.\n",
         )
         .into(),
+        notes_by_language: BTreeMap::new(),
     });
     snapshot.banner_dismissed = app
         .state::<crate::StorageState>()
@@ -528,6 +544,7 @@ async fn check_updates(
                         .chars()
                         .take(MAX_NOTES_CHARS)
                         .collect(),
+                    notes_by_language: localized_notes(&update.raw_json),
                 });
                 model.snapshot.phase = if update.is_some() {
                     Phase::Available
@@ -832,6 +849,22 @@ pub(crate) async fn install_update(
 mod tests {
     use super::*;
 
+    #[test]
+    fn localized_notes_accept_only_supported_nonblank_strings_and_bound_unicode_length() {
+        assert!(localized_notes(&serde_json::json!({ "notes": "Legacy" })).is_empty());
+        assert!(
+            localized_notes(&serde_json::json!({
+                "notes_by_language": { "ru": " \n ", "en": 42, "de": "Nicht unterstützt" }
+            }))
+            .is_empty()
+        );
+        let notes = localized_notes(&serde_json::json!({
+            "notes_by_language": { "ru": "Ж".repeat(MAX_NOTES_CHARS + 1), "en": "# Update" }
+        }));
+        assert_eq!(notes["ru"], "Ж".repeat(MAX_NOTES_CHARS));
+        assert_eq!(notes["en"], "# Update");
+    }
+
     fn candidate_service() -> Service {
         let service = Service::new(Mode::Enabled, "1.1.0".to_owned());
         service.edit(|model| {
@@ -840,6 +873,7 @@ mod tests {
                 token: "current-token".to_owned(),
                 version: "1.2.0".to_owned(),
                 notes: String::new(),
+                notes_by_language: BTreeMap::new(),
             });
         });
         service
@@ -1120,6 +1154,7 @@ mod tests {
             token: "current-token".to_owned(),
             version: "1.0.0".to_owned(),
             notes: String::new(),
+            notes_by_language: BTreeMap::new(),
         };
         assert!(require_consent(Some(&candidate), "current-token", true).is_ok());
         assert!(require_consent(Some(&candidate), "current-token", false).is_err());

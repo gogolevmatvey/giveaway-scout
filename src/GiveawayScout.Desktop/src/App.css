@@ -528,10 +528,6 @@ h2 {
   background: #2a3347;
 }
 
-.history-item:focus:not(:focus-visible) {
-  outline: none;
-}
-
 .history-item:disabled {
   cursor: wait;
   opacity: 0.7;
@@ -1578,8 +1574,31 @@ h2 {
 .history-item-layout { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: start; gap: 12px; }
 .history-open { display: flex; min-width: 0; align-items: flex-start; gap: 8px; width: 100%; padding: 0; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; }
 .history-open::after { content: ""; position: absolute; inset: 0; border-radius: 11px; }
+.history-list:focus:not(:focus-visible),
+.history-item:focus:not(:focus-visible),
+.history-list button:focus:not(:focus-visible),
 .history-open:focus-visible { outline: none; }
-.history-open:focus-visible::after { outline: 2px solid #7889db; outline-offset: -2px; }
+
+.history-list:focus-visible,
+.history-item:focus-visible,
+.history-list button:not(.history-open):focus-visible,
+.history-open:focus-visible::after {
+  outline: 2px solid #7889db;
+}
+
+.history-list:focus-visible,
+.history-item:focus-visible,
+.history-open:focus-visible::after {
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  .history-list:focus-visible,
+  .history-item:focus-visible,
+  .history-list button:not(.history-open):focus-visible,
+  .history-open:focus-visible::after { outline-color: Highlight; }
+}
+
 .history-item-title { display: flex; align-items: baseline; gap: 7px; }
 .history-item-title .unread-dot { align-self: flex-start; margin-top: 5px; }
 .history-item-main { flex: 1; }

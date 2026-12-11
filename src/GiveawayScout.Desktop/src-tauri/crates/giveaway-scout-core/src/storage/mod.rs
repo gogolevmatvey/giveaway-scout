@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS settings (
     givee_club_enabled INTEGER NOT NULL CHECK (givee_club_enabled IN (0, 1)),
     games_for_farm_enabled INTEGER NOT NULL CHECK (games_for_farm_enabled IN (0, 1)),
     games_for_farm_adult_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (games_for_farm_adult_notifications_enabled IN (0, 1)),
-    zeros_enabled INTEGER NOT NULL DEFAULT 0 CHECK (zeros_enabled IN (0, 1)),
+    zeros_enabled INTEGER NOT NULL DEFAULT 1 CHECK (zeros_enabled IN (0, 1)),
     free_steam_keys_enabled INTEGER NOT NULL DEFAULT 1 CHECK (free_steam_keys_enabled IN (0, 1)),
     gamer_power_enabled INTEGER NOT NULL DEFAULT 1 CHECK (gamer_power_enabled IN (0, 1)),
     epic_games_store_enabled INTEGER NOT NULL DEFAULT 0 CHECK (epic_games_store_enabled IN (0, 1)),
@@ -201,6 +201,7 @@ pub struct DatabaseRecoveryReport {
 
 pub struct Database {
     connection: Connection,
+    observation_session: Uuid,
 }
 
 impl Database {
@@ -289,7 +290,10 @@ impl Database {
         }
         transaction.commit()?;
 
-        let database = Self { connection };
+        let database = Self {
+            connection,
+            observation_session: Uuid::new_v4(),
+        };
         database.ensure_schema_version()?;
         history::ensure_indexes(&database.connection)?;
         if !new_profile {
@@ -610,6 +614,23 @@ impl Database {
             campaigns::epic::migrate(&transaction)?;
             transaction.execute(
                 "INSERT INTO schema_migrations(version, applied_at_utc) VALUES (21, ?1)",
+                [&applied_at_utc],
+            )?;
+        }
+        transaction.execute_batch(campaigns::steam::SCHEMA)?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (22, ?1)",
+            [&applied_at_utc],
+        )?;
+        let migrated_titles = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=23)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !migrated_titles {
+            campaigns::titles::migrate_givee_club_titles(&transaction)?;
+            transaction.execute(
+                "INSERT INTO schema_migrations(version, applied_at_utc) VALUES (23, ?1)",
                 [&applied_at_utc],
             )?;
         }
@@ -1040,6 +1061,15 @@ impl Database {
         items: &[GiveawayItem],
         successful_sources: &[GiveawaySource],
     ) -> Result<DiscoveryResult, StorageError> {
+        self.process_discovered_items_in_batch(items, successful_sources, None)
+    }
+
+    pub(crate) fn process_discovered_items_in_batch(
+        &mut self,
+        items: &[GiveawayItem],
+        successful_sources: &[GiveawaySource],
+        batch: Option<u64>,
+    ) -> Result<DiscoveryResult, StorageError> {
         let successful_sources: HashSet<_> = successful_sources.iter().copied().collect();
         if items
             .iter()
@@ -1054,6 +1084,7 @@ impl Database {
             });
         }
         let settings = self.settings()?;
+        let observation_batch = batch.map(|batch| format!("{}:{batch}", self.observation_session));
         let mut seen_keys = HashSet::new();
         let unique_items = items
             .iter()
@@ -1095,6 +1126,37 @@ impl Database {
             }
         }
         let first_seen_utc = now_utc()?;
+        let mut steam_discoveries = HashMap::new();
+        if settings.steam_db_enabled && successful_sources.contains(&GiveawaySource::SteamDb) {
+            for (_, item) in &unique_items {
+                if campaigns::steam::identity(item).is_none() {
+                    continue;
+                }
+                campaigns::steam::roll_over_ended_offer(&transaction, item, &first_seen_utc)?;
+                let (_, newly_created) = campaigns::upsert_member(&transaction, item)?;
+                let tracking = item.tracking_key();
+                campaigns::steam::observe(
+                    &transaction,
+                    &tracking,
+                    &first_seen_utc,
+                    observation_batch.as_deref(),
+                )?;
+                steam_discoveries.insert(tracking, newly_created);
+            }
+            campaigns::steam::forget_missing(
+                &transaction,
+                GiveawaySource::SteamDb,
+                &first_seen_utc,
+            )?;
+            if !steam_discoveries.is_empty() {
+                for tracking in campaigns::steam::reconcile_existing(&transaction, &first_seen_utc)?
+                {
+                    if let Some(newly_created) = steam_discoveries.get_mut(&tracking) {
+                        *newly_created = false;
+                    }
+                }
+            }
+        }
         let epic_country = settings
             .epic_games_country
             .as_deref()
@@ -1155,18 +1217,36 @@ impl Database {
             let tracked = tracking_key_exists(&transaction, &tracking_key)?;
             // Existing silent baseline entries are enriched too, because v12
             // only retained a title/tracking key and cannot identify duplicates.
-            let (mut campaign_id, mut new_campaign) =
-                if let Some(newly_created) = epic_discoveries.get(&tracking_key) {
-                    let campaign_id = transaction.query_row(
-                        "SELECT campaign_id FROM campaign_members WHERE tracking_key=?1",
-                        [&tracking_key],
-                        |row| row.get::<_, String>(0),
-                    )?;
-                    (campaign_id, *newly_created)
-                } else {
-                    campaigns::upsert_member(&transaction, item)?
-                };
+            let (mut campaign_id, mut new_campaign) = if let Some(newly_created) = epic_discoveries
+                .get(&tracking_key)
+                .or_else(|| steam_discoveries.get(&tracking_key))
+            {
+                let campaign_id = transaction.query_row(
+                    "SELECT campaign_id FROM campaign_members WHERE tracking_key=?1",
+                    [&tracking_key],
+                    |row| row.get::<_, String>(0),
+                )?;
+                (campaign_id, *newly_created)
+            } else {
+                campaigns::upsert_member(&transaction, item)?
+            };
             transaction.execute("INSERT INTO tracked_giveaways(tracking_key,source,source_id,title,first_seen_utc) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(tracking_key) DO UPDATE SET title=excluded.title",params![tracking_key,item.source.storage_name(),item.source_id,item.title,first_seen_utc])?;
+            if settings.steam_db_enabled && campaigns::steam::is_listing(item) {
+                campaigns::steam::observe(
+                    &transaction,
+                    &tracking_key,
+                    &first_seen_utc,
+                    observation_batch.as_deref(),
+                )?;
+                if let Some((id, _)) = campaigns::steam::reconcile_listing(
+                    &transaction,
+                    &tracking_key,
+                    &first_seen_utc,
+                )? {
+                    campaign_id = id;
+                    new_campaign = false;
+                }
+            }
             if let Some(country) = epic_country
                 && campaigns::epic::is_listing(item)
             {
@@ -1219,6 +1299,11 @@ impl Database {
         }
         if adult_baseline.is_some() {
             games_for_farm_adult::finish_check(&transaction)?;
+        }
+        for source in [GiveawaySource::FreeSteamKeys, GiveawaySource::GamerPower] {
+            if successful_sources.contains(&source) {
+                campaigns::steam::forget_missing(&transaction, source, &first_seen_utc)?;
+            }
         }
         set_metadata(&transaction, TRACKING_INITIALIZED_KEY, "true")?;
         transaction.execute(

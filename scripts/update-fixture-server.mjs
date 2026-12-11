@@ -109,6 +109,9 @@ export function verifyWithReleaseTool(stage, executable, expectedSha256) {
       previousVersion: '0.0.0', notes: stage.manifest.notes, pubDate: stage.manifest.pub_date,
       artifacts: [{ target: 'windows-x86_64', path: stage.signedFilename, signaturePath: 'package.sig',
         url: stage.manifest.platforms['windows-x86_64'].url }] };
+    if (Object.hasOwn(stage.manifest, 'notes_by_language')) {
+      input.notesByLanguage = stage.manifest.notes_by_language;
+    }
     fs.writeFileSync(path.join(temporary, 'release.json'), JSON.stringify(input), { flag: 'wx' });
     const output = path.join(temporary, 'verified');
     const result = spawnSync(executable, ['prepare', '--input', path.join(temporary, 'release.json'),

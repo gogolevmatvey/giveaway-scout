@@ -44,12 +44,18 @@ struct Offer {
     namespace: Option<String>,
     title: Option<String>,
     offer_type: String,
+    categories: Option<Vec<OfferCategory>>,
     promotions: Option<Promotions>,
     price: Option<Price>,
     catalog_ns: Option<CatalogNamespace>,
     product_slug: Option<String>,
     #[serde(default)]
     offer_mappings: Vec<PageMapping>,
+}
+
+#[derive(Deserialize)]
+struct OfferCategory {
+    path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -153,9 +159,24 @@ fn parse_offer(offer: &Offer, now: OffsetDateTime) -> Result<Vec<GiveawayItem>, 
     let Some(promotions) = &offer.promotions else {
         return Ok(Vec::new());
     };
-    if offer.offer_type != "BASE_GAME" {
-        return Ok(Vec::new());
-    }
+    let vaulted_slug = match offer.offer_type.as_str() {
+        "BASE_GAME" => None,
+        "OTHERS"
+            if offer.categories.as_deref().is_some_and(|categories| {
+                categories
+                    .iter()
+                    .any(|category| category.path.as_deref() == Some("freegames/vaulted"))
+            }) =>
+        {
+            // Unrevealed cards have no usable product slug. Their campaign slug
+            // leads to the holiday placeholder instead of the game or edition.
+            let Some(slug) = product_slug(offer) else {
+                return Ok(Vec::new());
+            };
+            Some(slug)
+        }
+        _ => return Ok(Vec::new()),
+    };
 
     let mut items = Vec::new();
     for promotion in promotions
@@ -182,7 +203,7 @@ fn parse_offer(offer: &Offer, now: OffsetDateTime) -> Result<Vec<GiveawayItem>, 
             .as_ref()
             .ok_or_else(|| incomplete("price"))?
             .total_price;
-        if price.original_price == 0 || price.discount_price != 0 {
+        if price.discount_price != 0 || (price.original_price == 0 && vaulted_slug.is_none()) {
             continue;
         }
         let namespace = identifier(offer.namespace.as_deref(), "namespace")?;
@@ -192,20 +213,19 @@ fn parse_offer(offer: &Offer, now: OffsetDateTime) -> Result<Vec<GiveawayItem>, 
             .as_deref()
             .and_then(|title| normalize_text(std::iter::once(title)))
             .ok_or_else(|| incomplete("title"))?;
-        let slug = offer
-            .catalog_ns
-            .iter()
-            .flat_map(|catalog| &catalog.mappings)
-            .chain(&offer.offer_mappings)
-            .find_map(|entry| {
-                (entry.page_type == "productHome" && valid_slug(&entry.page_slug))
-                    .then_some(entry.page_slug.as_str())
-            })
+        let slug = vaulted_slug
             .or_else(|| {
-                let slug = offer.product_slug.as_deref()?;
-                let slug = slug.strip_suffix("/home").unwrap_or(slug);
-                valid_slug(slug).then_some(slug)
+                offer
+                    .catalog_ns
+                    .iter()
+                    .flat_map(|catalog| &catalog.mappings)
+                    .chain(&offer.offer_mappings)
+                    .find_map(|entry| {
+                        (entry.page_type == "productHome" && valid_slug(&entry.page_slug))
+                            .then_some(entry.page_slug.as_str())
+                    })
             })
+            .or_else(|| product_slug(offer))
             .ok_or_else(|| incomplete("product link"))?;
 
         items.push(GiveawayItem {
@@ -237,6 +257,12 @@ fn identifier<'a>(
     value
         .filter(|value| valid_slug(value))
         .ok_or_else(|| incomplete(field))
+}
+
+fn product_slug(offer: &Offer) -> Option<&str> {
+    let slug = offer.product_slug.as_deref()?;
+    let slug = slug.strip_suffix("/home").unwrap_or(slug);
+    valid_slug(slug).then_some(slug)
 }
 
 fn valid_slug(value: &str) -> bool {

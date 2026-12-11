@@ -2,6 +2,7 @@ use giveaway_scout_core::{AppSettings, NotificationRecord};
 use serde::Serialize;
 use std::{
     borrow::Cow,
+    fmt,
     io::{self, Write},
 };
 
@@ -97,6 +98,10 @@ fn one_line(value: &str) -> String {
         .collect()
 }
 
+pub fn write_diagnostic(writer: &mut impl Write, message: fmt::Arguments<'_>) -> io::Result<()> {
+    writeln!(writer, "{}", one_line(&message.to_string()))
+}
+
 pub fn safe_notes(value: &str) -> String {
     value
         .chars()
@@ -144,6 +149,17 @@ mod tests {
         assert_eq!(
             safe_notes("Notes\n\u{1b}]8;;evil\u{7}"),
             "Notes\n ]8;;evil "
+        );
+    }
+
+    #[test]
+    fn diagnostic_writes_one_line_and_preserves_printable_unicode() {
+        let mut output = Vec::new();
+        let message = "Игра 🎮\tцена\r\nдетали\u{7f}\u{85}ok";
+        write_diagnostic(&mut output, format_args!("Source: {message}")).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Source: Игра 🎮 цена  детали  ok\n"
         );
     }
 

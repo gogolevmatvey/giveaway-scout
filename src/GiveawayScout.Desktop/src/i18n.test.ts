@@ -18,8 +18,8 @@ beforeAll(async () => {
 afterAll(() => vi.unstubAllGlobals());
 
 it.each([
-  ["ru", { code: "zerosConnectionLimit" }, "одно подключение на внешний IP"],
-  ["en", { code: "zerosConnectionLimit" }, "one connection per public IP"],
+  ["ru", { code: "zerosConnectionLimit" }, "Zeros отклонил подключение"],
+  ["en", { code: "zerosConnectionLimit" }, "Zeros rejected the connection"],
   ["ru", { code: "timeout" }, "не ответил вовремя"],
   ["en", { code: "timeout" }, "did not respond in time"],
   ["ru", { code: "connection" }, "Ошибка соединения с источником"],

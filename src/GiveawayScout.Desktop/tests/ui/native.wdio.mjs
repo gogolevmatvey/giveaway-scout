@@ -118,7 +118,7 @@ after(async () => {
 });
 
 test('choosing the first check mode saves it and starts the native monitor',async()=>{
-  for(const [mode,historyCount] of [['silent',0],['notifyCurrent',2]]) {
+  for(const [mode,historyCount] of [['silent',0],['notifyCurrent',3]]) {
     const onboardingRoot=await createProfile();
     const onboardingReport=path.join(report,'first-launch-'+mode);
     await fs.mkdir(onboardingReport);
@@ -132,6 +132,7 @@ test('choosing the first check mode saves it and starts the native monitor',asyn
       assert.equal(before.offerStartupChoice,false);
       assert.equal(before.settings.initialSyncMode,null);
       assert.equal(before.settings.startAtLogin,false);
+      assert.equal(before.settings.zerosEnabled,true);
       assert.equal(before.monitor.lastStartedAtUtc,null);
       assert.equal(await dialog().$('#first-launch-start-at-login').isExisting(),false);
       if(mode==='silent') {
@@ -146,7 +147,7 @@ test('choosing the first check mode saves it and starts the native monitor',asyn
       await dialog().waitForExist({reverse:true});
       await waitUntil(async()=>{
         const {counts,monitor}=await snapshot(onboardingApp);
-        return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc!==null&&counts.trackedGiveaways===2;
+        return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc!==null&&counts.trackedGiveaways===3;
       },'sources finish their first check automatically');
       const saved=await snapshot(onboardingApp);
       assert.equal(saved.settings.initialSyncMode,mode);
@@ -374,7 +375,8 @@ test('real Rust and SQLite: baseline, new giveaway, no duplicate, settings and h
   assert.equal(initialSettings.epicGamesStoreEnabled,false);
   assert.equal(initialSettings.epicGamesCountry,null);
   assert.equal(initialSettings.steamDbEnabled,true);
-  assert.equal((await snapshot()).counts.trackedGiveaways,2);
+  assert.equal(initialSettings.zerosEnabled,true);
+  assert.equal((await snapshot()).counts.trackedGiveaways,3);
   assert.equal((await snapshot()).counts.notificationHistory,0);
   assert.equal((await readEvents(root)).filter(e=>e.kind==='notification').length,0);
 
@@ -435,7 +437,7 @@ test('source failure is visible, preserves data and recovers',async () => {
   assert.equal(await app.browser.execute(()=>document.body.textContent.includes('UI_TEST_SOURCE_UNAVAILABLE')),false);
   assert.equal((await app.browser.$('.status-panel').getText()).includes('UI_TEST_SOURCE_UNAVAILABLE'),false);
   assert.equal(failed.counts.notificationHistory,1);
-  assert.equal(failed.counts.trackedGiveaways,3);
+  assert.equal(failed.counts.trackedGiveaways,4);
   await setScenario(root,'newGiveaway');
   await check();
   assert.equal((await snapshot()).monitor.lastError,null);
@@ -504,13 +506,11 @@ test('source details show a rounded keyboard focus outline without a mouse outli
   }
 },{timeout:120_000});
 
-test('Zeros opt-in uses real parser and SQLite: silent baseline, single alert, HTTP link and persisted settings',async () => {
-  const source=await app.browser.$('[data-source="zeros"] .source-row');
-  assert.equal(await source.getAttribute('aria-checked'),'false');
-  assert.match(await source.getText(),/HTTP/);
-  await source.click();
-  await waitUntil(async ()=>(await snapshot()).settings.zerosEnabled,'Zeros setting persisted');
-  await check();
+test('Zeros uses real parser and SQLite: silent baseline, single alert, HTTPS link and persisted opt-out',async () => {
+  const source=()=>app.browser.$('[data-source="zeros"] .source-row');
+  await source().scrollIntoView({block:'nearest'});
+  assert.equal(await source().getAttribute('aria-checked'),'true');
+  assert.equal(await source().$('div > span').getText(),'Steam');
   assert.equal((await snapshot()).counts.trackedGiveaways,4);
   assert.equal((await snapshot()).counts.notificationHistory,1);
   await setScenario(root,'zerosGiveaway');
@@ -519,46 +519,74 @@ test('Zeros opt-in uses real parser and SQLite: silent baseline, single alert, H
   const history=await app.browser.execute(()=>window.__TAURI_INTERNALS__.invoke('get_notification_history'));
   const record=history.find(item=>item.source==='zeros');
   assert.equal(record.title,'E2E Zeros new Steam game');
-  assert.equal(record.url,'http://zeros.group/free/');
+  assert.equal(record.url,'https://zeros.group/free/');
   await check();
   assert.equal((await snapshot()).counts.notificationHistory,2);
   await waitUntil(async ()=>(await readEvents(root)).filter(e=>e.kind==='notification').length===2,'Zeros notification request');
   await app.browser.$('.history-item.unread .history-open').click();
   await waitUntil(async ()=>(await snapshot()).counts.unreadNotifications===0,'Zeros marked read');
-  assert.equal((await readEvents(root)).filter(e=>e.kind==='openUrl').at(-1).url,'http://zeros.group/free/');
+  assert.equal((await readEvents(root)).filter(e=>e.kind==='openUrl').at(-1).url,'https://zeros.group/free/');
+  await source().scrollIntoView({block:'nearest'});
+  await source().click();
+  await waitUntil(async ()=>(await snapshot()).settings.zerosEnabled===false,'Zeros opt-out saved');
   await app.stop();app=null;app=await launchApp(root);
   await waitUntil(async ()=>(await snapshot()).monitor.lastSuccessfulCheckUtc!==null,'restart with Zeros');
-  assert.equal((await snapshot()).settings.zerosEnabled,true);
+  assert.equal((await snapshot()).settings.zerosEnabled,false);
+  assert.equal(await source().getAttribute('aria-checked'),'false');
   assert.equal((await snapshot()).counts.notificationHistory,2);
   assert.equal((await readEvents(root)).filter(e=>e.kind==='notification').length,2);
+  await source().scrollIntoView({block:'nearest'});
+  await source().click();
+  await waitUntil(async ()=>(await snapshot()).settings.zerosEnabled,'Zeros enabled again');
 },{timeout:90_000});
 
 test('native Zeros failure has a stable reason and switches between English and Russian',async()=>{
+  const {browser}=app;
+  const evidence=path.join(report,'zeros-source');
+  await fs.mkdir(evidence);
   await setScenario(root,'zerosConnectionLimit');
   await check();
-  assert.equal((await snapshot()).monitor.sourceFailures[0].reason.code,'zerosConnectionLimit');
-  await app.browser.$('[data-source="zeros"] .source-details summary').click();
-  await waitUntil(async()=>(await app.browser.$('[data-source="zeros"]').getText()).includes('one connection per public IP'),'English Zeros error');
-  assert.equal(await app.browser.$('main h1').isExisting(),false);
-  assert.equal(await app.browser.$('[data-source="giveeClub"] .source-row div > span').getText(),'Steam · Epic Games · GOG');
-  assert.equal(await app.browser.$('[data-source="gamesForFarm"] .source-row div > span').getText(),'Steam');
-  await app.browser.saveScreenshot(path.join(report,'compact-english-error.png'));
-  await app.browser.$('.header-button').click();
-  await selectSettingsSection(app.browser,'application');
-  await app.browser.$('button=Русский').click();
-  await app.browser.$('.dialog-actions .primary-button').click();
-  await app.browser.$('[role="dialog"]').waitForExist({reverse:true});
-  await waitUntil(async()=>(await app.browser.$('[data-source="zeros"]').getText()).includes('одно подключение на внешний IP'),'Russian Zeros error');
-  assert.equal(await app.browser.$('[data-source="zeros"] .source-diagnostic').isExisting(),false);
-  assert.equal(await app.browser.$$('[data-source="zeros"] .source-details p').length,1);
-  assert.equal(await app.browser.execute(()=>document.body.textContent.includes('Zeros permits')),false);
-  assert.match((await snapshot()).monitor.sourceFailures[0].message,/Zeros permits/);
-  await app.browser.saveScreenshot(path.join(report,'compact-russian-error.png'));
-  await app.browser.$('.header-button').click();
-  await selectSettingsSection(app.browser,'application');
-  await app.browser.$('button=English').click();
-  await app.browser.$('.dialog-actions .primary-button').click();
-  await app.browser.$('[role="dialog"]').waitForExist({reverse:true});
+  const failure=(await snapshot()).monitor.sourceFailures.find(entry=>entry.source==='zeros');
+  assert.equal(failure.reason.code,'zerosConnectionLimit');
+  assert.equal(failure.message,'Zeros rejected the connection; retry later');
+  assert.equal(await browser.$('main h1').isExisting(),false);
+  assert.equal(await browser.$('[data-source="giveeClub"] .source-row div > span').getText(),'Steam · Epic Games · GOG');
+  assert.equal(await browser.$('[data-source="gamesForFarm"] .source-row div > span').getText(),'Steam');
+  const original=await browser.getWindowRect();
+  const details=browser.$('[data-source="zeros"] .source-details');
+  const message=details.$('.setting-error');
+  for(const [language,expected] of [
+    ['en','Zeros rejected the connection. Try again later.'],
+    ['ru','Zeros отклонил подключение. Повторите проверку позже.'],
+  ]) {
+    if(language==='ru') {
+      await browser.$('.header-button').click();
+      await selectSettingsSection(browser,'application');
+      await browser.$('button=Русский').click();
+      await saveSettings(browser);
+    }
+    await waitUntil(()=>browser.execute(expected=>document.documentElement.lang===expected,language),'Zeros failure language '+language);
+    await details.waitForExist();
+    if(await details.getAttribute('open')===null) {
+      await details.$('summary').scrollIntoView({block:'nearest'});
+      await details.$('summary').click();
+    }
+    assert.equal(await message.getText(),expected);
+    assert.equal(await details.$$('.setting-error').length,1);
+    assert.equal(await browser.$('[data-source="zeros"] .source-diagnostic').isExisting(),false);
+    assert.equal(await browser.execute(text=>document.body.textContent.includes(text),failure.message),false);
+    for(const [width,height] of [[960,600],[1100,740]]) {
+      await setClientSize(browser,width,height);
+      await message.scrollIntoView({block:'nearest'});
+      await message.waitForDisplayed();
+      await browser.saveScreenshot(path.join(evidence,`${language}-${width}x${height}-failure.png`));
+    }
+  }
+  await browser.setWindowRect(original.x,original.y,original.width,original.height);
+  await browser.$('.header-button').click();
+  await selectSettingsSection(browser,'application');
+  await browser.$('button=English').click();
+  await saveSettings(browser);
   await setScenario(root,'zerosGiveaway');
   await check();
   assert.deepEqual((await snapshot()).monitor.sourceFailures,[]);
@@ -620,7 +648,28 @@ test('native settings footer stays visible; dirty draft is protected and localiz
       await selectSettingsSection(app.browser,'sources');
       await app.browser.saveScreenshot(path.join(controlsReport,language+'-'+width+'x'+height+'-sources-clean.png'));
       const zeros=app.browser.$('#source-enabled-zeros');
-      if(await zeros.isSelected())await app.browser.$('label[for="source-enabled-zeros"] > span').click();
+      assert.equal(await zeros.isSelected(),true);
+      if(width===960||width===1100) {
+        const scrollTop=await app.browser.execute(()=>document.querySelector('.settings-content').scrollTop);
+        if(height!==600) await setClientSize(app.browser,width,600);
+        const details=app.browser.$('[data-source-setting="zeros"] .settings-explanation');
+        const summary=details.$('summary');
+        await summary.scrollIntoView({block:'center'});
+        assert.equal(await summary.getText(),language==='ru'?'Подробнее о соединении':'Connection details');
+        await summary.click();
+        const explanation=details.$('p');
+        await explanation.waitForDisplayed();
+        assert.equal(await explanation.getText(),language==='ru'
+          ?'Лента загружается через защищённый WebSocket (WSS). Ссылки открываются по HTTPS.'
+          :'The feed uses a secure WebSocket (WSS). Links open over HTTPS.');
+        await explanation.scrollIntoView({block:'nearest'});
+        await app.browser.saveScreenshot(path.join(controlsReport,`${language}-${width}x600-zeros-connection.png`));
+        await summary.scrollIntoView({block:'nearest'});
+        await summary.click();
+        if(height!==600) await setClientSize(app.browser,width,height);
+        await app.browser.execute(offset=>{document.querySelector('.settings-content').scrollTop=offset;},scrollTop);
+      }
+      await app.browser.$('label[for="source-enabled-zeros"] > span').click();
       await app.browser.$('#check-interval-freeSteamKeys').setValue('1');
       await app.browser.execute(()=>document.querySelector('#source-enabled-freeSteamKeys').focus());
       assert.equal(await app.browser.$('.dialog-actions .primary-button').isEnabled(),false);
@@ -636,7 +685,7 @@ test('native settings footer stays visible; dirty draft is protected and localiz
       assert.equal(validation.pageOverflow,false,JSON.stringify(validation));assert.equal(validation.checked,true);assert.equal(validation.unchecked,true);
       await app.browser.saveScreenshot(path.join(controlsReport,language+'-'+width+'x'+height+'-sources-dirty-validation.png'));
       await app.browser.$('#check-interval-freeSteamKeys').setValue(String(initial.settings.sourceCheckIntervals.freeSteamKeys));
-      if(initial.settings.zerosEnabled)await app.browser.$('label[for="source-enabled-zeros"] > span').click();
+      await app.browser.$('label[for="source-enabled-zeros"] > span').click();
       assert.equal(await app.browser.$('.dialog-actions .primary-button').isEnabled(),false);
       await selectSettingsSection(app.browser,'application');
       const trigger=app.browser.$('#autostart-target');await trigger.scrollIntoView({block:'center'});
@@ -952,7 +1001,7 @@ test('independent source batches preserve page order, reverse notification order
   try {
     await startOrdering();
     assert.equal((await state()).counts.notificationHistory,0);
-    assert.equal((await state()).counts.trackedGiveaways,2);
+    assert.equal((await state()).counts.trackedGiveaways,3);
     await checkOrdering('orderFirst');
     const first=await history();
     const firstTitles=titles(first);
@@ -963,7 +1012,7 @@ test('independent source batches preserve page order, reverse notification order
       assert.deepEqual(firstRequests.filter(title=>title?.includes(prefix)),['C','B','A'].map(letter=>`Order ${prefix} ${letter}`));
     }
     await assertOrder(firstTitles,firstRequests);
-    assert.equal((await state()).counts.trackedGiveaways,8);
+    assert.equal((await state()).counts.trackedGiveaways,9);
     await orderingApp.stop();orderingApp=null;
     await startOrdering();
     assert.deepEqual(await assertOrder(firstTitles,firstRequests),first);
@@ -975,7 +1024,7 @@ test('independent source batches preserve page order, reverse notification order
     assert.deepEqual(secondRequests.slice(0,6),firstRequests);
     assert.deepEqual(new Set(secondRequests.slice(6)),new Set(['Order Givee D','Order Farm D']));
     await assertOrder(titles(second),secondRequests);
-    assert.equal((await state()).counts.trackedGiveaways,10);
+    assert.equal((await state()).counts.trackedGiveaways,11);
     await checkOrdering('orderSecond');
     assert.deepEqual(await assertOrder(titles(second),secondRequests),second);
     await orderingApp.stop();orderingApp=null;
@@ -1365,7 +1414,7 @@ test('main header only opens settings while real checks and history remain usabl
         assert.equal(await browser.execute(()=>document.documentElement.scrollWidth>innerWidth),false);
         assert.deepEqual(await browser.$$('.status-actions button').map(button=>button.getText()),[language==='ru'?'Настройки':'Settings']);
         const sources=await browser.execute(()=>[...document.querySelectorAll('.source-row strong')].map(element=>element.textContent));
-        assert.deepEqual(sources,['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Epic Games Store','Zeros']);
+        assert.deepEqual(sources,['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Zeros','Epic Games Store']);
         assert.equal(await browser.$('.source-actions .primary-button').isEnabled(),true);
         assert.equal(await historyAction().isDisplayed(),true);
         await browser.saveScreenshot(path.join(headerReport,`${language}-${width}x${height}-main.png`));
@@ -1393,7 +1442,7 @@ test('native source display order supports mouse dragging and survives restart',
   const orderRoot=await createProfile();
   const orderReport=path.join(report,'source-display-order');
   await fs.mkdir(orderReport);
-  const defaultOrder=['steamDb','freeSteamKeys','gamerPower','giveeClub','gamesForFarm','epicGamesStore','zeros'];
+  const defaultOrder=['steamDb','freeSteamKeys','gamerPower','giveeClub','gamesForFarm','zeros','epicGamesStore'];
   const movedOrder=[...defaultOrder.slice(1),defaultOrder[0]];
   let orderApp;
   let browser;
@@ -1455,9 +1504,9 @@ test('native source display order supports mouse dragging and survives restart',
     await interval().setValue('47');
     await editOrder().click();
     await orderList().waitForDisplayed();
-    const points=await browser.execute(()=>{
+    const points=await browser.execute(lastSource=>{
       const handle=document.querySelector('[data-source-order-item="steamDb"] [data-testid="source-order-handle"]');
-      const lastRow=document.querySelector('[data-source-order-item="zeros"]');
+      const lastRow=document.querySelector(`[data-source-order-item="${lastSource}"]`);
       const source=handle.getBoundingClientRect(),target=lastRow.getBoundingClientRect();
       const from={x:Math.round(source.left+source.width/2),y:Math.round(source.top+source.height/2)};
       const to={x:Math.round(target.left+target.width/2),y:Math.floor(target.bottom-6)};
@@ -1466,7 +1515,7 @@ test('native source display order supports mouse dragging and survives restart',
         width:innerWidth,height:innerHeight,dpr:devicePixelRatio,
         visible:handle.contains(document.elementFromPoint(from.x,from.y))&&lastRow.contains(document.elementFromPoint(to.x,to.y)),
       };
-    });
+    },defaultOrder.at(-1));
     assert.equal(points.visible,true,JSON.stringify(points));
     await browser.execute(()=>{
       window.sourceOrderPointerEvents=[];
@@ -1625,7 +1674,7 @@ test('a slow source does not delay fast history, manual checks coalesce and clea
     await waitUntil(async()=>{const snapshot=await state();return !snapshot.monitor.isChecking&&snapshot.monitor.lastSuccessfulCheckUtc;},'independent baseline');
     await setScenario(monitorRoot,'slowGivee');
     const started=await invoke('check_now');
-    assert.deepEqual(started.startedSources,['freeSteamKeys','giveeClub','gamesForFarm','gamerPower','steamDb']);
+    assert.deepEqual(started.startedSources,['freeSteamKeys','giveeClub','gamesForFarm','zeros','gamerPower','steamDb']);
     const second=await invoke('check_now');
     assert.ok(second.alreadyRunningSources.includes('giveeClub'));
     await waitUntil(async()=>(await state()).counts.notificationHistory===2,'fast FreeSteamKeys history while Givee waits',3_000);
@@ -1640,12 +1689,12 @@ test('a slow source does not delay fast history, manual checks coalesce and clea
     assert.ok(fast.lastSuccessfulCheckUtc,'source success remains recorded after its UI timestamps are removed');
     await setScenario(monitorRoot,'baseline');
     await invoke('clear_giveaway_data');
-    await waitUntil(async()=>{const snapshot=await state();return !snapshot.monitor.isChecking&&snapshot.counts.trackedGiveaways===2;},'silent baseline after cleanup');
+    await waitUntil(async()=>{const snapshot=await state();return !snapshot.monitor.isChecking&&snapshot.counts.trackedGiveaways===3;},'silent baseline after cleanup');
     await monitorApp.browser.pause(4_500);
     const cleared=await state();
     assert.equal(cleared.counts.notificationHistory,0);
     assert.equal(cleared.counts.unreadNotifications,0);
-    assert.equal(cleared.counts.trackedGiveaways,2,'stale delayed giveaway was not restored');
+    assert.equal(cleared.counts.trackedGiveaways,3,'stale delayed giveaway was not restored');
     assert.equal((await readEvents(monitorRoot)).filter(event=>event.kind==='notification').length,2,'cleanup and delayed result add no delivery');
     await fs.writeFile(path.join(monitorReport,'result.json'),JSON.stringify({started,second,during,cleared},null,2)+'\n');
   } finally {
@@ -1665,9 +1714,7 @@ test('native WebView2 layout keeps source and history controls reachable at orig
   try {
     layoutApp=await launchApp(layoutRoot);
     await waitUntil(async()=>{const snapshot=await state();return !snapshot.monitor.isChecking&&snapshot.monitor.lastSuccessfulCheckUtc;},'layout baseline');
-    const initial=await state();
-    await invoke('update_settings',{settings:{...initial.settings,zerosEnabled:true}});
-    await waitUntil(async()=>!(await state()).monitor.isChecking,'enabled layout sources settled');
+    assert.equal((await state()).settings.zerosEnabled,true);
     await setScenario(layoutRoot,'orderSecond');
     await invoke('check_now');
     await waitUntil(async()=>{const snapshot=await state();return !snapshot.monitor.isChecking&&snapshot.counts.notificationHistory>0;},'layout history from real source fixtures');
@@ -1713,7 +1760,7 @@ test('native WebView2 layout keeps source and history controls reachable at orig
         assert.equal(geometry.height,height);
         assert.equal(geometry.pageScroll,false,JSON.stringify(geometry));
         assert.equal(geometry.horizontalScroll,false,JSON.stringify(geometry));
-        assert.deepEqual(geometry.sourceNames,['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Epic Games Store','Zeros']);
+        assert.deepEqual(geometry.sourceNames,['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Zeros','Epic Games Store']);
         assert.ok(geometry.controls.every(rect=>rect.top>=0&&rect.bottom<=geometry.height&&rect.left>=0&&rect.right<=geometry.width),JSON.stringify(geometry));
         assert.ok(geometry.controls[0].bottom<=geometry.controls[1].top,JSON.stringify(geometry));
         assert.ok(geometry.controls[4].right<=geometry.controls[5].left,JSON.stringify(geometry));
@@ -1933,7 +1980,7 @@ test('real window focus and main-thread database polling cannot deadlock on sour
     for(let round=0;round<3;round++) {
       const token=await armAttentionRace(raceRoot);
       const started=await invoke('check_now');
-      assert.deepEqual(started.startedSources,['freeSteamKeys','giveeClub','gamesForFarm','gamerPower','steamDb']);
+      assert.deepEqual(started.startedSources,['freeSteamKeys','giveeClub','gamesForFarm','zeros','gamerPower','steamDb']);
       // Wait through the profile file, not WebDriver: the historic failure
       // blocks the UI thread. The in-process 20s watchdog exits only this owned
       // test child, leaving no stuck WebView or background process on failure.
@@ -1979,6 +2026,146 @@ test('real window focus and main-thread database polling cannot deadlock on sour
   } finally {
     try {if(raceApp) await raceApp.stop();}
     finally {await preserveProfile(raceRoot,raceReport);}
+  }
+},{timeout:120_000});
+
+test('native notification titles keep store and type in the history captions',async()=>{
+  const titleRoot=await createProfile(),evidence=path.join(report,'notification-titles');
+  await fs.mkdir(evidence);
+  const expected=[
+    {title:'Melstorm game',store:'Steam',kind:'Розыгрыш',prefix:'Новый розыгрыш'},
+    {title:'Drunken Goddess Reflux',store:'Steam',kind:'Розыгрыш',prefix:'Новый розыгрыш'},
+    {title:'Skull and Bones Deluxe Edition',store:'Epic Games',kind:'Раздача',prefix:'Новая раздача'},
+    {title:'Call of Juarez: Gunslinger',store:'Steam',kind:'Раздача',prefix:'Новая раздача'},
+  ];
+  const expectedCaptions=Object.fromEntries(expected.map(({title,store,kind})=>[title,`${store} · Givee Club · ${kind}`]));
+  const expectedToasts=expected.map(({title,prefix})=>`${prefix}: ${title}`).sort();
+  let target;
+  try {
+    target=await launchApp(titleRoot);
+    const {browser}=target;
+    await waitUntil(async()=>{
+      const {monitor}=await snapshot(target);
+      return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc!==null;
+    },'silent Givee Club baseline');
+    const {settings}=await snapshot(target);
+    await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings:{...settings,languageCode:'ru'}}),settings);
+    await setScenario(titleRoot,'notificationTitles');
+    await check(target);
+    const notifications=async()=> (await readEvents(titleRoot)).filter(event=>event.kind==='notification');
+    await waitUntil(async()=>(await notifications()).length>=expected.length,'four Givee Club notifications');
+    const toasts=(await notifications()).map(event=>event.title).sort();
+    assert.deepEqual(toasts,expectedToasts);
+
+    await waitUntil(()=>browser.execute(()=>document.querySelectorAll('.history-list .history-item-main small').length===4),'four Givee Club cards');
+    const measurements=[];
+    for (const [width,height] of [[960,600],[1100,740]]) {
+      await setClientSize(browser,width,height);
+      const viewport=await settledHistoryViewport(browser);
+      const captions=await browser.execute(()=>Object.fromEntries([...document.querySelectorAll('.history-list .history-item-main')].map(card=>[
+        card.querySelector('strong').textContent,card.querySelector('small').textContent.trim(),
+      ])));
+      assert.deepEqual(captions,expectedCaptions);
+      assert.equal(viewport.visible.length,expected.length);
+      assert.ok(viewport.visible.every(row=>row.top>=-1&&row.bottom<=viewport.height+1),'Each card and caption fits in the history viewport');
+      await browser.saveScreenshot(path.join(evidence,`ru-${width}x${height}-history.png`));
+      measurements.push({width,height,captions,visible:viewport.visible});
+    }
+    await fs.writeFile(path.join(evidence,'result.json'),JSON.stringify({toasts,measurements},null,2)+'\n');
+  } catch(error) {
+    if(target) await target.browser.saveScreenshot(path.join(evidence,'failure.png')).catch(()=>{});
+    throw error;
+  } finally {
+    try {if(target) await target.stop();}
+    finally {await preserveProfile(titleRoot,evidence);}
+  }
+},{timeout:120_000});
+
+test('native history shows focus rings for keyboard navigation and none for mouse scrolling',async()=>{
+  const focusRoot=await createProfile(),evidence=path.join(report,'history-focus');
+  await fs.mkdir(evidence);
+  let target;
+  try {
+    target=await launchApp(focusRoot);
+    const browser=target.browser;
+    await waitUntil(async()=>{
+      const {monitor}=await snapshot(target);
+      return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc!==null;
+    },'native history fixture baseline');
+    await setScenario(focusRoot,'largeHistory');
+    await check(target);
+    await waitUntil(async()=>(await snapshot(target)).counts.unreadNotifications===240,'native history fixture is populated');
+    await browser.$('.history-open').waitForDisplayed();
+    assert.equal(await browser.$('.history-list').getAttribute('tabindex'),'-1');
+    const helper=path.join(repository,'tests/GiveawayScout.WindowsUi/bin/Debug/net10.0-windows/GiveawayScout.WindowsUi.dll');
+    const input=async action=>{
+      const viewport=action==='tab'?null:await browser.execute(action=>{
+        const list=document.querySelector('.history-list'),rect=list.getBoundingClientRect();
+        return {width:innerWidth,height:innerHeight,dpr:devicePixelRatio,
+          x:Math.round(rect.left+list.clientWidth-(action==='click'?4:list.clientWidth/2)),
+          y:Math.round(rect.top+list.clientHeight/2)};
+      },action);
+      await promisify(execFile)(dotnet,[helper,'--history-focus',String(target.child.pid),action,focusRoot,JSON.stringify(viewport)],
+        {windowsHide:true,timeout:15_000});
+    };
+    const focus=(selector,pseudo)=>browser.execute(({selector,pseudo})=>{
+      const element=document.querySelector(selector);
+      if(!element)return null;
+      const style=getComputedStyle(element,pseudo);
+      return {focused:element===document.activeElement,visible:element.matches(':focus-visible'),
+        outline:style.outlineStyle,width:style.outlineWidth,color:style.outlineColor};
+    },{selector,pseudo});
+    const ring={focused:true,visible:true,outline:'solid',width:'2px',color:'rgb(120, 137, 219)'};
+    const measurements=[];
+    for(const [width,height] of [[1100,740],[960,600]]) {
+      await setClientSize(browser,width,height);
+      const label=width+'x'+height;
+      await browser.execute(()=>{
+        document.activeElement?.blur();
+        document.querySelector('.history-list').scrollTop=0;
+      });
+      await settledHistoryViewport(browser);
+      await input('click');
+      await waitUntil(async()=>(await focus('.history-list')).focused,'native gutter click focuses history');
+      const pointer=await focus('.history-list');
+      assert.equal(pointer.visible,false);
+      assert.equal(pointer.outline,'none');
+      await browser.saveScreenshot(path.join(evidence,label+'-pointer-click.png'));
+      await input('wheel');
+      await waitUntil(async()=>(await historyViewport(browser)).top>0,'native wheel scrolls history');
+      const wheel=await focus('.history-list');
+      assert.equal(wheel.outline,'none');
+      await browser.saveScreenshot(path.join(evidence,label+'-pointer-wheel.png'));
+
+      await browser.execute(()=>{
+        document.querySelector('.history-list').scrollTop=0;
+        document.querySelector('.history-toolbar button').focus({preventScroll:true});
+      });
+      await input('tab');
+      await waitUntil(async()=>(await focus('.history-open:focus','::after'))?.visible,'native Tab enters a history card');
+      const card=await focus('.history-open:focus','::after');
+      assert.deepEqual(card,ring);
+      await browser.saveScreenshot(path.join(evidence,label+'-keyboard-card.png'));
+      await input('tab');
+      await waitUntil(async()=>(await focus('.mark-read-button:focus'))?.visible,'native Tab reaches Mark read');
+      const button=await focus('.mark-read-button:focus');
+      assert.deepEqual(button,ring);
+      await browser.saveScreenshot(path.join(evidence,label+'-keyboard-read.png'));
+
+      // Programmatic list focus inherits keyboard modality and stays out of the Tab order.
+      await browser.execute(()=>document.querySelector('.history-list').focus({preventScroll:true}));
+      const list=await focus('.history-list');
+      assert.deepEqual(list,ring);
+      await browser.saveScreenshot(path.join(evidence,label+'-keyboard-list.png'));
+      measurements.push({width,height,pointer,wheel,card,button,list});
+    }
+    await fs.writeFile(path.join(evidence,'result.json'),JSON.stringify(measurements,null,2)+'\n');
+  } catch(error) {
+    if(target)await target.browser.saveScreenshot(path.join(evidence,'failure.png')).catch(()=>{});
+    throw error;
+  } finally {
+    try {if(target)await target.stop();}
+    finally {await preserveProfile(focusRoot,evidence);}
   }
 },{timeout:120_000});
 
@@ -2208,6 +2395,7 @@ test('restore defaults keeps the native profile until saving and persists Rust d
     assert.equal(defaults.logDirectory,null);
     assert.equal(defaults.gamerPowerEnabled,true);
     assert.equal(defaults.steamDbEnabled,true);
+    assert.equal(defaults.zerosEnabled,true);
     assert.equal(defaults.epicGamesStoreEnabled,true);
     assert.equal(defaults.epicGamesCountry,'US');
     await setScenario(resetRoot,'newGiveaway');
@@ -2225,7 +2413,7 @@ test('restore defaults keeps the native profile until saving and persists Rust d
       ...initial,
       sourceCheckIntervals:{...initial.sourceCheckIntervals,freeSteamKeys:15,giveeClub:45},
       httpTimeoutSeconds:60,httpRetryCount:4,epicGamesCountry:'DE',epicGamesStoreEnabled:false,
-      gamerPowerEnabled:false,steamDbEnabled:false,
+      gamerPowerEnabled:false,steamDbEnabled:false,zerosEnabled:false,
       automaticUpdateChecks:false,logMaxFileSizeMb:7,logFileCount:3,logDirectory:customLogs,
     }});
     await resetApp.stop();resetApp=null;
@@ -2246,11 +2434,13 @@ test('restore defaults keeps the native profile until saving and persists Rust d
       await reset().waitForEnabled();
       assert.equal(await reset().getText(),language==='ru'?'По умолчанию':'Restore defaults');
       assert.equal(await browser.$('#check-interval-freeSteamKeys').getValue(),'15');
+      assert.equal(await browser.$('#source-enabled-zeros').isSelected(),false);
       await reset().click();
       await save().waitForEnabled();
       assert.equal(await browser.$('#check-interval-freeSteamKeys').getValue(),String(defaults.sourceCheckIntervals.freeSteamKeys));
       assert.equal(await browser.$('#source-enabled-gamerPower').isSelected(),true);
       assert.equal(await browser.$('#source-enabled-steamDb').isSelected(),true);
+      assert.equal(await browser.$('#source-enabled-zeros').isSelected(),true);
       assert.equal(await browser.$('#source-enabled-epicGamesStore').isSelected(),true);
       assert.equal(await browser.$('#epic-games-country').getAttribute('data-value'),'DE');
       assert.equal(await browser.execute(()=>document.documentElement.lang),language);

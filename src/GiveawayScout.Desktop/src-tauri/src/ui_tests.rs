@@ -10,7 +10,7 @@ use std::{
 
 use giveaway_scout_core::sources::{
     EPIC_GAMES_STORE_FEED_ENDPOINT, GAMER_POWER_FEED_URL, GAMES_FOR_FARM_FEED_URL,
-    STEAM_DB_FEED_URL, STEAM_DB_STORE_REGION_URL, epic_games_store_feed_url,
+    STEAM_DB_FEED_URL, STEAM_DB_STORE_REGION_URL, ZEROS_FEED_URL, epic_games_store_feed_url,
 };
 use giveaway_scout_core::{AppSettings, InitialSyncMode, PageFetchError, PageFetcher};
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,7 @@ enum Scenario {
     EpicStoreOverlap,
     SteamDbGiveaways,
     SlowGivee,
+    NotificationTitles,
     LargeHistory,
     LargeHistoryNew,
 }
@@ -802,6 +803,12 @@ impl PageFetcher for UiPageFetcher {
             }
             "https://givee.club/ru" => {
                 let base = include_str!("../ui-fixtures/givee-baseline.html");
+                if matches!(scenario, Scenario::NotificationTitles) {
+                    return Ok(format!(
+                        "{base}{}",
+                        include_str!("../ui-fixtures/givee-notification-titles.html")
+                    ));
+                }
                 if matches!(scenario, Scenario::EpicStoreOverlap) {
                     return Ok(format!(
                         "{base}{}",
@@ -857,10 +864,10 @@ impl PageFetcher for UiPageFetcher {
                     baseline.into()
                 })
             }
-            "http://zeros.group/free/" if matches!(scenario, Scenario::ZerosConnectionLimit) => {
+            ZEROS_FEED_URL if matches!(scenario, Scenario::ZerosConnectionLimit) => {
                 Err(PageFetchError::ZerosConnectionLimit)
             }
-            "http://zeros.group/free/" => Ok(if matches!(scenario, Scenario::ZerosGiveaway) {
+            ZEROS_FEED_URL => Ok(if matches!(scenario, Scenario::ZerosGiveaway) {
                 include_str!("../ui-fixtures/zeros-new.json").into()
             } else {
                 include_str!("../ui-fixtures/zeros-baseline.json").into()

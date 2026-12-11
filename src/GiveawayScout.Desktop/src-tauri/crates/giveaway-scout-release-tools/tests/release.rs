@@ -70,6 +70,7 @@ impl Fixture {
                 version: "1.2.3".to_owned(),
                 previous_version: "1.2.2".to_owned(),
                 notes: "Plain text: <img src=x onerror=alert(1)>".to_owned(),
+                notes_by_language: Default::default(),
                 pub_date: "2020-01-01T00:00:00Z".to_owned(),
                 artifacts,
             },
@@ -123,6 +124,36 @@ impl Fixture {
 }
 
 #[test]
+fn stages_localized_notes_with_the_legacy_fallback() {
+    let mut fixture = Fixture::new();
+    fixture.input.notes_by_language = [
+        ("en".to_owned(), "# Update".to_owned()),
+        ("ru".to_owned(), "# Обновление".to_owned()),
+    ]
+    .into();
+    fixture.prepare().unwrap();
+    let latest: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.output.join("latest.json")).unwrap()).unwrap();
+    assert_eq!(latest["notes"], fixture.input.notes);
+    assert_eq!(
+        latest["notes_by_language"],
+        serde_json::json!({ "en": "# Update", "ru": "# Обновление" })
+    );
+    assert!(latest.get("notesByLanguage").is_none());
+}
+
+#[test]
+fn rejects_unknown_blank_and_oversized_localized_notes_before_staging() {
+    let mut fixture = Fixture::new();
+    fixture.input.notes_by_language = [("de".to_owned(), "Update".to_owned())].into();
+    fixture.fails("Unsupported release notes language: de");
+    fixture.input.notes_by_language = [("ru".to_owned(), " \n ".to_owned())].into();
+    fixture.fails("Empty or oversized release notes for ru");
+    fixture.input.notes_by_language = [("en".to_owned(), "X".repeat(20_001))].into();
+    fixture.fails("Empty or oversized release notes for en");
+}
+
+#[test]
 fn verifies_all_five_signatures_and_copies_the_exact_bytes_without_claiming_release_readiness() {
     let fixture = Fixture::new();
     let report = fixture.prepare().unwrap();
@@ -150,6 +181,7 @@ fn verifies_all_five_signatures_and_copies_the_exact_bytes_without_claiming_rele
         serde_json::from_slice(&fs::read(fixture.output.join("latest.json")).unwrap()).unwrap();
     assert_eq!(latest["version"], "1.2.3");
     assert_eq!(latest["notes"], fixture.input.notes);
+    assert!(latest.get("notes_by_language").is_none());
     assert_eq!(latest["platforms"].as_object().unwrap().len(), 5);
     for file in report.files {
         let bytes = fs::read(fixture.output.join("packages").join(&file.filename)).unwrap();
