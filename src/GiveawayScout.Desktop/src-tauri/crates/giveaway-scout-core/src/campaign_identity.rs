@@ -206,7 +206,7 @@ pub fn steam_store_app_id(value: &str) -> Option<u64> {
         return None;
     }
     let mut parts = url.path().trim_end_matches('/').split('/');
-    if parts.next()? != "" || parts.next()? != "app" {
+    if !parts.next()?.is_empty() || parts.next()? != "app" {
         return None;
     }
     let id = numeric_identifier(parts.next()?)?;
