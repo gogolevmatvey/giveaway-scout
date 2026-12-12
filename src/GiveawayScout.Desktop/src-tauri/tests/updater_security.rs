@@ -153,6 +153,11 @@ fn generated_manifest_for_profile(profile: giveaway_scout_release_tools::Release
         previous_version: "1.2.2".to_owned(),
         pub_date: "2020-01-01T00:00:00Z".to_owned(),
         notes: "Plain release text".to_owned(),
+        notes_by_language: [
+            ("ru".to_owned(), "Обновление".to_owned()),
+            ("en".to_owned(), "Update".to_owned()),
+        ]
+        .into(),
         artifacts,
     };
     let input_path = temporary.path().join("release.json");
@@ -180,6 +185,11 @@ fn generated_manifest_for_profile(profile: giveaway_scout_release_tools::Release
             .restore_update(raw.clone())
             .unwrap()
             .unwrap();
+        assert_eq!(update.raw_json["notes"], input.notes);
+        assert_eq!(
+            update.raw_json["notes_by_language"],
+            serde_json::json!(input.notes_by_language)
+        );
         update.verify(PAYLOAD).unwrap();
     }
 }
