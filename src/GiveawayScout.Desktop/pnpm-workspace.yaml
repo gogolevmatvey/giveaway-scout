@@ -3,8 +3,8 @@ packages:
 
 # Remove vulnerable ranges still declared by these development tools.
 overrides:
-  mocha@12.0.3>glob: 14.0.7
-  mocha@12.0.3>minimatch: 11.0.10
+  mocha@12.0.3>glob: 14.0.9
+  mocha@12.0.3>minimatch: 11.0.12
   archiver@8.0.0>readdir-glob: 4.0.0
   cheerio-select@2.1.0>css-what: 8.1.0
   css-select@5.2.2>css-what: 8.1.0
@@ -15,8 +15,3 @@ allowBuilds:
   # Browser tests use Chrome; Edge/Gecko drivers must not download at install time.
   edgedriver: false
   geckodriver: false
-
-minimumReleaseAgeExclude:
-  - '@tanstack/query-core@5.108.5'
-  - '@tanstack/react-query@5.108.5'
-  - lucide-react@1.88.0

@@ -352,10 +352,11 @@ impl StagedInstaller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minisign::{KeyAlgorithm, KeyPair};
     use std::io::Cursor;
 
     fn signed(comment: &str) -> (String, String, Vec<u8>) {
-        let keys = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
         let bytes = b"ephemeral signed fixture, never an executable".to_vec();
         let signature = minisign::sign(
             Some(&keys.pk),

@@ -1,12 +1,13 @@
 //! Real signature/version verification. Mock runtime is only application plumbing.
 //! No network, installer, window, profile database or production signing key.
 use base64::{Engine, engine::general_purpose::STANDARD};
+use minisign::{KeyAlgorithm, KeyPair};
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 
 const PAYLOAD: &[u8] = b"Giveaway Scout updater verification fixture - never an installer";
 
 fn signed_fixture(comment: &str) -> (String, String) {
-    let keys = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
     let key = STANDARD.encode(keys.pk.to_box().unwrap().into_string());
     let signature = minisign::sign(
         Some(&keys.pk),
@@ -112,7 +113,7 @@ fn windows_only_manifest_is_consumable_without_offering_experimental_platform_up
 fn generated_manifest_for_profile(profile: giveaway_scout_release_tools::ReleaseProfile) {
     use giveaway_scout_release_tools::{Artifact, ReleaseInput, TARGETS, prepare};
     let temporary = tempfile::tempdir().unwrap();
-    let keys = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
     let public_key = STANDARD.encode(keys.pk.to_box().unwrap().into_string());
     let public_path = temporary.path().join("updater.pub");
     std::fs::write(&public_path, &public_key).unwrap();

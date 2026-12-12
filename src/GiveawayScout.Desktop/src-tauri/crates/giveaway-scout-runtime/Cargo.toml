@@ -13,10 +13,10 @@ fern = "0.7.1"
 log = "0.4.35"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "system-proxy"] }
 scraper = { version = "0.29.0", default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
-tokio = { version = "~1.53.3", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "~1.53.4", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

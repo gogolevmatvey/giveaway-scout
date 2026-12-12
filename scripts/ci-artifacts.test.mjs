@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { binaryTarget, onlyPackage, requireHost, requireRunner, requireVersions, targets } from './ci-artifacts.mjs';
+import { binaryTarget, onlyPackage, pinnedNodeVersion, requireHost, requireRunner, requireVersions, targets } from './ci-artifacts.mjs';
 
 test('exactly the five planned native targets are supported',()=>{
   assert.equal(Object.keys(targets).length,5);
@@ -41,8 +41,17 @@ test('macOS requires ARM64 Mach-O; malformed binaries do not pass',()=>{
   const truncated=Buffer.alloc(64); truncated.write('MZ'); truncated.writeUInt32LE(10000,0x3c);
   assert.throws(()=>binaryTarget(truncated));
 });
+test('CI and the HTTPS update fixture use the project tool versions',()=>{
+  const read=file=>fs.readFileSync(new URL(file,import.meta.url),'utf8');
+  const workflow=read('../.github/workflows/desktop-candidate.yml');
+  const pkg=JSON.parse(read('../src/GiveawayScout.Desktop/package.json'));
+  assert.equal(workflow.match(/^  NODE_VERSION: (\S+)$/m)?.[1],pinnedNodeVersion);
+  assert.equal('pnpm@'+workflow.match(/^  PNPM_VERSION: (\S+)$/m)?.[1],pkg.packageManager);
+  const fixture=read('./initialize-update-test-vm.ps1');
+  assert.equal(fixture.match(/\$nodeVersion -cne '([^']+)'/)?.[1],pinnedNodeVersion);
+});
 test('app/tool versions must be pinned and consistent',()=>{
-  const pkg={version:'0.1.0',packageManager:'pnpm@12.26.0'};
+  const pkg={version:'0.1.0',packageManager:'pnpm@12.29.0'};
   const cargo='version = "0.1.0"\nrust-version = "1.99.1"\n'; const toolchain='channel = "1.100.1"\n';
   assert.equal(requireVersions(pkg,{version:'0.1.0'},cargo,toolchain).rust,'1.100.1');
   assert.throws(()=>requireVersions(pkg,{version:'0.2.0'},cargo,toolchain));

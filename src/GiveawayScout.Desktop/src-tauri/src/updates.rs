@@ -848,6 +848,7 @@ pub(crate) async fn install_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minisign::{KeyAlgorithm, KeyPair};
 
     #[test]
     fn localized_notes_accept_only_supported_nonblank_strings_and_bound_unicode_length() {
@@ -1084,7 +1085,7 @@ mod tests {
 
     fn test_public_key() -> String {
         // Test-only, one-time keys remain in memory. Never configure them for a release.
-        let keys = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
         STANDARD.encode(keys.pk.to_box().unwrap().into_string())
     }
 

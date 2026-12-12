@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+export const pinnedNodeVersion = '26.15.0';
 export const targets = Object.freeze({
   'windows-x86_64': { platform:'win32', arch:'x64', rust:'x86_64-pc-windows-msvc' },
   'windows-aarch64': { platform:'win32', arch:'arm64', rust:'aarch64-pc-windows-msvc' },
@@ -74,7 +75,7 @@ export function verify(id) {
     JSON.parse(fs.readFileSync(path.join(tauri,'tauri.conf.json'))),
     fs.readFileSync(path.join(tauri,'Cargo.toml'),'utf8'),
     fs.readFileSync(path.join(desktop,'rust-toolchain.toml'),'utf8'));
-  assert.equal(process.versions.node, '26.14.0', 'Use the pinned Node.js LTS');
+  assert.equal(process.versions.node, pinnedNodeVersion, 'Use the pinned Node.js LTS');
   const compiler = command('rustc',['-vV']);
   assert(compiler.split(/\r?\n/).includes(`host: ${target.rust}`), 'Rust host is not the native target');
   assert(compiler.split(/\r?\n/).includes(`release: ${pins.rust}`), 'Unexpected Rust version');

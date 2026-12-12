@@ -5,7 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use giveaway_scout_release_tools::{
     Artifact, ReleaseInput, ReleaseProfile, TARGETS, prepare, verify_signature,
 };
-use minisign::KeyPair;
+use minisign::{KeyAlgorithm, KeyPair};
 use sha2::{Digest, Sha256};
 
 fn expected_sha256(bytes: &[u8]) -> String {
@@ -27,7 +27,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let keys = KeyPair::generate_unencrypted_keypair().unwrap();
+        let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
         let public_path = directory.path().join("updater.pub");
         fs::write(
             &public_path,
@@ -222,7 +222,7 @@ fn rejects_changed_package_bytes() {
 #[test]
 fn rejects_another_public_key() {
     let fixture = Fixture::new();
-    let other = KeyPair::generate_unencrypted_keypair().unwrap();
+    let other = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
     fs::write(
         &fixture.public_path,
         STANDARD.encode(other.pk.to_box().unwrap().into_string()),

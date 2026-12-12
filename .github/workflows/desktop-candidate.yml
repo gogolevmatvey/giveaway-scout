@@ -18,8 +18,8 @@ concurrency:
   group: desktop-candidate-${{ github.ref }}
   cancel-in-progress: false
 env:
-  NODE_VERSION: 26.14.0
-  PNPM_VERSION: 12.26.0
+  NODE_VERSION: 26.15.0
+  PNPM_VERSION: 12.29.0
   RUST_VERSION: 1.100.1
   CARGO_BUILD_JOBS: 2
 

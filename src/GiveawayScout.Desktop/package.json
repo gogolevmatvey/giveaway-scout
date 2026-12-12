@@ -4,7 +4,7 @@
   "version": "1.4.0",
   "license": "MIT",
   "type": "module",
-  "packageManager": "pnpm@12.26.0",
+  "packageManager": "pnpm@12.29.0",
   "scripts": {
     "dev": "node ./node_modules/vite/bin/vite.js",
     "build": "node ./node_modules/typescript/bin/tsc --noEmit && node ./node_modules/typescript/bin/tsc --noEmit -p tsconfig.node.json && node ./node_modules/vite/bin/vite.js build",
@@ -18,10 +18,10 @@
     "tauri": "node ./scripts/tauri.mjs"
   },
   "dependencies": {
-    "@tanstack/react-query": "5.108.5",
+    "@tanstack/react-query": "5.108.7",
     "@tauri-apps/api": "2.13.0",
-    "i18next": "27.2.11",
-    "lucide-react": "1.88.0",
+    "i18next": "27.2.12",
+    "lucide-react": "1.91.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-i18next": "18.0.3",
@@ -29,7 +29,7 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.0",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.1",
@@ -38,7 +38,7 @@
     "@wdio/mocha-framework": "10.2.0",
     "@wdio/spec-reporter": "10.2.0",
     "typescript": "7.0.2",
-    "vite": "8.4.1",
+    "vite": "8.4.2",
     "vitest": "5.1.2",
     "webdriverio": "10.2.0"
   }

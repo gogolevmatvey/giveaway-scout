@@ -176,7 +176,7 @@ if ($StateDirectory.StartsWith($InputDirectory.TrimEnd('\') + '\', [StringCompar
     $StateDirectory -ieq $InputDirectory) { throw 'Private state must be outside the read-only release input.' }
 if (Test-Path -LiteralPath $StateDirectory) { throw 'Use a new private state directory for each fixture run.' }
 $nodeVersion = & $NodePath -p 'process.versions.node'
-if ($LASTEXITCODE -ne 0 -or $nodeVersion -notmatch '^24\.') { throw 'Use the checked Node 24 runtime.' }
+if ($LASTEXITCODE -ne 0 -or $nodeVersion -cne '26.15.0') { throw 'Use the checked Node.js 26.15.0 LTS runtime.' }
 $server = Join-Path $PSScriptRoot 'update-fixture-server.mjs'
 $arguments = @($server, '--input-directory', $InputDirectory, '--expected-version', $ExpectedVersion,
     '--expected-manifest-sha256', $ExpectedManifestSha256, '--expected-verification-sha256', $ExpectedVerificationSha256,
