@@ -2095,7 +2095,7 @@ test('native history shows focus rings for keyboard navigation and none for mous
     await setScenario(focusRoot,'largeHistory');
     await check(target);
     await waitUntil(async()=>(await snapshot(target)).counts.unreadNotifications===240,'native history fixture is populated');
-    await browser.$('.history-open').waitForDisplayed();
+    await browser.$('.history-item[aria-posinset="1"] .history-open').waitForDisplayed();
     assert.equal(await browser.$('.history-list').getAttribute('tabindex'),'-1');
     const helper=path.join(repository,'tests/GiveawayScout.WindowsUi/bin/Debug/net10.0-windows/GiveawayScout.WindowsUi.dll');
     const input=async action=>{

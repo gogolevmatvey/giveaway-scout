@@ -2006,7 +2006,7 @@ test('history page failures offer retry, retain loaded rows and clearing discard
 
 test('history focus is hidden for pointer scrolling and visible for keyboard navigation',async()=>{
   await browser.url(server.url+'?history');
-  await browser.$('.history-open').waitForDisplayed();
+  await browser.$('.history-item[aria-posinset="1"] .history-open').waitForDisplayed();
   assert.equal(await browser.$('.history-list').getAttribute('tabindex'),'-1');
   const outline=(selector,pseudo)=>browser.execute(({selector,pseudo})=>{
     const element=document.querySelector(selector);
