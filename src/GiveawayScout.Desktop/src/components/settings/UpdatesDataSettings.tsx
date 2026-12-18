@@ -58,8 +58,8 @@ export function UpdatesDataSettings({
           <small>{t("automaticUpdateChecksDescription")}</small>
         </span>
       </label>
-      <fieldset className="settings-group setting-card-block app-updates">
-        <legend>{t("appUpdates")}</legend>
+      <div className="settings-group setting-card-block app-updates" role="group" aria-labelledby="app-updates-heading">
+        <h3 id="app-updates-heading" className="setting-card-heading">{t("appUpdates")}</h3>
         <p>{t("installedVersion", { version: update?.currentVersion ?? version ?? "—" })}</p>
         {update?.mode !== "enabled" && <p className="setting-hint">{t(
           update?.mode === "development" ? "updatesDevelopment" :
@@ -87,7 +87,7 @@ export function UpdatesDataSettings({
           {updatePhase === "installing" && <p role="status">{t("installingUpdate")}</p>}
           {(update.lastError || updates.requestFailed) && <p className="setting-error" role="alert">{t("updateFailed")}</p>}
         </>}
-      </fieldset>
+      </div>
 
       <div className="settings-group setting-card-block data-settings">
         <div className="data-summary">

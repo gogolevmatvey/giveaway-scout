@@ -1,10 +1,11 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RunDirectory,
-    [Parameter(Mandatory)][ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics')][string]$Suite,
+    [Parameter(Mandatory)][ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe')][string]$Suite,
     [ValidateSet('auto', 'ru', 'en')][string]$Language = 'auto',
     [switch]$HistoryFocusOnly,
     [switch]$NotificationTitlesOnly,
+    [switch]$DataSizesOnly,
     [switch]$UninstallConfirmation
 )
 
@@ -12,7 +13,10 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($HistoryFocusOnly -and $Suite -ne 'NativeUi') { throw '-HistoryFocusOnly applies only to NativeUi.' }
 if ($NotificationTitlesOnly -and $Suite -ne 'NativeUi') { throw '-NotificationTitlesOnly applies only to NativeUi.' }
-if ($HistoryFocusOnly -and $NotificationTitlesOnly) { throw 'Select only one NativeUi scenario.' }
+if ($DataSizesOnly -and $Suite -ne 'NativeUi') { throw '-DataSizesOnly applies only to NativeUi.' }
+if (@($HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly).Where({ $_.IsPresent }).Count -gt 1) {
+    throw 'Select only one NativeUi scenario.'
+}
 if ($UninstallConfirmation -and ($Suite -ne 'InstallerUi' -or $Language -eq 'auto')) {
     throw '-UninstallConfirmation requires InstallerUi and -Language ru or en.'
 }
@@ -29,6 +33,7 @@ $reportDirectory = switch ($Suite) {
     'NativeUi' { 'reports/native' }
     'InstallerUi' { 'artifacts/installer-ui' }
     'PreviewDiagnostics' { 'reports/preview' }
+    'FanaticalProbe' { 'reports/fanatical' }
 }
 $stdout = Join-Path $RunDirectory 'reports/stdout.log'
 $stderr = Join-Path $RunDirectory 'reports/stderr.log'
@@ -80,11 +85,34 @@ function Assert-GuestDesktop {
 
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
 public static class GiveawayScoutGuestDesktop
 {
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    private delegate bool EnumWindowsProc(IntPtr window, IntPtr context);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr context);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    public static IntPtr[] VisibleWindows()
+    {
+        var windows = new List<IntPtr>();
+        if (!EnumWindows(delegate(IntPtr window, IntPtr context) {
+            if (IsWindowVisible(window)) windows.Add(window);
+            return true;
+        }, IntPtr.Zero))
+            throw new InvalidOperationException("Could not enumerate the guest windows.");
+        return windows.ToArray();
+    }
+
     [DllImport("user32.dll")]
     private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
 
@@ -170,14 +198,27 @@ try {
     $env:TMP = $temp
 
     Assert-GuestDesktop
-    $dotnet = Require-BundleFile 'tools/dotnet/dotnet.exe'
-    if ($Suite -eq 'NativeUi') {
+    if ($Suite -ne 'FanaticalProbe') { $dotnet = Require-BundleFile 'tools/dotnet/dotnet.exe' }
+    if ($Suite -eq 'FanaticalProbe') {
+        $executable = Require-BundleFile 'fanatical_probe.exe'
+        $workDirectory = $RunDirectory
+        $env:GIVEAWAY_SCOUT_VM_PROBE = Split-Path -Leaf $RunDirectory
+        $arguments = @('--vm-probe')
+        $output = Join-Path $RunDirectory $reportDirectory
+        [IO.Directory]::CreateDirectory($output) | Out-Null
+        $initialWindows = [GiveawayScoutGuestDesktop]::VisibleWindows()
+        $foreground = [GiveawayScoutGuestDesktop]::GetForegroundWindow()
+        $samples = 0
+        $focusChanged = $false
+        $newVisibleWindows = 0
+    } elseif ($Suite -eq 'NativeUi') {
         $entry = Require-BundleFile 'src/GiveawayScout.Desktop/scripts/run-native-ui.mjs'
         $executable = Require-BundleFile 'tools/node/node.exe'
         $workDirectory = Join-Path $RunDirectory 'src/GiveawayScout.Desktop'
         $arguments = @(('"{0}"' -f $entry), '--no-build', '--prebuilt')
         if ($HistoryFocusOnly) { $arguments += '--history-focus-only' }
         if ($NotificationTitlesOnly) { $arguments += '--notification-titles-only' }
+        if ($DataSizesOnly) { $arguments += '--data-sizes-only' }
         $env:GIVEAWAY_SCOUT_DOTNET = $dotnet
         $env:GIVEAWAY_SCOUT_UI_REPORT = Join-Path $RunDirectory $reportDirectory
     } elseif ($Suite -eq 'PreviewDiagnostics') {
@@ -208,7 +249,30 @@ try {
     }
 
     $process = Start-Process -FilePath $executable -ArgumentList $arguments -WorkingDirectory $workDirectory `
-        -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -Wait
+        -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -Wait:($Suite -ne 'FanaticalProbe')
+    if ($Suite -eq 'FanaticalProbe') {
+        $null = $process.Handle
+        # Observe the entire desktop, including any WebView2 child processes.
+        # Store only counts, never guest window handles, titles or contents.
+        do {
+            $samples++
+            if ([GiveawayScoutGuestDesktop]::GetForegroundWindow() -ne $foreground) { $focusChanged = $true }
+            $added = @([GiveawayScoutGuestDesktop]::VisibleWindows() | Where-Object { $_ -notin $initialWindows })
+            $newVisibleWindows = [Math]::Max($newVisibleWindows, $added.Count)
+        } until ($process.WaitForExit(50))
+        $process.WaitForExit()
+        if ($process.ExitCode -eq 0) {
+            $receipt = [IO.File]::ReadAllText($stdout, $utf8) | ConvertFrom-Json
+            if ($receipt.runId -cne $env:GIVEAWAY_SCOUT_VM_PROBE) { throw 'Incorrect probe run ID.' }
+            $receipt | Add-Member -NotePropertyMembers @{
+                probeSha256 = (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash
+                samples = $samples
+                focusChanged = $focusChanged
+                newVisibleWindows = $newVisibleWindows
+            }
+            [IO.File]::WriteAllText((Join-Path $output 'diagnostic.json'), ($receipt | ConvertTo-Json -Depth 12), $utf8)
+        }
+    }
     $status.exitCode = $process.ExitCode
     if ($status.exitCode -eq 0) {
         $status.state = 'succeeded'

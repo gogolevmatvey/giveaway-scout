@@ -9,6 +9,7 @@ export const sourceCatalog = [
   { source: "gamerPower", name: "GamerPower", descriptionKey: "gamerPowerDescription", settingKey: "gamerPowerEnabled" },
   { source: "epicGamesStore", name: "Epic Games Store", descriptionKey: "epicGamesStoreDescription", settingKey: "epicGamesStoreEnabled" },
   { source: "steamDb", name: "SteamDB", descriptionKey: "steamDbDescription", settingKey: "steamDbEnabled" },
+  { source: "fanatical", name: "Fanatical", descriptionKey: "fanaticalDescription", settingKey: "fanaticalEnabled" },
 ] as const;
 
 export function normalizeSource(source: string): GiveawaySource | null {
@@ -49,6 +50,6 @@ export function notificationStoreAndOrigin(
 
 export function notificationDetectorNames(notification: NotificationRecord): string | null {
   const origin = notification.originSource ?? normalizeSource(notificationOriginName(notification) ?? "");
-  if (origin) return null;
-  return detectedSources(notification).map(sourceName).join(", ") || null;
+  if (origin && origin !== "fanatical") return null;
+  return detectedSources(notification).filter(source => source !== origin).map(sourceName).join(", ") || null;
 }

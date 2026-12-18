@@ -370,18 +370,19 @@ test('real Rust and SQLite: baseline, new giveaway, no duplicate, settings and h
   assert.equal(sourceEdge.rightPixelIsRow,true,JSON.stringify(sourceEdge));
   await app.browser.saveScreenshot(path.join(report,'startup-compact.png'));
   const initialSettings=(await snapshot()).settings;
-  assert.deepEqual(initialSettings.sourceCheckIntervals,{freeSteamKeys:60,giveeClub:60,gamesForFarm:60,zeros:60,gamerPower:60,epicGamesStore:60,steamDb:60});
+  assert.deepEqual(initialSettings.sourceCheckIntervals,{freeSteamKeys:60,giveeClub:60,gamesForFarm:60,zeros:60,gamerPower:60,epicGamesStore:60,steamDb:60,fanatical:60});
   assert.equal(initialSettings.gamerPowerEnabled,true);
   assert.equal(initialSettings.epicGamesStoreEnabled,false);
   assert.equal(initialSettings.epicGamesCountry,null);
   assert.equal(initialSettings.steamDbEnabled,true);
+  assert.equal(initialSettings.fanaticalEnabled,false);
   assert.equal(initialSettings.zerosEnabled,true);
   assert.equal((await snapshot()).counts.trackedGiveaways,3);
   assert.equal((await snapshot()).counts.notificationHistory,0);
   assert.equal((await readEvents(root)).filter(e=>e.kind==='notification').length,0);
 
   await app.browser.$('.header-button').click();
-  const expectedIntervals={freeSteamKeys:15,giveeClub:120,gamesForFarm:45,zeros:90,gamerPower:35,epicGamesStore:50,steamDb:75};
+  const expectedIntervals={freeSteamKeys:15,giveeClub:120,gamesForFarm:45,zeros:90,gamerPower:35,epicGamesStore:50,steamDb:75,fanatical:30};
   for(const [source, minutes] of Object.entries(expectedIntervals)) {
     await app.browser.$('#check-interval-'+source).setValue(String(minutes));
   }
@@ -1414,7 +1415,7 @@ test('main header only opens settings while real checks and history remain usabl
         assert.equal(await browser.execute(()=>document.documentElement.scrollWidth>innerWidth),false);
         assert.deepEqual(await browser.$$('.status-actions button').map(button=>button.getText()),[language==='ru'?'Настройки':'Settings']);
         const sources=await browser.execute(()=>[...document.querySelectorAll('.source-row strong')].map(element=>element.textContent));
-        assert.deepEqual(sources,['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Zeros','Epic Games Store']);
+        assert.deepEqual(sources,['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Zeros','Fanatical','Epic Games Store']);
         assert.equal(await browser.$('.source-actions .primary-button').isEnabled(),true);
         assert.equal(await historyAction().isDisplayed(),true);
         await browser.saveScreenshot(path.join(headerReport,`${language}-${width}x${height}-main.png`));
@@ -1442,7 +1443,7 @@ test('native source display order supports mouse dragging and survives restart',
   const orderRoot=await createProfile();
   const orderReport=path.join(report,'source-display-order');
   await fs.mkdir(orderReport);
-  const defaultOrder=['steamDb','freeSteamKeys','gamerPower','giveeClub','gamesForFarm','zeros','epicGamesStore'];
+  const defaultOrder=['steamDb','freeSteamKeys','gamerPower','giveeClub','gamesForFarm','zeros','fanatical','epicGamesStore'];
   const movedOrder=[...defaultOrder.slice(1),defaultOrder[0]];
   let orderApp;
   let browser;
@@ -1703,6 +1704,105 @@ test('a slow source does not delay fast history, manual checks coalesce and clea
   }
 },{timeout:90_000});
 
+async function seedCorrectedHistory(target,profile) {
+  const {browser}=target;
+  const history=()=>browser.execute(()=>window.__TAURI_INTERNALS__.invoke('get_notification_history'));
+  await setScenario(profile,'gamesForFarmTurtle');
+  await check(target);
+  const [first]=await history();
+  assert.equal(first.title,'Catch the Turtle');
+  assert.equal(first.store,'unknown');
+  const markRead=browser.$('.history-item.unread .mark-read-button');
+  await markRead.waitForDisplayed();
+  await markRead.click();
+  await waitUntil(async()=>(await history())[0].readAtUtc,'mark the first notification as read');
+  const [read]=await history();
+  await setScenario(profile,'gamesForFarmTurtleArchived');
+  await check(target);
+  assert.deepEqual(await history(),[{...read,store:'steam'}]);
+  assert.equal((await readEvents(profile)).filter(event=>event.kind==='notification').length,1);
+  await waitUntil(()=>browser.execute(()=>document.querySelector('.history-item small')?.textContent.includes('Steam · Games for Farm')),'corrected store in history');
+}
+
+test('native saved data and download progress use decimal sizes in both languages',async()=>{
+  const profile=await createProfile(),evidence=path.join(report,'data-sizes');
+  await fs.mkdir(evidence);
+  const measurements=[];
+  let target;
+  try {
+    target=await launchApp(profile);
+    const {browser}=target;
+    await waitUntil(async()=>{
+      const {monitor}=await snapshot(target);
+      return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc!==null;
+    },'saved data after initial checks');
+    await seedCorrectedHistory(target,profile);
+    for(const language of ['ru','en']) {
+      const {settings}=await snapshot(target);
+      await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings}),{...settings,languageCode:language});
+      await waitUntil(()=>browser.execute(lang=>document.documentElement.lang===lang,language),'data sizes language '+language);
+      const ru=language==='ru';
+      for(const total of ['known','unknown']) {
+        await fs.writeFile(path.join(profile,'update-banner-fixture'),'download-'+total);
+        const progress=(ru?'Скачивание: 1,5 МБ':'Downloading: 1.5 MB')
+          +(total==='known'?(ru?' / 9,9 МБ':' / 9.9 MB'):'');
+        await waitUntil(()=>browser.execute(text=>document.querySelector('.update-banner-message span')?.textContent===text,progress),progress);
+        const update=await browser.execute(()=>window.__TAURI_INTERNALS__.invoke('get_update_state'));
+        assert.equal(update.candidate.token,'layout-only-no-install');
+        assert.equal(update.downloadedBytes,1_500_000);
+        assert.equal(update.totalBytes,total==='known'?9_900_000:null);
+        for(const [width,height] of [[1100,740],[760,600]]) {
+          await setClientSize(browser,width,height);
+          const prefix=path.join(evidence,`${language}-${width}x${height}-${total}`);
+          const banner=await browser.execute(()=>{
+            const span=document.querySelector('.update-banner-message span');
+            const box=span.getBoundingClientRect();
+            return {text:span.textContent,visible:box.top>=0&&box.bottom<=innerHeight&&box.left>=0
+              &&box.right<=document.querySelector('.update-banner-action').getBoundingClientRect().left
+              &&span.scrollWidth<=span.clientWidth};
+          });
+          assert.equal(banner.text,progress);
+          assert.ok(banner.visible,JSON.stringify(banner));
+          await browser.saveScreenshot(prefix+'-banner.png');
+          await browser.$('.header-button').click();
+          await selectSettingsSection(browser,'updatesData');
+          await browser.$('.update-notes').waitForExist();
+          await browser.execute(()=>document.querySelector('.app-updates > [role="status"]').scrollIntoView({block:'center',behavior:'instant'}));
+          const {dataSizeBytes}=await snapshot(target);
+          assert.ok(dataSizeBytes>0);
+          const power=[1,1e3,1e6,1e9].findLastIndex(scale=>scale<=dataSizeBytes);
+          const unit=(ru?['Б','КБ','МБ','ГБ']:['B','KB','MB','GB'])[power];
+          const saved=(dataSizeBytes/1000**power).toLocaleString(ru?'ru-RU':'en-US',{maximumFractionDigits:1})+' '+unit;
+          await waitUntil(()=>browser.execute(size=>document.querySelector('.data-summary span').textContent.startsWith(size+' · '),saved),'saved size '+saved);
+          const panel=await browser.execute(()=>{
+            const area=document.querySelector('.settings-content').getBoundingClientRect();
+            const status=document.querySelector('.app-updates > [role="status"]');
+            const summary=document.querySelector('.data-summary span');
+            const visible=[status,summary].every(node=>{
+              const rect=node.getBoundingClientRect();
+              return rect.top>=area.top&&rect.bottom<=area.bottom&&rect.left>=area.left&&rect.right<=area.right
+                &&node.scrollWidth<=node.clientWidth;
+            });
+            return {visible,progress:status.textContent,summary:summary.textContent};
+          });
+          assert.equal(panel.progress,progress);
+          assert.ok(panel.visible,JSON.stringify(panel));
+          await browser.saveScreenshot(prefix+'-settings.png');
+          measurements.push({language,width,height,total,dataSizeBytes,banner,panel});
+          await saveSettings(browser);
+        }
+      }
+    }
+    await fs.writeFile(path.join(evidence,'result.json'),JSON.stringify(measurements,null,2)+'\n');
+  } catch(error) {
+    if(target) await target.browser.saveScreenshot(path.join(evidence,'failure.png')).catch(()=>{});
+    throw error;
+  } finally {
+    try {if(target) await target.stop();}
+    finally {await preserveProfile(profile,evidence);}
+  }
+},{timeout:120_000});
+
 test('native WebView2 layout keeps source and history controls reachable at original and minimum sizes with an update banner',async()=>{
   const layoutRoot=await createProfile();
   const layoutReport=path.join(report,'native-layout');
@@ -1760,7 +1860,7 @@ test('native WebView2 layout keeps source and history controls reachable at orig
         assert.equal(geometry.height,height);
         assert.equal(geometry.pageScroll,false,JSON.stringify(geometry));
         assert.equal(geometry.horizontalScroll,false,JSON.stringify(geometry));
-        assert.deepEqual(geometry.sourceNames,['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Zeros','Epic Games Store']);
+        assert.deepEqual(geometry.sourceNames,['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Zeros','Fanatical','Epic Games Store']);
         assert.ok(geometry.controls.every(rect=>rect.top>=0&&rect.bottom<=geometry.height&&rect.left>=0&&rect.right<=geometry.width),JSON.stringify(geometry));
         assert.ok(geometry.controls[0].bottom<=geometry.controls[1].top,JSON.stringify(geometry));
         assert.ok(geometry.controls[4].right<=geometry.controls[5].left,JSON.stringify(geometry));
@@ -1929,7 +2029,7 @@ test('polished native layout and one localized Games for Farm error work in both
           assert.equal(new Set(item.borders).size,1,'native unread state uses no thicker left stripe');
         }
         assert.equal(geometry.intervals.length,0);
-        assert.equal(geometry.phases.length,7);
+        assert.equal(geometry.phases.length,8);
         assert.ok(geometry.phases.includes(language==='ru'?'Ошибка':'Error'),JSON.stringify(geometry));
         if(width===1100) {
           assert.ok(geometry.sourceShare>=0.28&&geometry.sourceShare<=0.35,JSON.stringify(geometry));
@@ -2029,6 +2129,183 @@ test('real window focus and main-thread database polling cannot deadlock on sour
   }
 },{timeout:120_000});
 
+async function captureSettingsHeadings(browser,language,prefix) {
+  const headings={};
+  const expectedTail=['zeros','fanatical','epicGamesStore'];
+  assert.deepEqual(await browser.execute(()=>[...document.querySelectorAll('.source-entry[data-source]')].slice(-3).map(row=>row.dataset.source)),expectedTail);
+  await browser.$('.header-button').click();
+  await selectSettingsSection(browser,'sources');
+  assert.deepEqual(await browser.execute(()=>[...document.querySelectorAll('[data-source-setting]')].slice(-3).map(row=>row.dataset.sourceSetting)),expectedTail);
+  const toggle=browser.$('#source-enabled-fanatical');
+  await browser.execute(()=>document.querySelector('[data-source-setting="fanatical"]').scrollIntoView({block:'center',behavior:'instant'}));
+  assert.equal(await toggle.isEnabled(),true);
+  assert.equal(await toggle.isSelected(),false);
+  assert.equal(await browser.$('#check-interval-fanatical').getValue(),'60');
+  assert.match(await browser.$('#fanatical-hint').getText(),language==='ru'?/без входа/:/without signing in/);
+  const sourceFits=await browser.execute(()=>{
+    const card=document.querySelector('[data-source-setting="fanatical"]');
+    const area=card.closest('.settings-content').getBoundingClientRect(),box=card.getBoundingClientRect();
+    return box.top>=area.top&&box.bottom<=area.bottom&&card.scrollWidth<=card.clientWidth;
+  });
+  assert.ok(sourceFits,'Fanatical setting fits the visible panel');
+  await browser.saveScreenshot(prefix+'-sources.png');
+  if(await browser.execute(()=>innerWidth===760)) {
+    const edit=browser.$('[data-testid="edit-source-order"]');
+    await edit.scrollIntoView({block:'center'});
+    await edit.click();
+    await browser.$('.source-order-list').waitForDisplayed();
+    const order=await browser.execute(()=>{
+      const panel=document.querySelector('.settings-content').getBoundingClientRect();
+      const editor=document.querySelector('.source-order-editor');
+      const box=editor.getBoundingClientRect();
+      return {
+        fits:box.top>=panel.top&&box.bottom<=panel.bottom&&editor.scrollWidth<=editor.clientWidth,
+        ids:[...editor.querySelectorAll('[data-source-order-item]')].map(row=>row.dataset.sourceOrderItem),
+      };
+    });
+    await browser.saveScreenshot(prefix+'-source-order.png');
+    assert.ok(order.fits,JSON.stringify(order));
+    assert.deepEqual(order.ids.slice(-3),expectedTail);
+    await browser.execute(()=>document.querySelector('[data-source-order-item="fanatical"] [data-order-control="handle"]').focus());
+    await browser.keys('ArrowDown');
+    await waitUntil(()=>browser.execute(()=>document.querySelector('.source-order-item:last-child').dataset.sourceOrderItem==='fanatical'),'Move Fanatical down');
+    await browser.keys('ArrowUp');
+    await waitUntil(()=>browser.execute(()=>document.querySelector('.source-order-item:nth-last-child(2)').dataset.sourceOrderItem==='fanatical'),'Restore Fanatical order');
+    await browser.$('[data-testid="finish-source-order"]').click();
+    assert.equal(await browser.$('.settings-footer .primary-button').isEnabled(),false);
+  }
+  for(const [section,label] of [
+    ['application',language==='ru'?'Язык':'Language'],
+    ['updatesData',language==='ru'?'Обновления приложения':'Application updates'],
+  ]) {
+    await selectSettingsSection(browser,section);
+    const geometry=await browser.execute(section=>{
+      const panel=document.getElementById('settings-panel-'+section);
+      const card=panel.querySelector('.setting-card-block[role="group"]');
+      const title=document.getElementById(card.getAttribute('aria-labelledby'));
+      const content=panel.closest('.settings-content');
+      const box=card.getBoundingClientRect(),heading=title.getBoundingClientRect();
+      const viewport=content.getBoundingClientRect();
+      return {
+        label:title.textContent,inside:card.contains(title)&&heading.top>=viewport.top&&heading.bottom<=viewport.bottom,
+        top:heading.top-box.top-card.clientTop,left:heading.left-box.left-card.clientLeft,
+        gap:title.nextElementSibling.getBoundingClientRect().top-heading.bottom,
+        overflow:content.scrollWidth>content.clientWidth||card.scrollWidth>card.clientWidth,
+      };
+    },section);
+    await browser.saveScreenshot(prefix+'-'+section+'.png');
+    assert.equal(geometry.label,label);
+    assert.ok(geometry.inside&&!geometry.overflow,JSON.stringify(geometry));
+    for (const [key,expected] of Object.entries({top:14,left:16,gap:12})) {
+      assert.ok(Math.abs(geometry[key]-expected)<=1,JSON.stringify(geometry));
+    }
+    headings[section]=geometry;
+  }
+  await saveSettings(browser);
+  return headings;
+}
+
+async function captureFanaticalHistory(browser,record,language,prefix) {
+  const source=browser.$('[data-source="fanatical"] .source-row');
+  await browser.execute(()=>document.querySelector('[data-source="epicGamesStore"]').scrollIntoView({block:'end',behavior:'instant'}));
+  assert.equal(await source.getAttribute('aria-checked'),'false');
+  assert.equal(await source.$('div > span').getText(),'Steam');
+  const viewport=await settledHistoryViewport(browser);
+  const row=viewport.visible.find(item=>item.id===record.id);
+  assert.ok(row&&row.top>=-1&&row.bottom<=viewport.height+1,'Merged Fanatical card fits inside history');
+  const card=await browser.execute(id=>{
+    const item=document.querySelector('[data-notification-id="'+id+'"]');
+    const list=item.closest('.history-list'),expiry=item.querySelector('.history-expiry');
+    return {
+      title:item.querySelector('strong').textContent,caption:item.querySelector('small').textContent.trim(),
+      expiry:expiry?.dateTime,
+      overflow:list.scrollWidth>list.clientWidth||item.scrollWidth>item.clientWidth,
+    };
+  },record.id);
+  await browser.saveScreenshot(prefix+'-fanatical.png');
+  assert.equal(card.title,record.title);
+  assert.equal(card.caption,language==='ru'
+    ?'Steam · Fanatical · найдено через FreeSteamKeys, GamerPower · Раздача'
+    :'Steam · Fanatical · found via FreeSteamKeys, GamerPower · Giveaway');
+  assert.equal(card.expiry,record.expiresAtUtc);
+  assert.equal(card.overflow,false);
+  return card;
+}
+
+async function checkDirectFanatical(evidence) {
+  const profile=await createProfile();
+  await fs.mkdir(evidence);
+  let target;
+  try {
+    target=await launchApp(profile);
+    const {browser}=target;
+    await waitUntil(async()=>{
+      const {monitor}=await snapshot(target);
+      return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc!==null;
+    },'baseline before enabling Fanatical');
+    const history=()=>browser.execute(()=>window.__TAURI_INTERNALS__.invoke('get_notification_history'));
+    const toasts=async()=>(await readEvents(profile)).filter(event=>event.kind==='notification');
+    const row=browser.$('[data-source="fanatical"] .source-row');
+    const initial=(await snapshot(target)).settings;
+    assert.equal(initial.fanaticalEnabled,false);
+    assert.equal(initial.sourceCheckIntervals.fanatical,60);
+    await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings}),
+      {...initial,languageCode:'ru',gamerPowerEnabled:true,freeSteamKeysEnabled:true});
+    await waitUntil(()=>browser.execute(()=>document.documentElement.lang==='ru'),'Russian language');
+    await setClientSize(browser,760,600);
+    await browser.$('.header-button').click();
+    await selectSettingsSection(browser,'sources');
+    await browser.execute(()=>document.querySelector('#source-enabled-fanatical').focus());
+    await flaui(target,profile,evidence,'--source-checkbox','fanatical');
+    await waitUntil(()=>browser.$('#source-enabled-fanatical').isSelected(),'Space enables Fanatical');
+    await browser.$('#check-interval-fanatical').setValue('30');
+    await saveSettings(browser);
+    const saved=(await snapshot(target)).settings;
+    assert.equal(saved.fanaticalEnabled,true);
+    assert.equal(saved.sourceCheckIntervals.fanatical,30);
+    await waitUntil(async()=>await row.getAttribute('aria-checked')==='true','Fanatical enabled');
+    await check(target);
+    assert.deepEqual(await history(),[]);
+    await setScenario(profile,'fanaticalDirect');
+    await check(target);
+    await waitUntil(async()=>(await toasts()).length>0,'Fanatical direct notification');
+    const [direct]=await history();
+    assert.equal(direct.title,"Letter Quest: Grimm's Journey Remastered");
+    assert.equal(direct.originSource,'fanatical');
+    assert.deepEqual(direct.detectedSources,['fanatical']);
+    assert.equal(Date.parse(direct.expiresAtUtc),Date.parse('2099-12-15T14:00:00Z'));
+    const caption=browser.$('[data-notification-id="'+direct.id+'"] small');
+    await caption.waitForDisplayed();
+    assert.equal(await caption.getText(),'Steam · Fanatical · Раздача');
+    await row.scrollIntoView({block:'nearest'});
+    await browser.saveScreenshot(path.join(evidence,'direct.png'));
+    await setScenario(profile,'fanaticalFailure');
+    await check(target);
+    await row.$('.phase-error').waitForExist();
+    await browser.saveScreenshot(path.join(evidence,'failure-state.png'));
+    await setScenario(profile,'fanaticalAll');
+    await check(target);
+    await row.$('.phase-ok').waitForExist();
+    await waitUntil(async()=>(await caption.getText()).includes('FreeSteamKeys, GamerPower'),'Direct card gains both detectors');
+    const records=await history();
+    assert.equal(records.length,1);
+    assert.equal(records[0].id,direct.id);
+    assert.equal(records[0].originSource,'fanatical');
+    assert.deepEqual(new Set(records[0].detectedSources),new Set(['fanatical','freeSteamKeys','gamerPower']));
+    assert.equal((await toasts()).length,1);
+    await browser.saveScreenshot(path.join(evidence,'all.png'));
+    await row.click();
+    await waitUntil(async()=>!(await snapshot(target)).settings.fanaticalEnabled,'Fanatical disabled from main window');
+    assert.equal((await snapshot(target)).settings.sourceCheckIntervals.fanatical,30);
+  } catch(error) {
+    if(target) await target.browser.saveScreenshot(path.join(evidence,'failure.png')).catch(()=>{});
+    throw error;
+  } finally {
+    try {if(target) await target.stop();}
+    finally {await preserveProfile(profile,evidence);}
+  }
+}
+
 test('native notification titles keep store and type in the history captions',async()=>{
   const titleRoot=await createProfile(),evidence=path.join(report,'notification-titles');
   await fs.mkdir(evidence);
@@ -2048,8 +2325,10 @@ test('native notification titles keep store and type in the history captions',as
       const {monitor}=await snapshot(target);
       return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc!==null;
     },'silent Givee Club baseline');
-    const {settings}=await snapshot(target);
-    await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings:{...settings,languageCode:'ru'}}),settings);
+    const settings={...(await snapshot(target)).settings,languageCode:'ru',gamerPowerEnabled:true,freeSteamKeysEnabled:true,steamDbEnabled:false};
+    await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings}),settings);
+    // Newly enabled feeds get an empty, silent check before the giveaway arrives.
+    await check(target);
     await setScenario(titleRoot,'notificationTitles');
     await check(target);
     const notifications=async()=> (await readEvents(titleRoot)).filter(event=>event.kind==='notification');
@@ -2071,7 +2350,46 @@ test('native notification titles keep store and type in the history captions',as
       await browser.saveScreenshot(path.join(evidence,`ru-${width}x${height}-history.png`));
       measurements.push({width,height,captions,visible:viewport.visible});
     }
-    await fs.writeFile(path.join(evidence,'result.json'),JSON.stringify({toasts,measurements},null,2)+'\n');
+    // Deliver the cleaned GamerPower title before FreeSteamKeys joins the campaign.
+    const game="Letter Quest: Grimm's Journey Remastered";
+    await setScenario(titleRoot,'fanaticalGamerPower');
+    await check(target);
+    await waitUntil(async()=>(await notifications()).length>toasts.length,'Letter Quest notification');
+    const history=()=>browser.execute(()=>window.__TAURI_INTERNALS__.invoke('get_notification_history'));
+    const first=(await history()).find(record=>record.title===game);
+    assert.ok(first,'GamerPower title is cleaned before delivery');
+    await setScenario(titleRoot,'fanaticalOverlap');
+    await check(target);
+    await check(target);
+    const records=await history();
+    assert.equal(records.length,expected.length+1);
+    const merged=records.find(record=>record.id===first.id);
+    assert.ok(merged,'The first notification is still the history anchor');
+    assert.equal(merged.title,game);
+    assert.equal(merged.url,'https://www.fanatical.com/en/game/letter-quest-grimms-journey-remastered');
+    assert.equal(merged.originName,'Fanatical');
+    assert.deepEqual(merged.detectedSources,['freeSteamKeys','gamerPower']);
+    assert.ok(Date.parse(merged.expiresAtUtc)>Date.now());
+    const fanaticalToasts=(await notifications()).slice(toasts.length).map(event=>event.title);
+    assert.deepEqual(fanaticalToasts,['Новая раздача: '+game]);
+    await browser.execute(()=>document.querySelector('.history-list').scrollTo(0,0));
+    await waitUntil(()=>browser.execute(id=>document.querySelector('[data-notification-id="'+id+'"] small')
+      ?.textContent.includes('FreeSteamKeys, GamerPower'),merged.id),'Both sources appear in the Fanatical caption');
+    const layouts=[];
+    for(const language of ['ru','en']) {
+      await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings}),{...settings,languageCode:language});
+      await waitUntil(()=>browser.execute(lang=>document.documentElement.lang===lang,language),'Fanatical language '+language);
+      for(const [width,height] of [[1100,740],[960,600],[760,600]]) {
+        await setClientSize(browser,width,height);
+        const prefix=path.join(evidence,language+'-'+width+'x'+height);
+        const card=await captureFanaticalHistory(browser,merged,language,prefix);
+        const headings=await captureSettingsHeadings(browser,language,prefix);
+        layouts.push({language,width,height,card,headings});
+      }
+    }
+    await browser.$('[data-notification-id="'+merged.id+'"] .history-open').click();
+    await waitUntil(async()=>(await readEvents(titleRoot)).some(event=>event.kind==='openUrl'&&event.url===merged.url),'Open Fanatical from merged card');
+    await fs.writeFile(path.join(evidence,'result.json'),JSON.stringify({toasts,measurements,fanaticalToasts,layouts},null,2)+'\n');
   } catch(error) {
     if(target) await target.browser.saveScreenshot(path.join(evidence,'failure.png')).catch(()=>{});
     throw error;
@@ -2079,7 +2397,8 @@ test('native notification titles keep store and type in the history captions',as
     try {if(target) await target.stop();}
     finally {await preserveProfile(titleRoot,evidence);}
   }
-},{timeout:120_000});
+  await checkDirectFanatical(path.join(evidence,'direct'));
+},{timeout:240_000});
 
 test('native history shows focus rings for keyboard navigation and none for mouse scrolling',async()=>{
   const focusRoot=await createProfile(),evidence=path.join(report,'history-focus');
@@ -2395,6 +2714,7 @@ test('restore defaults keeps the native profile until saving and persists Rust d
     assert.equal(defaults.logDirectory,null);
     assert.equal(defaults.gamerPowerEnabled,true);
     assert.equal(defaults.steamDbEnabled,true);
+    assert.equal(defaults.fanaticalEnabled,false);
     assert.equal(defaults.zerosEnabled,true);
     assert.equal(defaults.epicGamesStoreEnabled,true);
     assert.equal(defaults.epicGamesCountry,'US');

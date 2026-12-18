@@ -52,6 +52,7 @@ it.each([
   ["gamerPower", "GamerPower"], ["GamerPower", "GamerPower"],
   ["epicGamesStore", "Epic Games Store"], ["EpicGamesStore", "Epic Games Store"],
   ["steamDb", "SteamDB"], ["SteamDB", "SteamDB"],
+  ["fanatical", "Fanatical"], ["Fanatical", "Fanatical"],
 ])("displays the source name for %s records", (source, expected) => {
   expect(sourceName(source)).toBe(expected);
 });

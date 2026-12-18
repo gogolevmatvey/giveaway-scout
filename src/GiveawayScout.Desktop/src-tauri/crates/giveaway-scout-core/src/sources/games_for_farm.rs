@@ -4,6 +4,7 @@ use url::Url;
 use crate::{
     campaign_identity::{
         GAMES_FOR_FARM_HOST, LEGACY_GAMES_FOR_FARM_HOST, canonical_legacy_games_for_farm_url,
+        epic_store_product_slug, gog_store_product_slug, steam_store_app_id,
     },
     models::{
         GAMES_FOR_FARM_GIVEAWAYS_URL, GameStore, GiveawayItem, GiveawayKind, GiveawaySource,
@@ -32,7 +33,6 @@ pub fn parse_games_for_farm(html: &str) -> Result<Vec<GiveawayItem>, SourceParse
     let adult_image_selector =
         selector(".razdachi__card-image.adult img[src], .rozygryshi__card-image.adult img[src]");
     let details_selector = selector(".card-content__feature");
-    let platform_selector = selector(".card-content__platforms img[alt]");
     let mut items = Vec::new();
 
     for card in document.select(&card_selector) {
@@ -75,20 +75,9 @@ pub fn parse_games_for_farm(html: &str) -> Result<Vec<GiveawayItem>, SourceParse
         items.push(GiveawayItem {
             source: GiveawaySource::GamesForFarm,
             source_id: relative_url.to_owned(),
-            store: card
-                .select(&platform_selector)
-                .filter_map(|element| element.value().attr("alt"))
-                .find_map(
-                    |platform| match platform.trim().to_ascii_lowercase().as_str() {
-                        "steam" => Some(GameStore::Steam),
-                        "gog" | "gog.com" => Some(GameStore::Gog),
-                        "epic" | "epicgames" | "epic games" | "epic games store" => {
-                            Some(GameStore::EpicGames)
-                        }
-                        _ => None,
-                    },
-                )
-                .unwrap_or_default(),
+            // The icons in the feed describe participation tasks. Only the
+            // product buttons on the detail page identify the store.
+            store: GameStore::Unknown,
             title,
             url: url.to_string(),
             kind,
@@ -100,6 +89,33 @@ pub fn parse_games_for_farm(html: &str) -> Result<Vec<GiveawayItem>, SourceParse
     }
 
     Ok(items)
+}
+
+/// Ignore social tasks, artwork, and Games for Farm's own shop. A giveaway
+/// with product links for multiple stores has no single confirmed platform.
+pub fn parse_games_for_farm_store(html: &str) -> GameStore {
+    let document = Html::parse_document(html);
+    let buttons = selector(".game__content__vertical-buttons a.vertical-button[href]");
+    let mut store = GameStore::Unknown;
+    for link in document.select(&buttons) {
+        let Some(href) = link.value().attr("href") else {
+            continue;
+        };
+        let candidate = if steam_store_app_id(href).is_some() {
+            GameStore::Steam
+        } else if epic_store_product_slug(href).is_some() {
+            GameStore::EpicGames
+        } else if gog_store_product_slug(href).is_some() {
+            GameStore::Gog
+        } else {
+            continue;
+        };
+        if store != GameStore::Unknown && store != candidate {
+            return GameStore::Unknown;
+        }
+        store = candidate;
+    }
+    store
 }
 
 fn hidden_item(

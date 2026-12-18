@@ -37,7 +37,8 @@ Examples:
 Copy the full record ID from history or a console notification.
 read marks a record after successful output; open after the browser launcher succeeds.
 read --all affects the entire history and accepts no filters.
-Source names: freeSteamKeys, giveeClub, gamesForFarm, zeros, gamerPower, epicGamesStore, steamDb
+Source names: freeSteamKeys, giveeClub, gamesForFarm, zeros, gamerPower, epicGamesStore, steamDb, fanatical
+Fanatical monitoring requires Windows and WebView2. Enable it with config set fanaticalEnabled true.
 Set epicGamesCountry to your Epic store country (e.g. US) before enabling epicGamesStoreEnabled.
 GamerPower data provided by https://www.gamerpower.com/
 Stores: steam, epicGames, gog, unknown

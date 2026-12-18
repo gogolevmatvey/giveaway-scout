@@ -12,7 +12,7 @@ const other: NotificationRecord = { ...merged, id: "other", title: "Different ON
 
 describe("campaign history", () => {
   it("lists sources in the product priority order", () => {
-    expect(sourceCatalog.map(source => source.source)).toEqual(["freeSteamKeys", "giveeClub", "gamesForFarm", "zeros", "gamerPower", "epicGamesStore", "steamDb"]);
+    expect(sourceCatalog.map(source => source.source)).toEqual(["freeSteamKeys", "giveeClub", "gamesForFarm", "zeros", "gamerPower", "epicGamesStore", "steamDb", "fanatical"]);
   });
   it("shows the known campaign origin and omits attribution to detectors", () => {
     expect(notificationOriginName(merged)).toBe("Givee Club");
@@ -21,6 +21,16 @@ describe("campaign history", () => {
     expect(notificationDetectorNames({ ...merged, originSource: null })).toBeNull();
     expect(detectedSources(merged)).toEqual(["freeSteamKeys", "giveeClub"]);
     expect(notificationDetectorNames(other)).toBeNull();
+  });
+  it("attributes a Fanatical campaign to its feeds without repeating Fanatical", () => {
+    const direct = { ...merged, source: "fanatical", originSource: "fanatical", originName: "Fanatical",
+      detectedSources: ["fanatical"] } satisfies NotificationRecord;
+    expect(notificationStoreAndOrigin(direct, "Unknown platform", "Unknown source")).toBe("Steam · Fanatical");
+    expect(notificationDetectorNames(direct)).toBeNull();
+    expect(notificationDetectorNames({ ...direct, detectedSources: ["freeSteamKeys", "gamerPower", "fanatical"] }))
+      .toBe("FreeSteamKeys, GamerPower");
+    expect(notificationDetectorNames({ ...direct, source: "gamerPower", originSource: null, detectedSources: ["freeSteamKeys", "gamerPower"] }))
+      .toBe("FreeSteamKeys, GamerPower");
   });
   it("shows detector attribution for an external campaign origin", () => {
     const external = { ...merged, originSource: null, originName: "Gleam" };

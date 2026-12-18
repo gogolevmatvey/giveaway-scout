@@ -310,6 +310,7 @@ pub fn settings_with_value(
             gamer_power: interval,
             epic_games_store: interval,
             steam_db: interval,
+            fanatical: interval,
         };
     }
     Database::validate_settings(&settings)?;

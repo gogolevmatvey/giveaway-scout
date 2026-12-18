@@ -33,6 +33,7 @@ try
         or ["--folder-dialog", _, "cancel" or "select", _]
         or ["--watch-log-folder", _, "default" or "custom", _]
         or ["--source-details", _, "pointer" or "keyboard" or "enter" or "space", _]
+        or ["--source-checkbox", _, "fanatical", _]
         or ["--history-focus", _, "click" or "wheel" or "tab", _, _]
         or ["--drag-source-order", _, _, _];
     if (!validArguments
@@ -61,9 +62,9 @@ try
             DragSourceOrder(window, pid, OwnedRoot(args[2]), args[3]);
             return 0;
         }
-        if (args[0] == "--source-details")
+        if (args[0] is "--source-details" or "--source-checkbox")
         {
-            ExerciseSourceDetails(window, pid, args[2], OwnedRoot(args[3]));
+            ExerciseSourceControl(window, pid, args[2], OwnedRoot(args[3]));
             return 0;
         }
         if (args[0] == "--history-focus")
@@ -186,7 +187,7 @@ static void RequireOwnedVmInputRun(string root)
         throw new InvalidOperationException("Real desktop input requires an owned Windows VM test run.");
 }
 
-static void ExerciseSourceDetails(Window ownedWindow, int pid, string action, string root)
+static void ExerciseSourceControl(Window ownedWindow, int pid, string action, string root)
 {
     RequireOwnedVmInputRun(root);
     var window = NativeHandle(ownedWindow);
@@ -203,6 +204,17 @@ static void ExerciseSourceDetails(Window ownedWindow, int pid, string action, st
         _ = SpinWait.SpinUntil(() => OwnedWindowsApi.GetForegroundWindow() == window, 750);
     }
     RequireForeground();
+
+    if (action == "fanatical")
+    {
+        var checkbox = ownedWindow.FindAllDescendants(cf => cf.ByControlType(ControlType.CheckBox).And(cf.ByName("Fanatical")))
+            .Single(element => element.IsEnabled && !element.IsOffscreen && element.Properties.HasKeyboardFocus.ValueOrDefault);
+        RequireForeground();
+        if (!checkbox.Properties.HasKeyboardFocus.ValueOrDefault)
+            throw new InvalidOperationException("The TEST Fanatical checkbox lost focus.");
+        Keyboard.Type([VirtualKeyShort.SPACE]);
+        return;
+    }
 
     var matches = ownedWindow.FindAllDescendants(cf => cf.ByName("Details").Or(cf.ByName("Подробности")))
         .Where(element => element.IsEnabled && !element.IsOffscreen && element.Properties.IsKeyboardFocusable.ValueOrDefault)

@@ -12,6 +12,7 @@ export const editSourceOrderId = "edit-source-order";
 
 interface SourcesSettingsProps {
   hidden: boolean;
+  fanaticalAvailable: boolean;
   locked: boolean;
   editingOrder: boolean;
   onEditOrder: () => void;
@@ -24,7 +25,7 @@ interface SourcesSettingsProps {
 }
 
 export function SourcesSettings({
-  hidden, locked, editingOrder, onEditOrder, onFinishOrder,
+  hidden, locked, editingOrder, onEditOrder, onFinishOrder, fanaticalAvailable,
   settingsDraft, intervalValues, epicCountryIsValid, onDraftChange, onIntervalChange,
 }: SourcesSettingsProps) {
   const { t, i18n } = useTranslation();
@@ -50,15 +51,20 @@ export function SourcesSettings({
             </div>
             {orderedSources(settingsDraft.sourceDisplayOrder).map(({ source, name, settingKey }) => {
               const valid = isIntegerInRange(intervalValues[source], 5, 1_440);
+              const unavailable = source === "fanatical" && !fanaticalAvailable;
               return (
                 <div className="source-setting setting-card" key={source} data-source-setting={source}>
                   <div className="source-setting-row">
                     <div className="setting-card-copy">
                     <label className="check-setting" htmlFor={`source-enabled-${source}`}>
-                      <input id={`source-enabled-${source}`} type="checkbox" checked={settingsDraft[settingKey]}
+                      <input id={`source-enabled-${source}`} type="checkbox" checked={!unavailable && settingsDraft[settingKey]}
+                        disabled={unavailable} aria-describedby={source === "fanatical" ? "fanatical-hint" : undefined}
                         onChange={event => onDraftChange({ [settingKey]: event.target.checked })} />
                       <span>{name}</span>
                     </label>
+                    {source === "fanatical" && <div className="source-setting-note">
+                      <span className="setting-hint" id="fanatical-hint">{t(unavailable ? "fanaticalUnavailable" : "fanaticalHint")}</span>
+                    </div>}
                     {source === "zeros" && <div className="source-setting-note">
                       <details className="settings-explanation"><summary>{t("connectionDetails")}</summary><p>{t("zerosWarning")}</p></details>
                     </div>}
@@ -85,6 +91,7 @@ export function SourcesSettings({
                       <input aria-label={t("sourceIntervalLabel", { source: name })}
                       aria-describedby={`source-interval-range${valid ? "" : ` check-interval-${source}-hint`}`}
                       aria-invalid={!valid}
+                      disabled={unavailable}
                       id={`check-interval-${source}`}
                       inputMode="numeric"
                       max={1_440}

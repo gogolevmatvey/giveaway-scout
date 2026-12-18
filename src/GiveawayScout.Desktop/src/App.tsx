@@ -177,6 +177,7 @@ function App() {
   const canConfirmUpdate = !updateActionBlocked && updateConfirmation !== null &&
     updates.data?.mode === "enabled" && updates.data.candidate?.token === updateConfirmation.token;
   const isDevelopment = Boolean(appState.data?.isDevelopment);
+  const fanaticalAvailable = appState.data?.platform === "windows";
 
   useLayoutEffect(() => {
     if (!notificationHistory.data || !previewDiagnosticsActive()) return;
@@ -398,7 +399,8 @@ function App() {
 
           <div className="source-list">
             {orderedSources(storageState.data?.settings.sourceDisplayOrder).map((source) => {
-              const enabled = storageState.data?.settings[source.settingKey] ?? false;
+              const unavailable = source.source === "fanatical" && !fanaticalAvailable;
+              const enabled = !unavailable && Boolean(storageState.data?.settings[source.settingKey]);
               const state = sourceStates.find(state => state.source === source.source);
               const phase = enabled ? (state?.phase ?? "waiting") : "disabled";
               return (
@@ -408,7 +410,7 @@ function App() {
                     aria-checked={enabled}
                     aria-label={source.name}
                     className="source-row"
-                    disabled={!storageReady || sourceSettingsMutation.isPending}
+                    disabled={unavailable || !storageReady || sourceSettingsMutation.isPending}
                     onClick={() => toggleSource(source.settingKey)}
                     title={source.settingKey === "zerosEnabled" ? t("zerosWarning") : undefined}
                     type="button"
@@ -418,7 +420,7 @@ function App() {
                     </span>
                     <div>
                       <strong>{source.name}</strong>
-                      <span>{t(source.descriptionKey)}</span>
+                      <span>{t(unavailable ? "fanaticalUnavailable" : source.descriptionKey)}</span>
                     </div>
                     <span className={`source-phase phase-${phase}`}>{t(`sourcePhase.${phase}`)}</span>
                   </button>
@@ -559,6 +561,7 @@ function App() {
           focusEpicCountry={settingsSession.focusEpicCountry}
           storageReady={storageReady}
           isDevelopment={isDevelopment}
+          fanaticalAvailable={fanaticalAvailable}
           version={appState.data?.version}
           logging={{ data: logging.data, isPending: logging.isPending, isError: logging.isError }}
           updates={{

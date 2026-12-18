@@ -10,7 +10,7 @@ import path from 'node:path';
 // Deliberately not named *.test.*: Vitest must not collect node:test suites.
 let server;
 let browser;
-const sourceIds = ['steamDb','freeSteamKeys','gamerPower','giveeClub','gamesForFarm','zeros','epicGamesStore'];
+const sourceIds = ['steamDb','freeSteamKeys','gamerPower','giveeClub','gamesForFarm','zeros','fanatical','epicGamesStore'];
 async function selectSettingsSection(section) {
   const tab=browser.$(`[data-settings-section="${section}"]`);
   await tab.waitForEnabled();
@@ -756,12 +756,28 @@ test('polished layout uses matching scrollbars, separates source actions and bal
 
 test('compact main screen shows sources in priority order and preserves supported stores',async()=>{
   assert.equal(await browser.$('main h1').isExisting(),false);
-  assert.deepEqual(await browser.$$('.source-row strong').map(row=>row.getText()),['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Zeros','Epic Games Store']);
+  assert.deepEqual(await browser.$$('.source-row strong').map(row=>row.getText()),['SteamDB','FreeSteamKeys','GamerPower','Givee Club','Games for Farm','Zeros','Epic Games Store','Fanatical']);
   assert.equal(await browser.$('[data-source="freeSteamKeys"] .source-row div > span').getText(),'Steam');
   assert.equal(await browser.$('[data-source="giveeClub"] .source-row div > span').getText(),'Steam · Epic Games · GOG');
   assert.equal(await browser.$('[data-source="gamerPower"] .source-row div > span').getText(),'Steam · Epic Games · GOG');
   assert.equal(await browser.$('[data-source="zeros"] .source-row div > span').getText(),'Steam');
+  assert.equal(await browser.$('[data-source="fanatical"] .source-row div > span').getText(),'Steam');
+  assert.equal(await browser.$('[data-source="fanatical"] .source-row').getAttribute('aria-checked'),'false');
   assert.equal(await browser.$('.status-panel .header-button').isExisting(),true);
+});
+
+test('Fanatical is unavailable outside Windows while other sources remain editable',async()=>{
+  await browser.url(server.url+'?platform=linux');
+  await browser.$('.header-button').waitForEnabled();
+  const row=browser.$('[data-source="fanatical"] .source-row');
+  assert.equal(await row.isEnabled(),false);
+  assert.match(await row.getText(),/only on Windows/);
+  await browser.$('.header-button').click();
+  await selectSettingsSection('sources');
+  assert.equal(await browser.$('#source-enabled-fanatical').isEnabled(),false);
+  assert.equal(await browser.$('#check-interval-fanatical').isEnabled(),false);
+  assert.equal(await browser.$('#source-enabled-freeSteamKeys').isEnabled(),true);
+  assert.match(await browser.$('#fanatical-hint').getText(),/only on Windows/);
 });
 
 test('source display order supports dragging, keyboard changes, reset and the settings draft',async()=>{
@@ -818,7 +834,7 @@ test('source display order supports dragging, keyboard changes, reset and the se
   assert.equal(await browser.$('#source-enabled-steamDb').isSelected(),false);
   await edit();
   await browser.$(handle).waitForDisplayed();
-  await dragTo('[data-source-order-item="epicGamesStore"]',"bottom");
+  await dragTo(`[data-source-order-item="${sourceIds.at(-1)}"]`,"bottom");
   await browser.waitUntil(async()=>(await editorOrder()).at(-1)==='steamDb',{timeoutMsg:'Dragging the first grip below the last source'});
   assert.deepEqual(await editorOrder(),[...sourceIds.slice(1),sourceIds[0]]);
   await reset();
@@ -841,7 +857,7 @@ test('source display order supports dragging, keyboard changes, reset and the se
   await edit();
   assert.deepEqual(await editorOrder(),sourceIds);
   assert.equal(await browser.$(steamDb+' [data-testid="source-order-move-up"]').getAttribute('aria-disabled'),'true');
-  assert.equal(await browser.$('[data-source-order-item="epicGamesStore"] [data-testid="source-order-move-down"]').getAttribute('aria-disabled'),'true');
+  assert.equal(await browser.$(`[data-source-order-item="${sourceIds.at(-1)}"] [data-testid="source-order-move-down"]`).getAttribute('aria-disabled'),'true');
   assert.equal(await browser.$(moveDown).getAttribute('aria-label'),'Move SteamDB down');
   await browser.execute(selector=>document.querySelector(selector).focus(),moveDown);
   await browser.keys('Enter');
@@ -1097,7 +1113,7 @@ test('Escape asks before discarding changes; keep editing, save and discard all 
 });
 
 test('source intervals default to one hour and persist independently in settings', async () => {
-  const intervals = {freeSteamKeys:15,giveeClub:120,gamesForFarm:45,zeros:90,gamerPower:35,epicGamesStore:50,steamDb:75};
+  const intervals = {freeSteamKeys:15,giveeClub:120,gamesForFarm:45,zeros:90,gamerPower:35,epicGamesStore:50,steamDb:75,fanatical:30};
   await browser.$('.header-button').click();
   assert.deepEqual(await browser.$$('.source-interval-settings input[type="checkbox"]').map(input=>input.getAttribute('id')), sourceIds.map(source=>'source-enabled-'+source));
   for (const [source, minutes] of Object.entries(intervals)) {
@@ -2135,6 +2151,7 @@ test('restore defaults repairs invalid drafts, supports retry and applies only o
   for(const source of ['gamerPower','steamDb','epicGamesStore']) {
     assert.equal(await browser.$('#source-enabled-'+source).isSelected(),true);
   }
+  assert.equal(await browser.$('#source-enabled-fanatical').isSelected(),false);
   assert.equal(await browser.$('#epic-games-country').getAttribute('data-value'),'DE');
   for(const source of sourceIds) assert.equal(await browser.$(`#check-interval-${source}`).getValue(),'60');
   await selectSettingsSection('diagnostics');

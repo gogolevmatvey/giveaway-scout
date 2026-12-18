@@ -27,6 +27,18 @@ fn givee(id: u32, title: &str, store: GameStore, kind: GiveawayKind) -> Giveaway
     }
 }
 
+fn gamer_power(id: u32, title: &str) -> GiveawayItem {
+    GiveawayItem {
+        source: GiveawaySource::GamerPower,
+        source_id: id.to_string(),
+        title: title.into(),
+        url: format!("https://www.gamerpower.com/open/game-{id}"),
+        store: GameStore::Steam,
+        kind: GiveawayKind::Giveaway,
+        details: None,
+    }
+}
+
 fn discover(database: &mut Database, item: &GiveawayItem) -> Vec<GiveawayItem> {
     database
         .process_discovered_items(std::slice::from_ref(item), &[item.source])
@@ -194,6 +206,119 @@ fn cleanup_requires_an_eligible_suffix_and_keeps_real_title_text() {
         discover(&mut database, &gamer_power)[0].title,
         "GamerPower Game"
     );
+}
+
+#[test]
+fn gamer_power_steam_key_suffix_is_removed_only_from_steam_giveaway_titles() {
+    let mut database = Database::open_in_memory().unwrap();
+    configure(&database);
+    let letter_quest = "Letter Quest: Grimm's Journey Remastered";
+    let item = gamer_power(3843, &format!("{letter_quest} Steam Key Giveaway"));
+    assert_eq!(discover(&mut database, &item)[0].title, letter_quest);
+    let record = record_for(&database, &item);
+    assert_eq!(record.title, letter_quest);
+    assert_eq!(
+        database
+            .notification_for_delivery(&record.id)
+            .unwrap()
+            .unwrap()
+            .title,
+        letter_quest
+    );
+    assert!(discover(&mut database, &item).is_empty());
+
+    for (id, title, expected) in [
+        (1, "遊戲\tStEaM   KEY  giveaway ", "遊戲"),
+        (2, "Steam Key Giveaway", "Steam Key Giveaway"),
+        (3, "Steam Key Giveaway II", "Steam Key Giveaway II"),
+        (4, "MySteam Key Giveaway", "MySteam Key Giveaway"),
+        (5, "Game (Steam) Giveaway", "Game"),
+        (6, "Game Steam Key", "Game Steam Key"),
+    ] {
+        let item = gamer_power(id, title);
+        assert_eq!(discover(&mut database, &item)[0].title, expected, "{title}");
+    }
+    let unchanged = "Game Steam Key Giveaway";
+    for item in [
+        GiveawayItem {
+            store: GameStore::Gog,
+            ..gamer_power(7, unchanged)
+        },
+        GiveawayItem {
+            kind: GiveawayKind::Raffle,
+            ..gamer_power(8, unchanged)
+        },
+        givee(9, unchanged, GameStore::Steam, GiveawayKind::Giveaway),
+    ] {
+        assert_eq!(discover(&mut database, &item)[0].title, unchanged);
+    }
+}
+
+#[test]
+fn migrating_v23_cleans_gamer_power_history_without_losing_delivery_or_raw_titles() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profile.db");
+    let mut database = Database::open(&path).unwrap();
+    configure(&database);
+    let read = gamer_power(1, "Letter Quest Steam Key Giveaway");
+    let pending = gamer_power(2, "Vertical Drop Heroes HD Steam Key Giveaway");
+    let official = gamer_power(3, "Official Game Steam Key Giveaway");
+    for item in [&read, &pending, &official] {
+        assert_eq!(discover(&mut database, item).len(), 1);
+    }
+    let id = record_for(&database, &read).id;
+    assert!(database.mark_notification_read(&id).unwrap());
+    assert!(database.record_notification_delivered(&id).unwrap());
+    let counts = database.counts().unwrap();
+    let read_record = record_for(&database, &read);
+    let pending_record = record_for(&database, &pending);
+    let official_id = record_for(&database, &official).id;
+    drop(database);
+
+    // Recreate a profile saved before GamerPower's suffix was recognized.
+    let sqlite = Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "UPDATE campaigns SET title=(SELECT title FROM campaign_members WHERE campaign_id=campaigns.id);
+             UPDATE notification_history SET title=(SELECT title FROM campaigns WHERE anchor_history_id=notification_history.id);
+             DELETE FROM schema_migrations WHERE version=24;",
+        )
+        .unwrap();
+    sqlite
+        .execute(
+            "UPDATE campaigns SET origin_source='steamDb' WHERE anchor_history_id=?1",
+            [&official_id],
+        )
+        .unwrap();
+    drop(sqlite);
+
+    for _ in 0..2 {
+        let database = Database::open(&path).unwrap();
+        assert_eq!(database.counts().unwrap(), counts);
+        assert_eq!(record_for(&database, &read), read_record);
+        assert_eq!(record_for(&database, &pending), pending_record);
+        assert_eq!(record_for(&database, &official).title, official.title);
+        assert!(database.notification_for_delivery(&id).unwrap().is_none());
+        assert_eq!(
+            database
+                .notification_for_delivery(&pending_record.id)
+                .unwrap(),
+            Some(pending_record.clone())
+        );
+    }
+    let sqlite = Connection::open(&path).unwrap();
+    for item in [&read, &pending] {
+        let (member, tracked): (String, String) = sqlite
+            .query_row(
+                "SELECT m.title,t.title FROM campaign_members m JOIN tracked_giveaways t
+                 ON m.tracking_key=t.tracking_key WHERE m.tracking_key=?1",
+                [item.tracking_key()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(member, item.title);
+        assert_eq!(tracked, item.title);
+    }
 }
 
 #[test]

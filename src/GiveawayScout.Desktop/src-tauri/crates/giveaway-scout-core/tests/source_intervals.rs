@@ -13,12 +13,18 @@ fn defaults_and_older_settings_payloads_use_one_hour_per_source() {
         assert_eq!(defaults.check_interval_for(source), 60);
     }
     let mut old_payload = serde_json::to_value(&defaults).unwrap();
+    assert_eq!(old_payload["fanaticalEnabled"], false);
+    old_payload
+        .as_object_mut()
+        .unwrap()
+        .remove("fanaticalEnabled");
     old_payload
         .as_object_mut()
         .unwrap()
         .remove("sourceCheckIntervals");
     old_payload["checkIntervalMinutes"] = 15.into();
     let restored: AppSettings = serde_json::from_value(old_payload).unwrap();
+    assert!(!restored.fanatical_enabled);
     assert_eq!(restored.check_interval_minutes, 15);
     assert_eq!(
         restored.source_check_intervals,
@@ -34,6 +40,7 @@ fn defaults_and_older_settings_payloads_use_one_hour_per_source() {
     assert_eq!(partial.gamer_power, 60);
     assert_eq!(partial.epic_games_store, 60);
     assert_eq!(partial.steam_db, 60);
+    assert_eq!(partial.fanatical, 60);
 }
 
 #[test]
@@ -82,6 +89,7 @@ fn independent_intervals_survive_restart_with_disabled_sources() {
         gamer_power: 45,
         epic_games_store: 75,
         steam_db: 90,
+        fanatical: 35,
     };
     settings.givee_club_enabled = false;
     settings.zeros_enabled = false;
@@ -103,7 +111,8 @@ fn independent_intervals_survive_restart_with_disabled_sources() {
             "zeros": 1440,
             "gamerPower": 45,
             "epicGamesStore": 75,
-            "steamDb": 90
+            "steamDb": 90,
+            "fanatical": 35
         })
     );
     database.clear_giveaway_data().unwrap();
@@ -130,6 +139,7 @@ fn rejects_each_invalid_interval_without_saving_other_changes() {
                     &mut settings.source_check_intervals.epic_games_store
                 }
                 GiveawaySource::SteamDb => &mut settings.source_check_intervals.steam_db,
+                GiveawaySource::Fanatical => &mut settings.source_check_intervals.fanatical,
             };
             *interval = invalid;
             assert!(matches!(
@@ -509,7 +519,7 @@ fn published_v110_schema9_migrates_intervals_without_losing_or_repeating_history
                         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                     )
                     .unwrap(),
-                (22, 23)
+                (25, 26)
             );
         }
     }

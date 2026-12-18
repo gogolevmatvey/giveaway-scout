@@ -6,9 +6,9 @@ import path from 'node:path';
 
 const root = fileURLToPath(new URL('../../dist/', import.meta.url));
 const bridge = `
-const settings = {checkIntervalMinutes:60,sourceCheckIntervals:{freeSteamKeys:60,giveeClub:60,gamesForFarm:60,zeros:60,gamerPower:60,epicGamesStore:60,steamDb:60},sourceDisplayOrder:[],httpTimeoutSeconds:30,httpRetryCount:2,
+const settings = {checkIntervalMinutes:60,sourceCheckIntervals:{freeSteamKeys:60,giveeClub:60,gamesForFarm:60,zeros:60,gamerPower:60,epicGamesStore:60,steamDb:60,fanatical:60},sourceDisplayOrder:[],httpTimeoutSeconds:30,httpRetryCount:2,
 giveeClubEnabled:true,gamesForFarmEnabled:true,zerosEnabled:false,freeSteamKeysEnabled:true,steamNotificationsEnabled:true,
-gamesForFarmAdultNotificationsEnabled:false,gamerPowerEnabled:false,epicGamesStoreEnabled:false,epicGamesCountry:null,steamDbEnabled:false,
+gamesForFarmAdultNotificationsEnabled:false,gamerPowerEnabled:false,epicGamesStoreEnabled:false,epicGamesCountry:null,steamDbEnabled:false,fanaticalEnabled:false,
 epicGamesNotificationsEnabled:true, gogNotificationsEnabled: true,notificationSoundEnabled:true,startAtLogin:false,autostartTarget:'gui',
 startInTray:false,keepRunningInTray:false,automaticUpdateChecks:true,languageCode:'en',verboseLogging:false,initialSyncMode:'silent',logMaxFileSizeMb:2,logFileCount:1,logDirectory:null};
 const params = new URLSearchParams(location.search);
@@ -63,7 +63,7 @@ window.__uiTest = {calls:[],unexpected:[],monitor,logging,history,settings,updat
 window.__TAURI_INTERNALS__ = {transformCallback:callback=>{callbacks.set(++callbackId,callback);return callbackId;},unregisterCallback:id=>callbacks.delete(id),invoke:async(command,args)=>{
   window.__uiTest.calls.push({command,args});
   switch(command) {
-    case 'get_app_state': return {appName:'Giveaway Scout',version:'1.0.0',platform:'windows',architecture:'x86_64',isDevelopment:new URLSearchParams(location.search).has('dev')};
+    case 'get_app_state': return {appName:'Giveaway Scout',version:'1.0.0',platform:params.get('platform')??'windows',architecture:'x86_64',isDevelopment:new URLSearchParams(location.search).has('dev')};
     case 'get_update_state': return updateSnapshot();
     case 'check_for_updates':
       if(window.__uiTest.nextUpdateCandidate) Object.assign(update,{phase:'available',candidate:window.__uiTest.nextUpdateCandidate});

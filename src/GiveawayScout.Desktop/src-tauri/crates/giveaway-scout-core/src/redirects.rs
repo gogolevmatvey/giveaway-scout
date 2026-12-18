@@ -5,7 +5,8 @@ use tokio::sync::Semaphore;
 use url::{Host, Url};
 
 use crate::{
-    is_free_steam_keys_redirect, is_gamer_power_redirect, known_destination, steam_store_app_id,
+    fanatical_game_slug, is_free_steam_keys_redirect, is_gamer_power_redirect, known_destination,
+    steam_store_app_id,
 };
 
 const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,8 +47,8 @@ impl HttpRedirectTransport {
 
 impl RedirectTransport for HttpRedirectTransport {
     async fn get_redirect(&self, url: &Url) -> Result<RedirectResponse, OriginResolveError> {
-        // Only a known FreeSteamKeys URL is fetched. The destination body is
-        // never requested: a protected Gleam page is not needed for identity.
+        // Only URLs on the original supported service are fetched. The
+        // redirect resolver never requests the destination body.
         let response = self
             .client
             .get(url.clone())
@@ -135,6 +136,9 @@ impl<T: RedirectTransport> OriginResolver<T> {
                     "unsupported redirect destination".into(),
                 ));
             }
+            if let Some(slug) = fanatical_game_slug(target.as_str()) {
+                return Ok(format!("https://www.fanatical.com/en/game/{slug}"));
+            }
             if gamer_power {
                 if steam_store_app_id(target.as_str()).is_some() {
                     return Ok(target.into());
@@ -143,8 +147,7 @@ impl<T: RedirectTransport> OriginResolver<T> {
                     current = target;
                     continue;
                 }
-                // This lookup is only evidence for a Steam claim. Keep the
-                // publisher's opening link for any other destination.
+                // Keep the publisher's link for other external destinations.
                 return Ok(original.to_owned());
             }
             if let Some(identity) = known_destination(target.as_str()) {

@@ -61,6 +61,7 @@ export interface AppSettings {
   epicGamesStoreEnabled: boolean;
   epicGamesCountry: string | null;
   steamDbEnabled: boolean;
+  fanaticalEnabled: boolean;
   steamNotificationsEnabled: boolean;
   epicGamesNotificationsEnabled: boolean;
   gogNotificationsEnabled: boolean;
@@ -142,7 +143,7 @@ export interface MonitorSnapshot {
   sourceStates: SourceStatus[];
 }
 
-export type GiveawaySource = "giveeClub" | "gamesForFarm" | "zeros" | "freeSteamKeys" | "gamerPower" | "epicGamesStore" | "steamDb";
+export type GiveawaySource = "giveeClub" | "gamesForFarm" | "zeros" | "freeSteamKeys" | "gamerPower" | "epicGamesStore" | "steamDb" | "fanatical";
 export type SourceCheckIntervals = Record<GiveawaySource, number>;
 export type SourcePhase = "disabled" | "waiting" | "checking" | "ok" | "error";
 

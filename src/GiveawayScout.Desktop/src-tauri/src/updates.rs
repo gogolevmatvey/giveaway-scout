@@ -427,16 +427,18 @@ pub(crate) fn get_update_state(app: AppHandle, service: tauri::State<'_, Service
 
 #[cfg(feature = "ui-tests")]
 fn banner_fixture(app: &AppHandle, service: &Service) -> Option<Snapshot> {
-    if !crate::ui_tests::profile()
+    let path = crate::ui_tests::profile()
         .root
-        .join("update-banner-fixture")
-        .is_file()
-    {
-        return None;
-    }
+        .join("update-banner-fixture");
+    let fixture = std::fs::read_to_string(path).ok()?;
     let mut snapshot = service.view();
     snapshot.mode = Mode::Enabled;
     snapshot.phase = Phase::Available;
+    if matches!(fixture.trim(), "download-known" | "download-unknown") {
+        snapshot.phase = Phase::Downloading;
+        snapshot.downloaded_bytes = 1_500_000;
+        snapshot.total_bytes = (fixture.trim() == "download-known").then_some(9_900_000);
+    }
     snapshot.candidate = Some(Candidate {
         token: "layout-only-no-install".into(),
         version: "2.0.0".into(),
@@ -452,7 +454,14 @@ fn banner_fixture(app: &AppHandle, service: &Service) -> Option<Snapshot> {
             "- Сохранённые настройки, история и выбор компонентов переносятся при обновлении.\n",
         )
         .into(),
-        notes_by_language: BTreeMap::new(),
+        notes_by_language: if snapshot.phase == Phase::Downloading {
+            BTreeMap::from([
+                ("ru", "Тестовая загрузка без установки обновления.".into()),
+                ("en", "Simulated download. No update will be installed.".into()),
+            ])
+        } else {
+            BTreeMap::new()
+        },
     });
     snapshot.banner_dismissed = app
         .state::<crate::StorageState>()

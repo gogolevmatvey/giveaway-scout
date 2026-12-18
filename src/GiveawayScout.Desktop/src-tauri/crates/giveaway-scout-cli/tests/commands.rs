@@ -135,6 +135,7 @@ fn help_version_and_errors_do_not_open_a_profile() {
     let profile = directory.path().join("не созданный профиль");
     let output = cli(&profile, &["--help"]);
     assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("config set fanaticalEnabled true"));
     assert!(!profile.exists());
     let output = cli(&profile, &["--version"]);
     assert_eq!(
@@ -184,6 +185,7 @@ fn settings_round_trip_utf8_nested_intervals_and_validation() {
         "gamerPower",
         "epicGamesStore",
         "steamDb",
+        "fanatical",
     ] {
         assert_eq!(all["sourceCheckIntervals"][source], 30);
     }
@@ -213,17 +215,74 @@ fn settings_round_trip_utf8_nested_intervals_and_validation() {
 }
 
 #[test]
+fn fanatical_monitoring_is_opt_in_and_keeps_its_interval_after_invalid_input() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let before = document(&cli(profile, &["config", "show"]));
+    assert_eq!(before["fanaticalEnabled"], false);
+    assert_eq!(before["sourceCheckIntervals"]["fanatical"], 60);
+    document(&cli(
+        profile,
+        &["config", "set", "fanaticalEnabled", "true"],
+    ));
+    let interval = "sourceCheckIntervals.fanatical";
+    document(&cli(profile, &["config", "set", interval, "5"]));
+    assert_eq!(
+        cli(profile, &["config", "set", interval, "1441"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let saved = document(&cli(profile, &["config", "show"]));
+    assert_eq!(saved["fanaticalEnabled"], true);
+    assert_eq!(saved["sourceCheckIntervals"]["fanatical"], 5);
+}
+
+#[test]
+fn fanatical_history_filter_includes_confirmed_feed_links_without_direct_monitoring() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let mut database = notifying_database(profile);
+    let slug = "letter-quest-grimms-journey-remastered";
+    let listing = "https://www.freesteamkeys.com/open/letter-quest-grimm-s-journey-remastered";
+    let product = format!("https://www.fanatical.com/en/game/{slug}");
+    database
+        .cache_redirect(listing, Some(&product), None)
+        .unwrap();
+    database
+        .record_fanatical_page(slug, Some("2099-12-15T14:00:00Z"))
+        .unwrap();
+    let record = discover(
+        &mut database,
+        &item(
+            GiveawaySource::FreeSteamKeys,
+            "256",
+            GameStore::Steam,
+            listing,
+        ),
+    );
+    drop(database);
+    for source in ["fanatical", "freeSteamKeys"] {
+        let history = document(&cli(profile, &["history", "--source", source]));
+        assert_eq!(history["items"][0]["id"], record.id);
+        assert_eq!(history["items"][0]["url"], product);
+    }
+    let other = document(&cli(profile, &["history", "--source", "giveeClub"]));
+    assert!(other["items"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn source_display_order_is_shared_and_survives_unrelated_cli_settings_changes() {
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path();
-    let expected = serde_json::json!(["steamDb", "freeSteamKeys"]);
+    let expected = serde_json::json!(["steamDb", "fanatical", "freeSteamKeys"]);
     let saved = document(&cli(
         profile,
         &[
             "config",
             "set",
             "sourceDisplayOrder",
-            r#"["steamDb","freeSteamKeys","steamDb"]"#,
+            r#"["steamDb","fanatical","freeSteamKeys","steamDb"]"#,
         ],
     ));
     assert_eq!(saved["sourceDisplayOrder"], expected);
@@ -245,7 +304,11 @@ fn source_display_order_is_shared_and_survives_unrelated_cli_settings_changes() 
     let settings = database.settings().unwrap();
     assert_eq!(
         settings.source_display_order,
-        Some(vec![GiveawaySource::SteamDb, GiveawaySource::FreeSteamKeys])
+        Some(vec![
+            GiveawaySource::SteamDb,
+            GiveawaySource::Fanatical,
+            GiveawaySource::FreeSteamKeys,
+        ])
     );
     assert_eq!(settings.language_code.as_deref(), Some("ru"));
     drop(database);

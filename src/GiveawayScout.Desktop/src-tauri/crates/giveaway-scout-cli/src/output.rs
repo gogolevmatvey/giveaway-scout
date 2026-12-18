@@ -34,6 +34,8 @@ pub fn notification(
     } else {
         let source = if record.is_hidden_games_for_farm_adult() {
             "Games for Farm"
+        } else if record.origin_name.is_none() && record.source.eq_ignore_ascii_case("fanatical") {
+            "Fanatical"
         } else {
             record.origin_name.as_deref().unwrap_or(&record.source)
         };

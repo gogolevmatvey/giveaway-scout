@@ -2,7 +2,7 @@ import type { GiveawaySource } from "./api";
 import { sourceCatalog } from "./history";
 
 const defaultSourceOrder: readonly GiveawaySource[] = [
-  "steamDb", "freeSteamKeys", "gamerPower", "giveeClub", "gamesForFarm", "zeros", "epicGamesStore",
+  "steamDb", "freeSteamKeys", "gamerPower", "giveeClub", "gamesForFarm", "zeros", "fanatical", "epicGamesStore",
 ];
 
 const catalogBySource = new Map(sourceCatalog.map(source => [source.source, source]));

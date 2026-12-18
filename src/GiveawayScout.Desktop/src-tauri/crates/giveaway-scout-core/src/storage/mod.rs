@@ -1,4 +1,5 @@
 mod campaigns;
+mod games_for_farm;
 mod games_for_farm_adult;
 mod history;
 mod source_status;
@@ -6,6 +7,7 @@ mod update_announcements;
 mod usage_statistics;
 
 pub use campaigns::RedirectCacheEntry;
+pub use campaigns::fanatical::FanaticalRetry;
 pub use usage_statistics::UsageStatisticsRequest;
 
 use std::{
@@ -35,6 +37,7 @@ const STARTUP_SETUP_PENDING_KEY: &str = "startup_setup_pending";
 
 // A single policy for both queue snapshots and the final per-record recheck.
 // Read records retain their actual delivery state, but are no longer retried.
+// Parameter ?1 gates the Windows-only Fanatical member of a campaign.
 const ELIGIBLE_NOTIFICATION_SELECT: &str = r#"
 SELECT history.id, history.tracking_key, history.source, history.kind,
        history.title, history.url, history.received_at_utc, history.read_at_utc,
@@ -53,6 +56,7 @@ WHERE prefs.id = 1 AND history.delivery_state != 'delivered'
         OR (member.source = 'freeSteamKeys' AND prefs.free_steam_keys_enabled)
         OR (member.source = 'gamerPower' AND prefs.gamer_power_enabled)
         OR (member.source = 'epicGamesStore' AND prefs.epic_games_store_enabled AND prefs.epic_games_country IS NOT NULL)
+        OR (member.source = 'fanatical' AND prefs.fanatical_enabled AND ?1)
         OR (member.source = 'steamDb' AND prefs.steam_db_enabled)))
     AND (history.store != 'steam' OR prefs.steam_notifications_enabled)
     AND (history.store != 'epicGames' OR prefs.epic_games_notifications_enabled)
@@ -89,6 +93,7 @@ CREATE TABLE IF NOT EXISTS settings (
     epic_games_store_enabled INTEGER NOT NULL DEFAULT 0 CHECK (epic_games_store_enabled IN (0, 1)),
     epic_games_country TEXT,
     steam_db_enabled INTEGER NOT NULL DEFAULT 1 CHECK (steam_db_enabled IN (0, 1)),
+    fanatical_enabled INTEGER NOT NULL DEFAULT 0 CHECK (fanatical_enabled IN (0, 1)),
     steam_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (steam_notifications_enabled IN (0, 1)),
     epic_games_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (epic_games_notifications_enabled IN (0, 1)),
     gog_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (gog_notifications_enabled IN (0, 1)),
@@ -160,7 +165,7 @@ pub enum StorageError {
     InvalidSettings(String),
     #[error("invalid notification history cursor")]
     InvalidHistoryCursor,
-    #[error("discovered items must belong to successfully checked sources")]
+    #[error("discovered items must be valid offers from successfully checked sources")]
     InvalidDiscoveryBatch,
     #[error("database integrity check failed: {0}")]
     IntegrityCheckFailed(String),
@@ -582,6 +587,11 @@ impl Database {
                 "ALTER TABLE settings ADD COLUMN steam_db_enabled INTEGER NOT NULL DEFAULT 0 CHECK (steam_db_enabled IN (0, 1))",
             ),
             (
+                "settings",
+                "fanatical_enabled",
+                "ALTER TABLE settings ADD COLUMN fanatical_enabled INTEGER NOT NULL DEFAULT 0 CHECK (fanatical_enabled IN (0, 1))",
+            ),
+            (
                 "campaigns",
                 "expires_at_utc",
                 "ALTER TABLE campaigns ADD COLUMN expires_at_utc TEXT",
@@ -634,6 +644,32 @@ impl Database {
                 [&applied_at_utc],
             )?;
         }
+        transaction.execute_batch(campaigns::fanatical::SCHEMA)?;
+        if transaction.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (24, ?1)",
+            [&applied_at_utc],
+        )? != 0
+        {
+            campaigns::titles::migrate_gamer_power_titles(&transaction)?;
+            // Before v24 a successful GamerPower lookup of a non-Steam URL
+            // was cached as a redirect to itself. Resolve those wrappers once.
+            transaction.execute(
+                "DELETE FROM redirect_cache WHERE resolved_url=original_url AND original_url IN
+                    (SELECT url FROM campaign_members WHERE source='gamerPower'
+                     AND store='steam' AND kind='giveaway' AND url LIKE '%gamerpower.com/open/%')",
+                [],
+            )?;
+        }
+        transaction.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (25, ?1)",
+            [&applied_at_utc],
+        )?;
+        // Existing Games for Farm stores came from task icons, not verified pages.
+        transaction.execute_batch(games_for_farm::SCHEMA)?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (26, ?1)",
+            [&applied_at_utc],
+        )?;
         transaction.commit()?;
         Ok(())
     }
@@ -661,9 +697,10 @@ impl Database {
                 language_code, verbose_logging, initial_sync_mode, updated_at_utc, start_in_tray,
                 log_max_file_size_mb, log_file_count, log_directory, automatic_update_checks,
                 games_for_farm_adult_notifications_enabled, zeros_enabled, free_steam_keys_enabled,
-                gamer_power_enabled, steam_db_enabled, epic_games_store_enabled, epic_games_country
+                gamer_power_enabled, steam_db_enabled, epic_games_store_enabled, epic_games_country,
+                fanatical_enabled
             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22, ?23, ?24)"#,
+                ?19, ?20, ?21, ?22, ?23, ?24, ?25)"#,
             params![
                 defaults.check_interval_minutes,
                 defaults.http_timeout_seconds,
@@ -691,6 +728,7 @@ impl Database {
                 defaults.steam_db_enabled,
                 defaults.epic_games_store_enabled,
                 defaults.epic_games_country,
+                defaults.fanatical_enabled,
             ],
         )?;
         Ok(())
@@ -708,7 +746,7 @@ impl Database {
                     source_check_intervals_json, autostart_target, automatic_update_checks,
                     games_for_farm_adult_notifications_enabled, gamer_power_enabled,
                     epic_games_store_enabled, epic_games_country, steam_db_enabled,
-                    (SELECT value FROM app_metadata WHERE key = ?1)
+                    (SELECT value FROM app_metadata WHERE key = ?1), fanatical_enabled
                 FROM settings WHERE id = 1"#,
                 [SOURCE_DISPLAY_ORDER_KEY],
                 |row| {
@@ -742,6 +780,7 @@ impl Database {
                         epic_games_store_enabled: row.get(25)?,
                         epic_games_country: row.get(26)?,
                         steam_db_enabled: row.get(27)?,
+                        fanatical_enabled: row.get(29)?,
                         steam_notifications_enabled: row.get(11)?,
                         epic_games_notifications_enabled: row.get(12)?,
                         gog_notifications_enabled: row.get(15)?,
@@ -871,7 +910,8 @@ impl Database {
                 gamer_power_enabled = ?26,
                 epic_games_store_enabled = ?27,
                 epic_games_country = ?28,
-                steam_db_enabled = ?29
+                steam_db_enabled = ?29,
+                fanatical_enabled = ?30
             WHERE id = 1"#,
             params![
                 settings.check_interval_minutes,
@@ -905,6 +945,7 @@ impl Database {
                 settings.epic_games_store_enabled,
                 settings.epic_games_country,
                 settings.steam_db_enabled,
+                settings.fanatical_enabled,
             ],
         )?;
         if let Some(order) = &settings.source_display_order {
@@ -1071,10 +1112,11 @@ impl Database {
         batch: Option<u64>,
     ) -> Result<DiscoveryResult, StorageError> {
         let successful_sources: HashSet<_> = successful_sources.iter().copied().collect();
-        if items
-            .iter()
-            .any(|item| !successful_sources.contains(&item.source))
-        {
+        if items.iter().any(|item| {
+            !successful_sources.contains(&item.source)
+                || (item.source == GiveawaySource::Fanatical
+                    && campaigns::fanatical::identity(item).is_none())
+        }) {
             return Err(StorageError::InvalidDiscoveryBatch);
         }
         if successful_sources.is_empty() {
@@ -1214,6 +1256,9 @@ impl Database {
                 item
             };
             let tracking_key = item.tracking_key();
+            if campaigns::steam::is_listing(item) {
+                campaigns::fanatical::roll_over(&transaction, item, &first_seen_utc)?;
+            }
             let tracked = tracking_key_exists(&transaction, &tracking_key)?;
             // Existing silent baseline entries are enriched too, because v12
             // only retained a title/tracking key and cannot identify duplicates.
@@ -1231,20 +1276,36 @@ impl Database {
                 campaigns::upsert_member(&transaction, item)?
             };
             transaction.execute("INSERT INTO tracked_giveaways(tracking_key,source,source_id,title,first_seen_utc) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(tracking_key) DO UPDATE SET title=excluded.title",params![tracking_key,item.source.storage_name(),item.source_id,item.title,first_seen_utc])?;
-            if settings.steam_db_enabled && campaigns::steam::is_listing(item) {
+            let mut fanatical = campaigns::fanatical::Decision::Ordinary;
+            if campaigns::steam::is_listing(item) {
                 campaigns::steam::observe(
                     &transaction,
                     &tracking_key,
                     &first_seen_utc,
                     observation_batch.as_deref(),
                 )?;
-                if let Some((id, _)) = campaigns::steam::reconcile_listing(
-                    &transaction,
-                    &tracking_key,
-                    &first_seen_utc,
-                )? {
+                if settings.steam_db_enabled
+                    && let Some((id, _)) = campaigns::steam::reconcile_listing(
+                        &transaction,
+                        &tracking_key,
+                        &first_seen_utc,
+                    )?
+                {
                     campaign_id = id;
                     new_campaign = false;
+                } else {
+                    fanatical = campaigns::fanatical::reconcile(
+                        &transaction,
+                        &tracking_key,
+                        &first_seen_utc,
+                    )?;
+                    if matches!(
+                        fanatical,
+                        campaigns::fanatical::Decision::Merged
+                            | campaigns::fanatical::Decision::Ended
+                    ) {
+                        new_campaign = false;
+                    }
                 }
             }
             if let Some(country) = epic_country
@@ -1283,6 +1344,12 @@ impl Database {
                     "INSERT INTO notification_campaigns(notification_id,campaign_id) VALUES(?1,?2)",
                     params![id, campaign_id],
                 )?;
+                if let campaigns::fanatical::Decision::Wait(partner) = fanatical {
+                    // A non-anchor alias is invisible both to history and delivery.
+                    campaigns::fanatical::defer(&transaction, &id, &partner, &first_seen_utc)?;
+                    campaigns::synchronize(&transaction, &campaign_id)?;
+                    continue;
+                }
                 transaction.execute(
                     "UPDATE campaigns SET anchor_history_id=?1 WHERE id=?2",
                     params![id, campaign_id],
@@ -1360,7 +1427,7 @@ impl Database {
                 history.received_at_utc,history.id");
         let mut statement = self.connection.prepare(&query)?;
         let records = statement
-            .query_map([], notification_from_row)?
+            .query_map([cfg!(windows)], notification_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         records
             .into_iter()
@@ -1374,10 +1441,10 @@ impl Database {
         &self,
         id: &str,
     ) -> Result<Option<NotificationRecord>, StorageError> {
-        let query = format!("{ELIGIBLE_NOTIFICATION_SELECT} AND history.id=?1");
+        let query = format!("{ELIGIBLE_NOTIFICATION_SELECT} AND history.id=?2");
         let record = self
             .connection
-            .query_row(&query, [id], notification_from_row)
+            .query_row(&query, params![cfg!(windows), id], notification_from_row)
             .optional()?;
         record
             .map(|record| campaigns::enrich(&self.connection, record))
@@ -1408,7 +1475,8 @@ impl Database {
     pub fn mark_all_notifications_read(&self) -> Result<u64, StorageError> {
         let count = self.counts()?.unread_notifications;
         self.connection.execute(
-            "UPDATE notification_history SET read_at_utc=?1 WHERE read_at_utc IS NULL",
+            "UPDATE notification_history SET read_at_utc=?1 WHERE read_at_utc IS NULL
+             AND id NOT IN (SELECT notification_id FROM fanatical_waits)",
             [now_utc()?],
         )?;
         Ok(count)
@@ -1418,6 +1486,9 @@ impl Database {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute("DELETE FROM fanatical_waits", [])?;
+        transaction.execute("DELETE FROM fanatical_pages", [])?;
+        transaction.execute("DELETE FROM games_for_farm_pages", [])?;
         transaction.execute("DELETE FROM notification_campaigns", [])?;
         transaction.execute("DELETE FROM campaign_members", [])?;
         transaction.execute("DELETE FROM campaigns", [])?;

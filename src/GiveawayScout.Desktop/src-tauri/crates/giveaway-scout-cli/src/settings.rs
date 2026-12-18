@@ -22,6 +22,7 @@ mod tests {
         assert_eq!(next.source_check_intervals.free_steam_keys, 45);
         assert_eq!(next.source_check_intervals.games_for_farm, 45);
         assert_eq!(next.source_check_intervals.zeros, 45);
+        assert_eq!(next.source_check_intervals.fanatical, 45);
         assert!(changed(&next, "missing", "true").is_err());
         assert!(changed(&next, "startAtLogin", "sometimes").is_err());
         assert_eq!(

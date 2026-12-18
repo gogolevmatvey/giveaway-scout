@@ -125,6 +125,23 @@ fn games_for_farm_campaign(url: &Url) -> Option<(&str, u64)> {
     Some((kind, numeric_identifier(&id)?))
 }
 
+/// Rebuild the detail request from the campaign identity. Never send tracking
+/// parameters or contact the legacy site, including for old HTTP links.
+pub fn games_for_farm_page_url(value: &str) -> Option<String> {
+    let url = Url::parse(value.trim()).ok()?;
+    if !is_web_campaign_address(&url)
+        || !matches!(
+            (url.scheme(), url.host_str()?),
+            ("https", GAMES_FOR_FARM_HOST) | (_, LEGACY_GAMES_FOR_FARM_HOST)
+        )
+        || !matches!(url.path(), "/game" | "/raffle" | "/game/" | "/raffle/")
+    {
+        return None;
+    }
+    let (kind, id) = games_for_farm_campaign(&url)?;
+    Some(format!("https://{GAMES_FOR_FARM_HOST}/{kind}?n={id}"))
+}
+
 pub(crate) fn canonical_legacy_games_for_farm_url(url: &Url) -> Option<Url> {
     if url.host_str() != Some(LEGACY_GAMES_FOR_FARM_HOST) || !is_web_campaign_address(url) {
         return None;
@@ -196,6 +213,38 @@ pub fn is_gamer_power_redirect(value: &str) -> bool {
     })
 }
 
+/// A Fanatical game can be given away more than once. Its slug identifies the
+/// product page only. The giveaway period must be confirmed independently.
+pub fn fanatical_game_slug(value: &str) -> Option<String> {
+    let url = Url::parse(value).ok()?;
+    if !is_web_campaign_address(&url)
+        || url.scheme() != "https"
+        || !matches!(url.host_str(), Some("www.fanatical.com" | "fanatical.com"))
+    {
+        return None;
+    }
+
+    let path = url.path().strip_prefix('/')?;
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let slug = if let Some(slug) = path.strip_prefix("game/") {
+        slug
+    } else {
+        let (locale, slug) = path.split_once("/game/")?;
+        let is_language = locale.len() == 2 && locale.bytes().all(|c| c.is_ascii_alphabetic());
+        if !is_language && !matches!(locale, "zh-hans" | "zh-hant" | "pt-br") {
+            return None;
+        }
+        slug
+    };
+    (!slug.is_empty()
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && slug
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'))
+    .then(|| slug.to_owned())
+}
+
 /// A product URL can corroborate an active offer, never identify its period.
 pub fn steam_store_app_id(value: &str) -> Option<u64> {
     let url = Url::parse(value).ok()?;
@@ -214,4 +263,65 @@ pub fn steam_store_app_id(value: &str) -> Option<u64> {
         return None;
     }
     Some(id)
+}
+
+fn valid_store_slug(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+pub(crate) fn epic_store_product_slug(value: &str) -> Option<String> {
+    let url = Url::parse(value.trim()).ok()?;
+    if !is_web_campaign_address(&url)
+        || url.scheme() != "https"
+        || url.host_str() != Some("store.epicgames.com")
+    {
+        return None;
+    }
+    let mut parts = url.path_segments()?.collect::<Vec<_>>();
+    if parts.last() == Some(&"") {
+        parts.pop();
+    }
+    let slug = match parts.as_slice() {
+        ["p", slug] => *slug,
+        [locale, "p", slug]
+            if locale.split_once('-').is_some_and(|(language, country)| {
+                language.len() == 2
+                    && country.len() == 2
+                    && locale
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
+            }) =>
+        {
+            *slug
+        }
+        _ => return None,
+    };
+    valid_store_slug(slug).then(|| slug.to_ascii_lowercase())
+}
+
+pub(crate) fn gog_store_product_slug(value: &str) -> Option<String> {
+    let url = Url::parse(value.trim()).ok()?;
+    if !is_web_campaign_address(&url)
+        || url.scheme() != "https"
+        || !matches!(url.host_str(), Some("www.gog.com" | "gog.com"))
+    {
+        return None;
+    }
+    let mut parts = url.path_segments()?.collect::<Vec<_>>();
+    if parts.last() == Some(&"") {
+        parts.pop();
+    }
+    let slug = match parts.as_slice() {
+        ["game", slug] => *slug,
+        [locale, "game", slug]
+            if locale.len() == 2 && locale.bytes().all(|byte| byte.is_ascii_alphabetic()) =>
+        {
+            *slug
+        }
+        _ => return None,
+    };
+    valid_store_slug(slug).then(|| slug.to_ascii_lowercase())
 }

@@ -5,6 +5,9 @@ use thiserror::Error;
 use time::OffsetDateTime;
 use url::Url;
 
+mod games_for_farm;
+pub use games_for_farm::GamesForFarmCheck;
+
 tokio::task_local! {
     /// Each send future owns its redirect state, even when a shared client is
     /// polled concurrently or several requests run inside the same Tokio task.
@@ -82,7 +85,7 @@ impl PageFetcher for HttpPageFetcher {
             // Leave retry timing to the next scheduled check for Zeros.
             return fetch_zeros(self.timeout).await;
         }
-        if url == GAMER_POWER_FEED_URL {
+        if url == GAMER_POWER_FEED_URL || crate::sources::games_for_farm_page_url(url).is_some() {
             return self.get_http_text_with_redirects(url, false).await;
         }
         if url.starts_with(EPIC_GAMES_STORE_FEED_ENDPOINT)
@@ -348,7 +351,7 @@ fn fetch_error_details(source: GiveawaySource, error: PageFetchError) -> String 
             GiveawaySource::GamerPower => Some(GAMER_POWER_FEED_URL),
             GiveawaySource::EpicGamesStore => Some(EPIC_GAMES_STORE_FEED_ENDPOINT),
             GiveawaySource::SteamDb => Some(STEAM_DB_FEED_URL),
-            GiveawaySource::Zeros => None,
+            GiveawaySource::Zeros | GiveawaySource::Fanatical => None,
         }
         .map(str::to_owned)
     });
@@ -398,6 +401,17 @@ pub async fn check_source_in_region(
     source: GiveawaySource,
     epic_country: Option<&str>,
 ) -> SourceCheckResult {
+    if source == GiveawaySource::GamesForFarm {
+        return GamesForFarmCheck::default().check(fetcher).await;
+    }
+    check_feed(fetcher, source, epic_country).await
+}
+
+async fn check_feed(
+    fetcher: &impl PageFetcher,
+    source: GiveawaySource,
+    epic_country: Option<&str>,
+) -> SourceCheckResult {
     let parsed = source_items(fetcher, source, epic_country).await;
     let mut result = SourceCheckResult {
         checked_sources: vec![source],
@@ -422,6 +436,13 @@ async fn source_items(
         GiveawaySource::GamesForFarm => (GAMES_FOR_FARM_FEED_URL, parse_games_for_farm),
         GiveawaySource::Zeros => (ZEROS_FEED_URL, parse_zeros),
         GiveawaySource::GamerPower => (GAMER_POWER_FEED_URL, parse_gamer_power),
+        GiveawaySource::Fanatical => {
+            return Err(SourceFailure {
+                source,
+                message: "Fanatical checks require the Windows WebView2 runtime".into(),
+                reason: SourceFailureReason::Unknown,
+            });
+        }
         GiveawaySource::EpicGamesStore => {
             let country = epic_country.ok_or_else(|| SourceFailure {
                 source,
@@ -497,6 +518,7 @@ pub async fn check_sources(
             GiveawaySource::Zeros => zeros_enabled,
             GiveawaySource::GamerPower
             | GiveawaySource::EpicGamesStore
+            | GiveawaySource::Fanatical
             | GiveawaySource::SteamDb => false,
         };
         if enabled {

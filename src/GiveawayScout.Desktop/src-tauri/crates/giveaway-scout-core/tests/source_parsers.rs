@@ -1,5 +1,6 @@
 use giveaway_scout_core::{
     GameStore, GiveawayKind, GiveawaySource, parse_games_for_farm, parse_givee_club,
+    sources::{games_for_farm_page_url, parse_games_for_farm_store},
 };
 
 #[test]
@@ -38,7 +39,7 @@ fn givee_store_uses_platform_marker_instead_of_title_or_steam_tasks() {
 }
 
 #[test]
-fn games_for_farm_store_uses_platform_icons_instead_of_artwork_or_title() {
+fn games_for_farm_feed_does_not_infer_the_store_from_tasks_artwork_or_titles() {
     let items = parse_games_for_farm(r#"
         <div class="razdachi__card">
           <a class="card-content__title" href="/game?n=1">A game</a>
@@ -62,16 +63,113 @@ fn games_for_farm_store_uses_platform_icons_instead_of_artwork_or_title() {
           <div class="card-content__platforms"><img alt="gog.com"></div>
         </div>
     "#).unwrap();
-    assert_eq!(
-        items.iter().map(|item| item.store).collect::<Vec<_>>(),
-        [
-            GameStore::Steam,
-            GameStore::EpicGames,
-            GameStore::Unknown,
-            GameStore::Gog,
-            GameStore::Gog
-        ]
-    );
+    assert_eq!(items.len(), 5);
+    assert!(items.iter().all(|item| item.store == GameStore::Unknown));
+}
+
+#[test]
+fn games_for_farm_detail_requests_use_only_the_trusted_campaign_path_and_id() {
+    for (input, canonical) in [
+        (
+            "https://give.gamesforfarm.com/game?n=000206&from=scout#open",
+            "https://give.gamesforfarm.com/game?n=206",
+        ),
+        (
+            "http://freeanywhere.net/game?from=scout&n=211",
+            "https://give.gamesforfarm.com/game?n=211",
+        ),
+        (
+            "https://freeanywhere.net/raffle/?n=225",
+            "https://give.gamesforfarm.com/raffle?n=225",
+        ),
+    ] {
+        assert_eq!(games_for_farm_page_url(input).as_deref(), Some(canonical));
+        assert_eq!(
+            games_for_farm_page_url(canonical).as_deref(),
+            Some(canonical)
+        );
+    }
+
+    for input in [
+        "/game?n=206",
+        "http://give.gamesforfarm.com/game?n=206",
+        "https://gamesforfarm.com/game?n=206",
+        "https://give.gamesforfarm.com.example.org/game?n=206",
+        "https://freeanywhere.net.example.org/game?n=206",
+        "https://user:pass@give.gamesforfarm.com/game?n=206",
+        "https://give.gamesforfarm.com:8443/game?n=206",
+        "https://give.gamesforfarm.com/",
+        "https://give.gamesforfarm.com/user#settings",
+        "https://give.gamesforfarm.com/game/extra?n=206",
+        "https://give.gamesforfarm.com/game?id=206",
+        "https://give.gamesforfarm.com/game?n=0",
+        "https://give.gamesforfarm.com/game?n=-1",
+        "https://give.gamesforfarm.com/game?n=18446744073709551616",
+        "https://give.gamesforfarm.com/game?n=206&n=211",
+    ] {
+        assert_eq!(games_for_farm_page_url(input), None, "{input}");
+    }
+}
+
+#[test]
+fn games_for_farm_finds_steam_product_buttons_even_alongside_the_internal_shop() {
+    for page in [
+        include_str!("fixtures/html/games-for-farm-204.html"),
+        include_str!("fixtures/html/games-for-farm-206.html"),
+        include_str!("fixtures/html/games-for-farm-211.html"),
+        include_str!("fixtures/html/games-for-farm-225.html"),
+    ] {
+        assert_eq!(parse_games_for_farm_store(page), GameStore::Steam, "{page}");
+    }
+}
+
+fn store_from_buttons(links: &[&str]) -> GameStore {
+    let buttons: String = links
+        .iter()
+        .map(|link| format!(r#"<a class="vertical-button" href="{link}">Details</a>"#))
+        .collect();
+    parse_games_for_farm_store(&format!(
+        r#"<div class="game__content__vertical-buttons">{buttons}</div>"#
+    ))
+}
+
+#[test]
+fn games_for_farm_requires_one_unambiguous_product_store() {
+    let steam = "https://store.steampowered.com/app/4335910";
+    let epic = "https://store.epicgames.com/en-US/p/example-game";
+    let gog = "https://www.gog.com/en/game/example_game/";
+    assert_eq!(store_from_buttons(&[steam, steam]), GameStore::Steam);
+    assert_eq!(store_from_buttons(&[epic]), GameStore::EpicGames);
+    assert_eq!(store_from_buttons(&[gog]), GameStore::Gog);
+    assert_eq!(store_from_buttons(&[epic, steam]), GameStore::Unknown);
+    assert_eq!(store_from_buttons(&[steam, gog]), GameStore::Unknown);
+}
+
+#[test]
+fn games_for_farm_ignores_tasks_untrusted_links_and_non_product_buttons() {
+    let page = r#"
+        <a class="vertical-button" href="https://store.steampowered.com/app/42">Join</a>
+        <div class="game__content__vertical-buttons">
+          <a href="https://store.steampowered.com/app/42">Add to wishlist</a>
+          <a class="vertical-button">Steam</a>
+        </div>"#;
+    assert_eq!(parse_games_for_farm_store(page), GameStore::Unknown);
+    for href in [
+        "https://gamesforfarm.com/goods/info/4303862-catch-the-turtle",
+        "https://steamcommunity.com/groups/example",
+        "https://store.steampowered.com.example.org/app/42",
+        "http://store.steampowered.com/app/42",
+        "https://store.steampowered.com/app/0",
+        "https://store.steampowered.com/search/?term=42",
+        "https://store.epicgames.com:8443/p/example",
+        "https://store.epicgames.com/en-US/free-games",
+        "https://user@www.gog.com/game/example",
+        "https://www.gog.com/en/game/example/extra",
+        "https://www.gog.com.example.org/game/example",
+        "javascript:void(0)",
+    ] {
+        assert_eq!(store_from_buttons(&[href]), GameStore::Unknown, "{href}");
+    }
 }
 
 #[test]
@@ -193,6 +291,7 @@ fn games_for_farm_reads_hidden_cards_as_neutral_notices_alongside_ordinary_givea
         ]
     );
     assert_eq!(items[1].url, "https://give.gamesforfarm.com/game?n=42");
+    assert_eq!(items[1].store, GameStore::Unknown);
     for item in [&items[0], &items[2]] {
         assert_eq!(item.source, GiveawaySource::GamesForFarm);
         assert_eq!(item.store, GameStore::Steam);

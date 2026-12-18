@@ -7,6 +7,16 @@ use giveaway_scout_core::{
 use rusqlite::Connection;
 
 fn item(source: GiveawaySource, id: &str) -> GiveawayItem {
+    if source == GiveawaySource::Fanatical {
+        return giveaway_scout_core::sources::fanatical_giveaway(
+            id,
+            id,
+            "2099-12-15T14:00:00Z",
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap()
+        .unwrap();
+    }
     GiveawayItem {
         source,
         source_id: id.into(),
@@ -27,6 +37,7 @@ fn notifying_database(path: &std::path::Path) -> Database {
     settings.epic_games_store_enabled = true;
     settings.epic_games_country = Some("US".into());
     settings.steam_db_enabled = true;
+    settings.fanatical_enabled = true;
     database.update_settings(&settings).unwrap();
     database
 }
@@ -61,11 +72,16 @@ fn pages_match_full_history_across_batches_sources_legacy_rows_and_null_position
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("profile.db");
     let mut database = notifying_database(&path);
+    let settings = database.settings().unwrap();
+    let sources: Vec<_> = GiveawaySource::ALL
+        .into_iter()
+        .filter(|&source| settings.allows_source(source))
+        .collect();
     for batch in 0..3 {
         let items: Vec<_> = (0..137)
             .map(|index| {
                 item(
-                    GiveawaySource::ALL[index % GiveawaySource::ALL.len()],
+                    sources[index % sources.len()],
                     &format!("batch-{batch}-item-{index:03}"),
                 )
             })

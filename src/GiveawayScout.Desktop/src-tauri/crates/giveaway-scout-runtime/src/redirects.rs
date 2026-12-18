@@ -13,7 +13,9 @@ use giveaway_scout_core::{
     is_free_steam_keys_redirect, is_gamer_power_redirect,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+
+pub(crate) type PageLookup = fn(String) -> Pin<Box<dyn Future<Output = Option<String>> + Send>>;
 
 use crate::{RuntimeEvent, RuntimeObserver, SharedDatabase};
 
@@ -82,6 +84,8 @@ pub(crate) struct RedirectPipeline {
     background_running: AtomicBool,
     active_feeds: AtomicUsize,
     feed_started: Notify,
+    pub(crate) page_lookup: PageLookup,
+    page_lock: AsyncMutex<()>,
 }
 
 struct FeedGuard<'a>(&'a AtomicUsize);
@@ -112,6 +116,8 @@ impl RedirectPipeline {
             background_running: AtomicBool::new(false),
             active_feeds: AtomicUsize::new(0),
             feed_started: Notify::new(),
+            page_lookup: |slug| Box::pin(async move { super::fanatical_page::lookup(&slug).await }),
+            page_lock: AsyncMutex::new(()),
         }
     }
 
@@ -126,20 +132,14 @@ impl RedirectPipeline {
         if !result.failures.is_empty() {
             return (result, 0);
         }
-        let steam_db_enabled = result.checked_sources.contains(&GiveawaySource::GamerPower)
-            && self
-                .database
-                .lock()
-                .ok()
-                .and_then(|database| database.settings().ok())
-                .is_some_and(|settings| settings.steam_db_enabled);
+        let gamer_power = result.checked_sources.contains(&GiveawaySource::GamerPower);
         let mut seen = HashSet::new();
         let urls: Vec<_> = result
             .items
             .iter()
             .filter(|item| {
                 is_free_steam_keys_redirect(&item.url)
-                    || (steam_db_enabled
+                    || (gamer_power
                         && item.source == GiveawaySource::GamerPower
                         && item.kind == GiveawayKind::Giveaway
                         && item.store == GameStore::Steam
@@ -148,7 +148,19 @@ impl RedirectPipeline {
             .map(|item| item.url.clone())
             .filter(|url| seen.insert(url.clone()))
             .collect();
-        if urls.is_empty() {
+        let listings: Vec<_> = result
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.source,
+                    GiveawaySource::FreeSteamKeys | GiveawaySource::GamerPower
+                ) && item.kind == GiveawayKind::Giveaway
+                    && item.store == GameStore::Steam
+            })
+            .map(|item| item.url.clone())
+            .collect();
+        if urls.is_empty() && listings.is_empty() {
             return (result, 0);
         }
         self.active_feeds.fetch_add(1, Ordering::AcqRel);
@@ -171,11 +183,105 @@ impl RedirectPipeline {
             let resolved = self.resolver.resolve_batch(due).await;
             self.store_results(generation, resolved);
         }
+        // Bound total foreground latency even if a feed contains many
+        // different Fanatical URLs or another check owns the browser.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(18),
+            self.verify_fanatical(&listings, generation, false),
+        )
+        .await;
         let unresolved = match self.database.lock() {
             Ok(database) => urls.iter().filter(|url| !matches!(database.cached_redirect(url), Ok(Some(entry)) if entry.url.is_some())).count() as u64,
             Err(_) => urls.len() as u64,
         };
         (result, unresolved)
+    }
+
+    async fn verify_fanatical(&self, urls: &[String], generation: u64, force: bool) {
+        let slugs: HashSet<_> = match self.database.lock() {
+            Ok(db) => urls
+                .iter()
+                .filter_map(|url| db.fanatical_slug(url).ok().flatten())
+                .collect(),
+            Err(_) => return,
+        };
+        // Co-launched feeds share the lookup. Never keep a database lock
+        // while waiting for the external browser or another source.
+        for slug in slugs {
+            let _slot = self.page_lock.lock().await;
+            if self.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if !force
+                && !self
+                    .database
+                    .lock()
+                    .ok()
+                    .is_some_and(|db| db.fanatical_lookup_due(&slug).unwrap_or(false))
+            {
+                continue;
+            }
+            let page = (self.page_lookup)(slug.clone()).await;
+            let Ok(mut db) = self.database.lock() else {
+                return;
+            };
+            if self.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(e) = db.record_fanatical_page(&slug, page.as_deref()) {
+                log::warn!("could not save Fanatical verification: {e}");
+            }
+        }
+    }
+
+    pub(crate) async fn retry_fanatical(&self) -> Vec<String> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let due = self
+            .database
+            .lock()
+            .ok()
+            .and_then(|db| db.due_fanatical_retries().ok())
+            .unwrap_or_default();
+        let mut urls: Vec<_> = due
+            .iter()
+            .flat_map(|job| job.urls.iter().cloned())
+            .collect();
+        urls.sort();
+        urls.dedup();
+        let unresolved: Vec<_> = match self.database.lock() {
+            Ok(db) => urls
+                .iter()
+                .filter(|url| {
+                    (is_free_steam_keys_redirect(url) || is_gamer_power_redirect(url))
+                        && db
+                            .cached_redirect(url)
+                            .ok()
+                            .flatten()
+                            .is_none_or(|entry| entry.url.is_none())
+                })
+                .cloned()
+                .collect(),
+            Err(_) => return vec![],
+        };
+        if !unresolved.is_empty() {
+            let results = self.resolver.resolve_batch(unresolved).await;
+            self.store_results(generation, results);
+        }
+        self.verify_fanatical(&urls, generation, true).await;
+        let Ok(mut db) = self.database.lock() else {
+            return vec![];
+        };
+        if self.generation.load(Ordering::Acquire) != generation {
+            return vec![];
+        }
+        let mut released = vec![];
+        for job in due {
+            match db.finish_fanatical_retry(&job.id) {
+                Ok(()) => released.push(job.id),
+                Err(e) => log::warn!("could not finish Fanatical retry: {e}"),
+            }
+        }
+        released
     }
 
     pub(crate) async fn enrich_history(&self) {

@@ -48,6 +48,7 @@ fn fresh_profile_source_defaults_require_a_valid_country_for_epic() {
         for source in GiveawaySource::ALL {
             let enabled = match source {
                 GiveawaySource::EpicGamesStore => expected_country.is_some(),
+                GiveawaySource::Fanatical => false,
                 _ => true,
             };
             assert_eq!(settings.allows_source(source), enabled, "{source:?}");

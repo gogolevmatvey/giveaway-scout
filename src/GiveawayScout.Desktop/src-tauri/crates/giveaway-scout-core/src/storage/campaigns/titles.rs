@@ -22,6 +22,12 @@ pub(super) fn notification_title(
 }
 
 fn gamer_power_title(store: GameStore, title: &str) -> &str {
+    if store == GameStore::Steam
+        && let Some(name) = strip_words(title, &["Steam", "Key", "Giveaway"])
+        && !name.is_empty()
+    {
+        return name;
+    }
     let suffixes: &[&str] = match store {
         GameStore::EpicGames => &[" (Epic Games) Giveaway", " (Epic Games Store) Giveaway"],
         GameStore::Gog => &[" (GOG) Giveaway"],
@@ -73,16 +79,31 @@ fn strip_words<'a>(mut text: &'a str, words: &[&str]) -> Option<&'a str> {
 pub(in crate::storage) fn migrate_givee_club_titles(
     transaction: &Transaction<'_>,
 ) -> Result<(), StorageError> {
+    migrate_source_titles(transaction, GiveawaySource::GiveeClub)
+}
+
+pub(in crate::storage) fn migrate_gamer_power_titles(
+    transaction: &Transaction<'_>,
+) -> Result<(), StorageError> {
+    migrate_source_titles(transaction, GiveawaySource::GamerPower)
+}
+
+fn migrate_source_titles(
+    transaction: &Transaction<'_>,
+    source: GiveawaySource,
+) -> Result<(), StorageError> {
+    // Only change titles still attributable to a raw member of this source.
+    // A verified store's title is authoritative even when the words match.
     let titles = {
         let mut statement = transaction.prepare(
             "SELECT DISTINCT c.id,c.title,c.kind,c.store FROM campaigns c
              JOIN campaign_members m ON m.campaign_id=c.id AND m.title=c.title
                  AND m.kind=c.kind AND m.store=c.store
-             WHERE m.source='giveeClub' AND c.origin_source IS NOT 'epicGamesStore'
+             WHERE m.source=?1 AND c.origin_source IS NOT 'epicGamesStore'
                  AND c.origin_source IS NOT 'steamDb'",
         )?;
         statement
-            .query_map([], |row| {
+            .query_map([source.storage_name()], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -98,7 +119,11 @@ pub(in crate::storage) fn migrate_givee_club_titles(
             "raffle" => GiveawayKind::Raffle,
             _ => continue,
         };
-        let cleaned = givee_club_title(kind, GameStore::from_storage_name(&store), &title);
+        let store = GameStore::from_storage_name(&store);
+        if source == GiveawaySource::GamerPower && store != GameStore::Steam {
+            continue;
+        }
+        let cleaned = notification_title(source, kind, store, &title);
         if cleaned != title {
             transaction.execute(
                 "UPDATE campaigns SET title=?1 WHERE id=?2",

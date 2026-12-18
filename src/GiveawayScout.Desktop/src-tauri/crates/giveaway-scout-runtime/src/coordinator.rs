@@ -79,6 +79,7 @@ pub(crate) fn priority(source: GiveawaySource) -> usize {
         GiveawaySource::GamerPower => 4,
         GiveawaySource::EpicGamesStore => 5,
         GiveawaySource::SteamDb => 6,
+        GiveawaySource::Fanatical => 7,
     }
 }
 

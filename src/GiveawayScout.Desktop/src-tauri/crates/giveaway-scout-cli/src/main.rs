@@ -131,6 +131,9 @@ fn matches_history(record: &NotificationRecord, filters: &HistoryFilters) -> boo
         record.origin_source == Some(source)
             || record.detected_sources.contains(&source)
             || record.source.eq_ignore_ascii_case(source.storage_name())
+            || (source == GiveawaySource::Fanatical
+                && record.origin_source.is_none()
+                && record.origin_name.as_deref() == Some("Fanatical"))
     });
     source_matches
         && filters.store.is_none_or(|store| store == record.store)

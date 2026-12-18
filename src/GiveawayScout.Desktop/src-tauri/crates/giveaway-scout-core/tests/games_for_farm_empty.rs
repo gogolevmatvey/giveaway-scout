@@ -115,6 +115,9 @@ struct HomeFetcher<'a>(&'a str);
 
 impl PageFetcher for HomeFetcher<'_> {
     async fn get_text(&self, url: &str) -> Result<String, PageFetchError> {
+        if url == "https://give.gamesforfarm.com/game?n=91" {
+            return Err(PageFetchError::Timeout("detail page timed out".into()));
+        }
         assert_eq!(url, GAMES_FOR_FARM_FEED_URL);
         assert_eq!(url, "https://give.gamesforfarm.com/");
         Ok(self.0.to_owned())

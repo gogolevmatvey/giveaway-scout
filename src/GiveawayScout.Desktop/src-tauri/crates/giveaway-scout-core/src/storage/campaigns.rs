@@ -1,6 +1,7 @@
 //! Campaign identity and aliases keep old activation UUIDs valid while history
 //! and delivery expose one card for each confirmed giveaway.
 pub(super) mod epic;
+pub(super) mod fanatical;
 pub(super) mod steam;
 pub(super) mod titles;
 
@@ -168,6 +169,7 @@ pub(super) fn migrate(transaction: &Transaction<'_>) -> Result<(), StorageError>
             GiveawaySource::FreeSteamKeys
             | GiveawaySource::GamerPower
             | GiveawaySource::EpicGamesStore
+            | GiveawaySource::Fanatical
             | GiveawaySource::SteamDb => String::new(),
         };
         let inferred = GiveawayItem {
@@ -216,6 +218,13 @@ pub(super) fn upsert_member(
     transaction: &Transaction<'_>,
     item: &GiveawayItem,
 ) -> Result<(String, bool), StorageError> {
+    let official = fanatical::identity(item);
+    if let Some(offer) = &official
+        && let Some(slug) = crate::fanatical_game_slug(&offer.url)
+    {
+        // Confirm aggregate listings before choosing a history anchor.
+        fanatical::store_page(transaction, &slug, item.details.as_deref())?;
+    }
     let tracking = item.tracking_key();
     let previous = transaction
         .query_row(
@@ -257,12 +266,45 @@ pub(super) fn upsert_member(
     } else {
         resolved.as_deref().unwrap_or(&item.url)
     };
-    let identity = steam::identity(item)
+    let mut identity = official
+        .or_else(|| steam::identity(item))
         .or_else(|| epic::identity(item))
         .or_else(|| identify_campaign(item.source, &item.source_id, effective_url));
+    if steam::is_listing(item) {
+        // A FreeSteamKeys post can link to the GamerPower article itself.
+        // Keep that exact wrapper identity across either order of arrival.
+        if item.source == GiveawaySource::GamerPower
+            && crate::fanatical_game_slug(effective_url).is_some()
+        {
+            identity = crate::known_destination(&item.url);
+        } else if item.source == GiveawaySource::FreeSteamKeys
+            && let Some(wrapper) = &identity
+            && wrapper.origin_source == Some(GiveawaySource::GamerPower)
+            && let Some(offer) = fanatical::wrapper_identity(transaction, &wrapper.key)?
+        {
+            identity = Some(offer);
+        }
+    }
     let mut existing = previous.as_ref().map(|row| row.campaign_id.clone());
     let mut previous_identity = previous.as_ref().and_then(|row| row.identity.clone());
     if let Some(previous) = &previous {
+        let attached_to_fanatical = previous
+            .identity
+            .as_deref()
+            .is_some_and(|key| key.starts_with("fanatical:"))
+            && item.source != GiveawaySource::Fanatical;
+        if attached_to_fanatical
+            && steam::is_listing(item)
+            && (crate::fanatical_game_slug(effective_url).is_some_and(|slug| {
+                crate::fanatical_game_slug(&previous.canonical_url).as_ref() == Some(&slug)
+            }) || (previous.url == item.url && resolved.is_none())
+                || identity
+                    .as_ref()
+                    .is_some_and(|offer| Some(&offer.key) == previous.identity.as_ref()))
+        {
+            write_member(transaction, item, &previous.campaign_id)?;
+            return Ok((previous.campaign_id.clone(), false));
+        }
         let attached_to_steam = previous.origin.as_deref() == Some("steamDb")
             && matches!(
                 item.source,
@@ -306,7 +348,7 @@ pub(super) fn upsert_member(
                     && !previous.starts_with("local:")
                     && previous != &next.key
             });
-        if attached_to_epic || attached_to_steam || retargeted {
+        if attached_to_epic || attached_to_steam || attached_to_fanatical || retargeted {
             // A publisher may edit an old post to point at another campaign. This
             // is evidence of reassignment, never evidence that two confirmed IDs
             // are equal. Keep historical attribution/activation UUIDs on the old
@@ -370,6 +412,27 @@ pub(super) fn upsert_member(
         "UPDATE campaigns SET identity=?1 WHERE id=?2",
         params![key, campaign_id],
     )?;
+    // A failed Games for Farm detail lookup must not erase the existing
+    // label. This fallback is for display only, never for the verified cache.
+    let retained;
+    let item = if !newly_created
+        && item.source == GiveawaySource::GamesForFarm
+        && item.store == GameStore::Unknown
+        && !item.is_hidden_games_for_farm_adult()
+    {
+        let store = transaction.query_row(
+            "SELECT store FROM campaigns WHERE id=?1",
+            [&campaign_id],
+            |row| row.get::<_, String>(0),
+        )?;
+        retained = GiveawayItem {
+            store: GameStore::from_storage_name(&store),
+            ..item.clone()
+        };
+        &retained
+    } else {
+        item
+    };
     write_member(transaction, item, &campaign_id)?;
     let origin_source = identity.as_ref().and_then(|value| value.origin_source);
     let origin_name = identity
@@ -381,10 +444,12 @@ pub(super) fn upsert_member(
         .unwrap_or(effective_url);
     let direct = origin_source == Some(item.source)
         || (origin_source.is_none() && item.source != GiveawaySource::FreeSteamKeys);
-    // Only the two store-verified connectors place a UTC deadline in details.
+    // Only store-verified connectors place a UTC deadline in details.
     let expires_at = match item.source {
         GiveawaySource::EpicGamesStore => item.details.as_deref(),
-        GiveawaySource::SteamDb if identity.is_some() => item.details.as_deref(),
+        GiveawaySource::SteamDb | GiveawaySource::Fanatical if identity.is_some() => {
+            item.details.as_deref()
+        }
         _ => None,
     };
     transaction.execute(
@@ -614,7 +679,7 @@ impl super::Database {
         let mut statement=self.connection.prepare("SELECT DISTINCT m.url FROM campaign_members m LEFT JOIN redirect_cache r ON r.original_url=m.url
             WHERE ((m.source='freeSteamKeys' AND m.url LIKE '%freesteamkeys.com/open/%')
                 OR (m.source='gamerPower' AND m.store='steam' AND m.kind='giveaway' AND m.url LIKE '%gamerpower.com/open/%'
-                    AND EXISTS(SELECT 1 FROM settings WHERE id=1 AND steam_db_enabled AND gamer_power_enabled)))
+                    AND EXISTS(SELECT 1 FROM settings WHERE id=1 AND gamer_power_enabled)))
               AND r.resolved_url IS NULL AND (r.retry_after_utc IS NULL OR r.retry_after_utc<=?1)
             ORDER BY m.rowid DESC LIMIT ?2")?;
         Ok(statement
@@ -667,8 +732,11 @@ impl super::Database {
                     details: None,
                 };
                 upsert_member(&transaction, &item)?;
-                if steam_db_enabled && steam::is_listing(&item) {
-                    steam::reconcile_listing(&transaction, &item.tracking_key(), &observed_at)?;
+                if steam::is_listing(&item) {
+                    if steam_db_enabled {
+                        steam::reconcile_listing(&transaction, &item.tracking_key(), &observed_at)?;
+                    }
+                    fanatical::reconcile(&transaction, &item.tracking_key(), &observed_at)?;
                 }
             }
         }

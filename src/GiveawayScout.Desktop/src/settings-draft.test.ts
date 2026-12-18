@@ -6,11 +6,11 @@ import { orderedSources } from "./source-display-order";
 
 const baseline: AppSettings = {
   checkIntervalMinutes: 60,
-  sourceCheckIntervals: {freeSteamKeys: 60, giveeClub: 60, gamesForFarm: 60, zeros: 60, gamerPower: 60, epicGamesStore: 60, steamDb: 60},
+  sourceCheckIntervals: {freeSteamKeys: 60, giveeClub: 60, gamesForFarm: 60, zeros: 60, gamerPower: 60, epicGamesStore: 60, steamDb: 60, fanatical: 60},
   httpTimeoutSeconds: 30, httpRetryCount: 2,
   giveeClubEnabled: true, gamesForFarmEnabled: true, zerosEnabled: false, freeSteamKeysEnabled: true,
   gamerPowerEnabled: false,
-  epicGamesStoreEnabled: false, epicGamesCountry: null, steamDbEnabled: false,
+  epicGamesStoreEnabled: false, epicGamesCountry: null, steamDbEnabled: false, fanaticalEnabled: false,
   gamesForFarmAdultNotificationsEnabled: false,
   steamNotificationsEnabled: true, epicGamesNotificationsEnabled: true, gogNotificationsEnabled: true,
   notificationSoundEnabled: true, startAtLogin: false, autostartTarget: "gui", startInTray: true, keepRunningInTray: false,
@@ -45,7 +45,7 @@ it.each(["timeout", "retries", "logSize", "logFiles"] as const)("detects edited 
   }
 });
 
-it.each(["freeSteamKeys", "giveeClub", "gamesForFarm", "zeros", "gamerPower", "epicGamesStore", "steamDb"] as const)("tracks an independent draft interval for %s, including disabled sources", source => {
+it.each(["freeSteamKeys", "giveeClub", "gamesForFarm", "zeros", "gamerPower", "epicGamesStore", "steamDb", "fanatical"] as const)("tracks an independent draft interval for %s, including disabled sources", source => {
   for (const value of ["90", "", "invalid"]) {
     expect(settingsHaveChanges(baseline, {...baseline}, {...numbers, intervals: {...numbers.intervals, [source]: value}})).toBe(true);
   }
@@ -54,14 +54,14 @@ it.each(["freeSteamKeys", "giveeClub", "gamesForFarm", "zeros", "gamerPower", "e
 });
 
 it("defaults all source interval fields to one hour and preserves distinct saved intervals", () => {
-  expect(intervalDraft()).toEqual({freeSteamKeys: "60", giveeClub: "60", gamesForFarm: "60", zeros: "60", gamerPower: "60", epicGamesStore: "60", steamDb: "60"});
-  expect(intervalDraft({freeSteamKeys: 15, giveeClub: 120, gamesForFarm: 45, zeros: 90, gamerPower: 35, epicGamesStore: 50, steamDb: 75}))
-    .toEqual({freeSteamKeys: "15", giveeClub: "120", gamesForFarm: "45", zeros: "90", gamerPower: "35", epicGamesStore: "50", steamDb: "75"});
+  expect(intervalDraft()).toEqual({freeSteamKeys: "60", giveeClub: "60", gamesForFarm: "60", zeros: "60", gamerPower: "60", epicGamesStore: "60", steamDb: "60", fanatical: "60"});
+  expect(intervalDraft({freeSteamKeys: 15, giveeClub: 120, gamesForFarm: 45, zeros: 90, gamerPower: 35, epicGamesStore: 50, steamDb: 75, fanatical: 30}))
+    .toEqual({freeSteamKeys: "15", giveeClub: "120", gamesForFarm: "45", zeros: "90", gamerPower: "35", epicGamesStore: "50", steamDb: "75", fanatical: "30"});
 });
 
 it.each([
   "giveeClubEnabled", "gamesForFarmEnabled", "zerosEnabled", "freeSteamKeysEnabled", "steamNotificationsEnabled",
-  "gamerPowerEnabled", "epicGamesStoreEnabled", "steamDbEnabled",
+  "gamerPowerEnabled", "epicGamesStoreEnabled", "steamDbEnabled", "fanaticalEnabled",
   "gamesForFarmAdultNotificationsEnabled",
   "epicGamesNotificationsEnabled", "gogNotificationsEnabled", "notificationSoundEnabled", "startAtLogin",
   "keepRunningInTray", "startInTray", "verboseLogging", "automaticUpdateChecks",

@@ -2,9 +2,9 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use url::Url;
 
 use super::{merge, parse_source, synchronize, titles::notification_title};
+pub(super) use crate::campaign_identity::epic_store_product_slug as product_slug;
 use crate::{
     CampaignIdentity, GameStore, GiveawayItem, GiveawayKind, GiveawaySource, StorageError,
 };
@@ -51,38 +51,6 @@ fn valid_slug(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
-pub(super) fn product_slug(value: &str) -> Option<String> {
-    let url = Url::parse(value.trim()).ok()?;
-    if url.scheme() != "https"
-        || url.host_str() != Some("store.epicgames.com")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-    {
-        return None;
-    }
-    let mut parts = url.path_segments()?.collect::<Vec<_>>();
-    if parts.last() == Some(&"") {
-        parts.pop();
-    }
-    let slug = match parts.as_slice() {
-        ["p", slug] => *slug,
-        [locale, "p", slug]
-            if locale.split_once('-').is_some_and(|(language, country)| {
-                language.len() == 2
-                    && country.len() == 2
-                    && locale
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphabetic() || byte == b'-')
-            }) =>
-        {
-            *slug
-        }
-        _ => return None,
-    };
-    valid_slug(slug).then(|| slug.to_ascii_lowercase())
 }
 
 fn starts_at(source_id: &str) -> Option<OffsetDateTime> {

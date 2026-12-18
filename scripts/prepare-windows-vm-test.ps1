@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$StageDirectory,
 
-    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics')]
+    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe')]
     [string]$Suite = 'NativeUi',
 
     [string]$Setup
@@ -85,6 +85,24 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 $repository = Split-Path -Parent $PSScriptRoot
 $desktop = Join-Path $repository 'src\GiveawayScout.Desktop'
+if ($Suite -eq 'FanaticalProbe') {
+    # The diagnostic is built separately under the same Cargo storage guard.
+    # It needs neither WebDriver nor the desktop app or a copy of its profile.
+    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else {
+        Join-Path $desktop 'src-tauri\target-windows-x64-next'
+    }
+    if ($target -notmatch '^[A-Za-z]:[\\/]') { throw 'Use an absolute local CARGO_TARGET_DIR.' }
+    $probe = @('debug\examples', 'x86_64-pc-windows-msvc\debug\examples') | ForEach-Object {
+        $candidate = Join-Path $target "$_\fanatical_probe.exe"
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { Get-Item -LiteralPath $candidate }
+    } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+    if (-not $probe) {
+        throw "Build giveaway-scout-runtime --example fanatical_probe --features fanatical-diagnostics in $target first."
+    }
+    Copy-StagedFile $probe.FullName (Join-Path $stage 'fanatical_probe.exe')
+    Write-Output "Prepared FanaticalProbe from $($probe.FullName)"
+    return
+}
 $guestDesktop = Join-Path $stage 'src\GiveawayScout.Desktop'
 $dotnet = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
 if (-not (Test-Path -LiteralPath $dotnet -PathType Leaf)) {

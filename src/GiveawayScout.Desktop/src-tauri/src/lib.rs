@@ -863,6 +863,7 @@ fn notification_request(
         "gamerPower" | "GamerPower" => "GamerPower",
         "epicGamesStore" | "EpicGamesStore" => "Epic Games Store",
         "steamDb" | "SteamDb" => "SteamDB",
+        "fanatical" | "Fanatical" => "Fanatical",
         value => value,
     };
     let source = notification
@@ -1469,7 +1470,7 @@ mod tests {
     }
 
     #[test]
-    fn free_steam_keys_notification_shows_its_source_and_steam_platform() {
+    fn steam_giveaway_notifications_show_their_source_and_platform() {
         let record = giveaway_scout_core::NotificationRecord {
             store: giveaway_scout_core::GameStore::Steam,
             id: "fsk-test".into(),
@@ -1496,6 +1497,24 @@ mod tests {
             assert!(request.body.contains(&record.url));
             assert!(request.title.contains("Sorcerer Adventure"));
             assert!(request.play_sound);
+        }
+        let direct = giveaway_scout_core::NotificationRecord {
+            source: "fanatical".into(),
+            detected_sources: vec![GiveawaySource::Fanatical],
+            tracking_key: None,
+            title: "Letter Quest".into(),
+            url: "https://www.fanatical.com/en/game/letter-quest-grimms-journey-remastered".into(),
+            ..record
+        };
+        for (language, title, source) in [
+            ("ru", "Новая раздача: Letter Quest", "Источник: Fanatical"),
+            ("en", "New giveaway: Letter Quest", "Source: Fanatical"),
+        ] {
+            let request = super::notification_request(&direct, language, true);
+            assert_eq!(request.title, title);
+            assert!(request.body.contains(source));
+            assert!(request.body.contains("Steam"));
+            assert!(request.body.contains(&direct.url));
         }
     }
 

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics')][string]$Suite = 'NativeUi',
+    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe')][string]$Suite = 'NativeUi',
     [string]$Setup,
     [ValidateSet('auto', 'ru', 'en')][string]$Language = 'auto',
     [PSCredential]$Credential,
@@ -8,6 +8,7 @@ param(
     [switch]$SaveCredential,
     [switch]$HistoryFocusOnly,
     [switch]$NotificationTitlesOnly,
+    [switch]$DataSizesOnly,
     [switch]$UninstallConfirmation
 )
 
@@ -17,7 +18,10 @@ Set-StrictMode -Version Latest
 if ($env:OS -ne 'Windows_NT') { throw 'Run this script from Windows on the Hyper-V host.' }
 if ($HistoryFocusOnly -and $Suite -ne 'NativeUi') { throw '-HistoryFocusOnly applies only to NativeUi.' }
 if ($NotificationTitlesOnly -and $Suite -ne 'NativeUi') { throw '-NotificationTitlesOnly applies only to NativeUi.' }
-if ($HistoryFocusOnly -and $NotificationTitlesOnly) { throw 'Select only one NativeUi scenario.' }
+if ($DataSizesOnly -and $Suite -ne 'NativeUi') { throw '-DataSizesOnly applies only to NativeUi.' }
+if (@($HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly).Where({ $_.IsPresent }).Count -gt 1) {
+    throw 'Select only one NativeUi scenario.'
+}
 if ($UninstallConfirmation -and ($Suite -ne 'InstallerUi' -or $Language -eq 'auto')) {
     throw '-UninstallConfirmation requires InstallerUi, an extracted uninstaller EXE in -Setup, and -Language ru or en.'
 }
@@ -119,14 +123,17 @@ try {
     $prepare = @{ StageDirectory = $stageDirectory; Suite = $Suite }
     if ($Setup) { $prepare.Setup = $Setup }
     & (Join-Path $PSScriptRoot 'prepare-windows-vm-test.ps1') @prepare
+    if ($Suite -eq 'FanaticalProbe') {
+        $probeHash = (Get-FileHash -LiteralPath (Join-Path $stageDirectory 'fanatical_probe.exe') -Algorithm SHA256).Hash
+    }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'run-windows-vm-test-guest.ps1') -Destination $stageDirectory
     & $tar -cf $archive -C $stageDirectory .
     if ($LASTEXITCODE -ne 0) { throw "Could not archive the VM test bundle (tar exit $LASTEXITCODE)." }
     $bundleHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
     Copy-Item -LiteralPath $archive -Destination $guestDirectory -ToSession $session
 
-    Invoke-Command -Session $session -ArgumentList $guestDirectory, $bundleHash, $taskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly.IsPresent, $NotificationTitlesOnly.IsPresent, $UninstallConfirmation.IsPresent -ScriptBlock {
-        param($Directory, $ExpectedHash, $TaskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly, $NotificationTitlesOnly, $UninstallConfirmation)
+    Invoke-Command -Session $session -ArgumentList $guestDirectory, $bundleHash, $taskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly.IsPresent, $NotificationTitlesOnly.IsPresent, $DataSizesOnly.IsPresent, $UninstallConfirmation.IsPresent -ScriptBlock {
+        param($Directory, $ExpectedHash, $TaskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly, $UninstallConfirmation)
         $ErrorActionPreference = 'Stop'
         $archive = Join-Path $Directory 'bundle.tar'
         if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $ExpectedHash) {
@@ -140,6 +147,7 @@ try {
         $arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -RunDirectory "{1}" -Suite {2} -Language {3}' -f $runner, $Directory, $Suite, $Language
         if ($HistoryFocusOnly) { $arguments += ' -HistoryFocusOnly' }
         if ($NotificationTitlesOnly) { $arguments += ' -NotificationTitlesOnly' }
+        if ($DataSizesOnly) { $arguments += ' -DataSizesOnly' }
         if ($UninstallConfirmation) { $arguments += ' -UninstallConfirmation' }
         $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $Directory
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -261,6 +269,7 @@ $proof = switch ($Suite) {
     'NativeUi' { 'reports\native\junit.xml' }
     'InstallerUi' { 'artifacts\installer-ui\acceptance.json' }
     'PreviewDiagnostics' { 'reports\preview\diagnostic.json' }
+    'FanaticalProbe' { 'reports\fanatical\diagnostic.json' }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $runDirectory $proof) -PathType Leaf)) {
     throw "The guest reported success but '$proof' was missing from the collected artifacts."
@@ -270,5 +279,28 @@ if ($HistoryFocusOnly -and -not (Test-Path -LiteralPath (Join-Path $runDirectory
 }
 if ($NotificationTitlesOnly -and -not (Test-Path -LiteralPath (Join-Path $runDirectory 'reports\native\notification-titles\result.json') -PathType Leaf)) {
     throw 'The guest reported success without the notification title measurements.'
+}
+if ($DataSizesOnly -and -not (Test-Path -LiteralPath (Join-Path $runDirectory 'reports\native\data-sizes\result.json') -PathType Leaf)) {
+    throw 'The guest reported success without the data size measurements.'
+}
+if ($Suite -eq 'FanaticalProbe') {
+    $receipt = Get-Content -LiteralPath (Join-Path $runDirectory $proof) -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($receipt.runId -cne $runId -or $receipt.probeSha256 -ine $probeHash -or
+        $receipt.discovery.Count -ne 2 -or $receipt.samples -lt 2) {
+        throw "Incomplete or mismatched Fanatical evidence. Inspect $runDirectory."
+    }
+    if ($receipt.focusChanged -or $receipt.newVisibleWindows -gt 0) {
+        throw "The guest foreground or visible windows changed during the probe. Inspect $runDirectory."
+    }
+    Write-Host "Fanatical guest HTTPS status: $($receipt.httpsStatus). Discovered in both passes: $($receipt.foundInBoth). Direct lookup: $($receipt.directLookup)"
+    if ($receipt.directLookup -eq 'sold_out') {
+        throw "The known offer has ended. Active-offer discovery is inconclusive. Inspect $runDirectory."
+    }
+    if (-not $receipt.directLookup -or [DateTimeOffset]$receipt.directLookup -le [DateTimeOffset]::UtcNow) {
+        throw "The probe could not confirm the known Fanatical offer or its end. Inspect $runDirectory."
+    }
+    if (-not $receipt.foundInBoth) {
+        throw "The two discovery passes did not independently verify the same active offer. Inspect $runDirectory."
+    }
 }
 Write-Host "PASS: $Suite in $vmName. Results: $runDirectory"

@@ -12,7 +12,10 @@ use giveaway_scout_core::sources::{
     EPIC_GAMES_STORE_FEED_ENDPOINT, GAMER_POWER_FEED_URL, GAMES_FOR_FARM_FEED_URL,
     STEAM_DB_FEED_URL, STEAM_DB_STORE_REGION_URL, ZEROS_FEED_URL, epic_games_store_feed_url,
 };
-use giveaway_scout_core::{AppSettings, InitialSyncMode, PageFetchError, PageFetcher};
+use giveaway_scout_core::{
+    AppSettings, GameStore, GiveawayItem, GiveawayKind, GiveawaySource, InitialSyncMode,
+    PageFetchError, PageFetcher,
+};
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
@@ -71,6 +74,8 @@ enum Scenario {
     GamesForFarmInvalidFeed,
     GamesForFarmEmpty,
     GamesForFarmHiddenAdult,
+    GamesForFarmTurtle,
+    GamesForFarmTurtleArchived,
     ZerosGiveaway,
     ZerosConnectionLimit,
     OrderFirst,
@@ -84,8 +89,45 @@ enum Scenario {
     SteamDbGiveaways,
     SlowGivee,
     NotificationTitles,
+    FanaticalGamerPower,
+    FanaticalOverlap,
+    FanaticalDirect,
+    FanaticalAll,
+    FanaticalFailure,
     LargeHistory,
     LargeHistoryNew,
+}
+
+const LETTER_QUEST_GAMER_POWER: &str =
+    "https://www.gamerpower.com/open/letter-quest-grimm-s-journey-remastered-steam-key-giveaway";
+const LETTER_QUEST_FREE_STEAM_KEYS: &str =
+    "https://www.freesteamkeys.com/open/letter-quest-grimm-s-journey-remastered";
+const LETTER_QUEST_SLUG: &str = "letter-quest-grimms-journey-remastered";
+const LETTER_QUEST_END: &str = "2099-12-15T14:00:00Z";
+
+fn read_scenario(root: &Path) -> Result<Scenario, String> {
+    let bytes = fs::read(root.join("scenario.json")).map_err(|error| error.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+}
+
+pub(crate) fn fanatical_deadline(slug: &str) -> Option<String> {
+    (slug == LETTER_QUEST_SLUG).then(|| LETTER_QUEST_END.to_owned())
+}
+
+pub(crate) fn fanatical_items() -> Result<Vec<GiveawayItem>, String> {
+    match read_scenario(&profile().root)? {
+        Scenario::FanaticalDirect | Scenario::FanaticalAll => Ok(vec![GiveawayItem {
+            source: GiveawaySource::Fanatical,
+            source_id: format!("{LETTER_QUEST_SLUG}:{LETTER_QUEST_END}"),
+            title: "Letter Quest: Grimm's Journey Remastered".into(),
+            url: format!("https://www.fanatical.com/en/game/{LETTER_QUEST_SLUG}"),
+            store: GameStore::Steam,
+            kind: GiveawayKind::Giveaway,
+            details: Some(LETTER_QUEST_END.into()),
+        }]),
+        Scenario::FanaticalFailure => Err("UI_TEST_FANATICAL_UNAVAILABLE".into()),
+        _ => Ok(Vec::new()),
+    }
 }
 
 #[derive(Serialize)]
@@ -677,10 +719,7 @@ fn large_history_page(include_new: bool) -> String {
 
 impl PageFetcher for UiPageFetcher {
     async fn get_text(&self, url: &str) -> Result<String, PageFetchError> {
-        let scenario = fs::read(self.root.join("scenario.json"))
-            .map_err(|e| PageFetchError::Message(e.to_string()))?;
-        let scenario: Scenario = serde_json::from_slice(&scenario)
-            .map_err(|e| PageFetchError::Message(e.to_string()))?;
+        let scenario = read_scenario(&self.root).map_err(PageFetchError::Message)?;
         if url == "https://givee.club/ru" && matches!(scenario, Scenario::SlowGivee) {
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         }
@@ -761,6 +800,22 @@ impl PageFetcher for UiPageFetcher {
                 }]}})
                 .to_string())
             }
+            GAMER_POWER_FEED_URL
+                if matches!(
+                    scenario,
+                    Scenario::FanaticalGamerPower | Scenario::FanaticalOverlap | Scenario::FanaticalAll
+                ) =>
+            {
+                Ok(serde_json::json!([{
+                    "id": 3843,
+                    "title": "Letter Quest: Grimm's Journey Remastered Steam Key Giveaway",
+                    "type": "Game",
+                    "platforms": "PC, Steam",
+                    "status": "Active",
+                    "open_giveaway_url": LETTER_QUEST_GAMER_POWER
+                }])
+                .to_string())
+            }
             GAMER_POWER_FEED_URL if matches!(scenario, Scenario::EpicStoreOverlap) => Ok(
                 serde_json::json!([{
                     "id": 903003,
@@ -826,6 +881,14 @@ impl PageFetcher for UiPageFetcher {
                     },
                 )
             }
+            "https://give.gamesforfarm.com/game?n=700"
+            | "https://give.gamesforfarm.com/game?n=3"
+            | "https://give.gamesforfarm.com/game?n=900"
+            | "https://give.gamesforfarm.com/game?n=1"
+                if matches!(scenario, Scenario::OrderFirst | Scenario::OrderSecond) =>
+            {
+                Ok(r#"<div class="game__content__vertical-buttons"><a class="vertical-button" href="https://store.steampowered.com/app/100/">Steam</a></div>"#.into())
+            }
             GAMES_FOR_FARM_FEED_URL
                 if matches!(scenario, Scenario::OrderFirst | Scenario::OrderSecond) =>
             {
@@ -853,12 +916,26 @@ impl PageFetcher for UiPageFetcher {
                 )
                 .into())
             }
+            "https://give.gamesforfarm.com/game?n=206" => match scenario {
+                Scenario::GamesForFarmTurtleArchived => Ok(include_str!(
+                    "../crates/giveaway-scout-core/tests/fixtures/html/games-for-farm-206.html"
+                )
+                .into()),
+                _ => Err(PageFetchError::Timeout("Detail unavailable".into())),
+            },
             GAMES_FOR_FARM_FEED_URL => {
                 let baseline = include_str!("../ui-fixtures/gff-baseline.html");
                 Ok(if matches!(scenario, Scenario::GamesForFarmHiddenAdult) {
                     format!(
                         "{baseline}{}",
                         include_str!("../ui-fixtures/gff-hidden-adult.html")
+                    )
+                } else if matches!(scenario, Scenario::GamesForFarmTurtle) {
+                    format!(
+                        r#"{baseline}<div class="razdachi__card">
+                        <a class="card-content__title" href="/game?n=206">Catch the Turtle</a>
+                        <div class="card-content__platforms"><img alt="vk"><img alt="site"></div>
+                        </div>"#
                     )
                 } else {
                     baseline.into()
@@ -881,7 +958,16 @@ impl PageFetcher for UiPageFetcher {
                 })
             }
             "https://www.freesteamkeys.com/api/giveaways?type=game&sort=date" => {
-                Ok(if matches!(scenario, Scenario::CrossSourceGiveaway) {
+                Ok(if matches!(scenario, Scenario::FanaticalOverlap | Scenario::FanaticalAll) {
+                    serde_json::json!([{
+                        "id": 256,
+                        "title": "Letter Quest: Grimm's Journey Remastered",
+                        "type": "Game",
+                        "status": "Active",
+                        "giveaway_url": LETTER_QUEST_FREE_STEAM_KEYS
+                    }])
+                    .to_string()
+                } else if matches!(scenario, Scenario::CrossSourceGiveaway) {
                     include_str!("../ui-fixtures/free-steam-keys-givee.json").into()
                 } else if matches!(
                     scenario,
@@ -903,6 +989,9 @@ impl PageFetcher for UiPageFetcher {
 /// leave the isolated test process or contact the live source.
 pub(crate) async fn resolve_redirect(url: &str) -> Result<String, String> {
     match url {
+        LETTER_QUEST_GAMER_POWER | LETTER_QUEST_FREE_STEAM_KEYS => Ok(format!(
+            "https://www.fanatical.com/en/game/{LETTER_QUEST_SLUG}"
+        )),
         "https://www.freesteamkeys.com/open/e2e-givee-900003" => {
             Ok("https://givee.club/en/event/900003".into())
         }

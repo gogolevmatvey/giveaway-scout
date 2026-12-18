@@ -116,10 +116,38 @@ async fn ordinary_external_destinations_are_opening_links_without_following_thei
 }
 
 #[tokio::test]
-async fn gamer_power_lookups_accept_only_the_exact_steam_product_without_following_it() {
+async fn both_steam_feeds_resolve_the_same_fanatical_game_without_visiting_the_store() {
+    let fanatical = "https://www.fanatical.com/en/game/letter-quest-grimms-journey-remastered";
+    for wrapper in [
+        "https://www.freesteamkeys.com/open/letter-quest-grimm-s-journey-remastered",
+        "https://www.gamerpower.com/open/letter-quest-grimm-s-journey-remastered-steam-key-giveaway",
+    ] {
+        let transport = ScriptedTransport::new(
+            [(
+                wrapper.to_owned(),
+                redirect(
+                    "https://fanatical.com/de/game/letter-quest-grimms-journey-remastered?ref=feed#claim",
+                ),
+            )],
+            Duration::ZERO,
+        );
+        let resolver = OriginResolver::with_transport(transport.clone());
+        assert_eq!(resolver.resolve(wrapper).await.unwrap(), fanatical);
+        assert_eq!(transport.calls(), [wrapper]);
+    }
+}
+
+#[tokio::test]
+async fn gamer_power_lookups_keep_the_wrapper_for_unsupported_destinations() {
     let wrapper = "https://www.gamerpower.com/open/call-of-juarez-gunslinger";
     let steam = "https://store.steampowered.com/app/204450/Call_of_Juarez_Gunslinger/";
-    for (location, expected) in [(steam, steam), ("https://example.com/claim", wrapper)] {
+    for (location, expected) in [
+        (steam, steam),
+        ("https://example.com/claim", wrapper),
+        ("https://www.fanatical.com/en/deals", wrapper),
+        ("https://fanatical.com.example.com/en/game/game", wrapper),
+        ("http://fanatical.com/en/game/game", wrapper),
+    ] {
         let transport =
             ScriptedTransport::new([(wrapper.to_owned(), redirect(location))], Duration::ZERO);
         let resolver = OriginResolver::with_transport(transport.clone());

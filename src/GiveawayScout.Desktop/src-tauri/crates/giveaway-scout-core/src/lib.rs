@@ -7,8 +7,8 @@ pub mod sources;
 pub mod storage;
 
 pub use campaign_identity::{
-    CampaignIdentity, identify_campaign, is_free_steam_keys_redirect, is_gamer_power_redirect,
-    known_destination, steam_store_app_id,
+    CampaignIdentity, fanatical_game_slug, identify_campaign, is_free_steam_keys_redirect,
+    is_gamer_power_redirect, known_destination, steam_store_app_id,
 };
 
 use serde::Serialize;

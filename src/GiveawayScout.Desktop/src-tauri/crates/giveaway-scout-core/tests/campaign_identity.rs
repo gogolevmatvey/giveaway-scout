@@ -1,6 +1,38 @@
 use giveaway_scout_core::{
-    GiveawaySource, identify_campaign, is_free_steam_keys_redirect, known_destination,
+    GiveawaySource, fanatical_game_slug, identify_campaign, is_free_steam_keys_redirect,
+    known_destination,
 };
+
+#[test]
+fn fanatical_game_pages_identify_a_product_but_never_a_giveaway_period() {
+    for url in [
+        "https://www.fanatical.com/en/game/letter-quest-2",
+        "https://fanatical.com/game/letter-quest-2/",
+        "https://www.fanatical.com/fr/game/letter-quest-2?ref=source#claim",
+        "https://www.fanatical.com/zh-hans/game/letter-quest-2",
+    ] {
+        assert_eq!(fanatical_game_slug(url).as_deref(), Some("letter-quest-2"));
+        assert!(known_destination(url).is_none());
+    }
+
+    for url in [
+        "http://www.fanatical.com/en/game/letter-quest",
+        "https://www.fanatical.com.example.org/en/game/letter-quest",
+        "https://www.www.fanatical.com/en/game/letter-quest",
+        "https://user@fanatical.com/en/game/letter-quest",
+        "https://fanatical.com@other.example.org/en/game/letter-quest",
+        "https://fanatical.com:8080/en/game/letter-quest",
+        "https://fanatical.com/en/game/",
+        "https://fanatical.com/en/game/-",
+        "https://fanatical.com/en/game/letter-quest/extra",
+        "https://fanatical.com/en/game/letter-quest%2Fextra",
+        "https://fanatical.com/en/bundle/letter-quest",
+        "https://fanatical.com/en/deals/game/letter-quest",
+        "https://fanatical.com/en/deals?next=/game/letter-quest",
+    ] {
+        assert!(fanatical_game_slug(url).is_none(), "{url}");
+    }
+}
 
 #[test]
 fn givee_languages_and_formatting_share_the_event_number() {

@@ -38,6 +38,11 @@ pub(crate) fn dependencies(
         dependencies.resolver =
             giveaway_scout_runtime::resolver_from_transport(UiRedirectTransport);
         dependencies.disable_epic_region_lookup_for_fixtures();
+        dependencies.set_fanatical_lookup(|slug| {
+            Box::pin(async move { crate::ui_tests::fanatical_deadline(&slug) })
+        });
+        dependencies
+            .set_fanatical_source(|| Box::pin(async { crate::ui_tests::fanatical_items() }));
     }
     dependencies
 }

@@ -80,7 +80,7 @@ describe("desktop API", () => {
     const expected = {
       settings: {
         checkIntervalMinutes: 15,
-        sourceCheckIntervals: {freeSteamKeys: 60, giveeClub: 60, gamesForFarm: 60, zeros: 60, gamerPower: 60, epicGamesStore: 60, steamDb: 60},
+        sourceCheckIntervals: {freeSteamKeys: 60, giveeClub: 60, gamesForFarm: 60, zeros: 60, gamerPower: 60, epicGamesStore: 60, steamDb: 60, fanatical: 60},
         httpTimeoutSeconds: 30,
         httpRetryCount: 2,
         giveeClubEnabled: true,
@@ -92,6 +92,7 @@ describe("desktop API", () => {
         epicGamesStoreEnabled: false,
         epicGamesCountry: null,
         steamDbEnabled: false,
+        fanaticalEnabled: false,
         steamNotificationsEnabled: true,
         epicGamesNotificationsEnabled: true,
         gogNotificationsEnabled: true,
@@ -194,7 +195,7 @@ describe("desktop API", () => {
   it("updates settings and clears saved giveaway data through Rust", async () => {
     const settings = {
       checkIntervalMinutes: 30,
-      sourceCheckIntervals: {freeSteamKeys: 15, giveeClub: 120, gamesForFarm: 45, zeros: 90, gamerPower: 35, epicGamesStore: 50, steamDb: 75},
+      sourceCheckIntervals: {freeSteamKeys: 15, giveeClub: 120, gamesForFarm: 45, zeros: 90, gamerPower: 35, epicGamesStore: 50, steamDb: 75, fanatical: 30},
       httpTimeoutSeconds: 45,
       httpRetryCount: 3,
       giveeClubEnabled: true,
@@ -206,6 +207,7 @@ describe("desktop API", () => {
       epicGamesStoreEnabled: true,
       epicGamesCountry: "US",
       steamDbEnabled: true,
+      fanaticalEnabled: true,
       steamNotificationsEnabled: false,
       epicGamesNotificationsEnabled: true,
       gogNotificationsEnabled: true,

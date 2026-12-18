@@ -3,7 +3,7 @@ import type { GiveawaySource } from "./api";
 import { moveSource, orderedSources, saveSourceOrder, sourceOrderHasChanges } from "./source-display-order";
 
 const defaults: GiveawaySource[] = [
-  "steamDb", "freeSteamKeys", "gamerPower", "giveeClub", "gamesForFarm", "zeros", "epicGamesStore",
+  "steamDb", "freeSteamKeys", "gamerPower", "giveeClub", "gamesForFarm", "zeros", "fanatical", "epicGamesStore",
 ];
 
 describe("source display order", () => {
@@ -15,7 +15,15 @@ describe("source display order", () => {
   it("skips unknown and repeated IDs and appends remaining sources in default order", () => {
     const preferred = ["zeros", "legacy" as GiveawaySource, "zeros", "giveeClub"] as const;
     expect(orderedSources(preferred).map(item => item.source))
-      .toEqual(["zeros", "giveeClub", "steamDb", "freeSteamKeys", "gamerPower", "gamesForFarm", "epicGamesStore"]);
+      .toEqual(["zeros", "giveeClub", "steamDb", "freeSteamKeys", "gamerPower", "gamesForFarm", "fanatical", "epicGamesStore"]);
+  });
+
+  it("appends Fanatical without rewriting an older profile's order", () => {
+    const saved = defaults.filter(source => source !== "fanatical").reverse();
+    const displayed = orderedSources(saved).map(item => item.source);
+    expect(displayed).toEqual([...saved, "fanatical"]);
+    expect(sourceOrderHasChanges(saved, displayed)).toBe(false);
+    expect(saveSourceOrder(displayed, saved)).toEqual(saved);
   });
 
   it("preserves a partial override when the displayed order returns to its baseline", () => {
@@ -35,7 +43,7 @@ describe("source display order", () => {
   });
 
   it("moves a source without mutating the input and clears a new override at defaults", () => {
-    const moved = moveSource(defaults, "steamDb", 6);
+    const moved = moveSource(defaults, "steamDb", defaults.length - 1);
     expect(moved).toEqual([...defaults.slice(1), "steamDb"]);
     expect(defaults[0]).toBe("steamDb");
     if (!moved) throw new Error("Expected a reordered list");

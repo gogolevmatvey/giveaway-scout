@@ -6,7 +6,7 @@
 
 [Скачать для Windows](https://github.com/gogolevmatvey/giveaway-scout/releases/latest)
 
-![Главное окно Giveaway Scout: источники и история уведомлений](../images/giveaway-scout.png)
+![Главное окно Giveaway Scout: источники и история уведомлений](../images/giveaway-scout-ru.png)
 
 ## Возможности
 

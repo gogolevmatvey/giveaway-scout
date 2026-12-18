@@ -34,6 +34,16 @@ fn item(source: GiveawaySource, id: u32) -> GiveawayItem {
             format!("{id}:{id}"),
             format!("https://store.steampowered.com/app/{id}/"),
         ),
+        GiveawaySource::Fanatical => {
+            return giveaway_scout_core::sources::fanatical_giveaway(
+                &format!("fixture-{id}"),
+                &format!("Game {id}"),
+                "2099-12-15T14:00:00Z",
+                time::OffsetDateTime::now_utc(),
+            )
+            .unwrap()
+            .unwrap();
+        }
     };
     GiveawayItem {
         source,
@@ -66,6 +76,9 @@ fn downgrade_to_global_only_v4(path: &std::path::Path) {
 fn first_check_of_each_source_is_independent_and_later_new_games_notify_once() {
     for mode in [InitialSyncMode::Silent, InitialSyncMode::NotifyCurrent] {
         for first in GiveawaySource::ALL {
+            if first == GiveawaySource::Fanatical && !cfg!(windows) {
+                continue;
+            }
             let second = GiveawaySource::ALL
                 .into_iter()
                 .find(|s| *s != first)
@@ -77,6 +90,7 @@ fn first_check_of_each_source_is_independent_and_later_new_games_notify_once() {
             settings.epic_games_store_enabled = true;
             settings.epic_games_country = Some("US".into());
             settings.steam_db_enabled = true;
+            settings.fanatical_enabled = true;
             settings.initial_sync_mode = Some(mode);
             database.update_settings(&settings).unwrap();
             let first_item = item(first, 1);
@@ -419,6 +433,9 @@ fn metadata_write_failure_rolls_back_items_notifications_and_all_baseline_flags(
 #[test]
 fn failed_new_source_does_not_gain_a_baseline_or_block_new_items_from_a_known_source() {
     for known in GiveawaySource::ALL {
+        if known == GiveawaySource::Fanatical && !cfg!(windows) {
+            continue;
+        }
         let added = GiveawaySource::ALL
             .into_iter()
             .find(|s| *s != known)
@@ -430,6 +447,7 @@ fn failed_new_source_does_not_gain_a_baseline_or_block_new_items_from_a_known_so
         settings.epic_games_store_enabled = true;
         settings.epic_games_country = Some("US".into());
         settings.steam_db_enabled = true;
+        settings.fanatical_enabled = true;
         database.update_settings(&settings).unwrap();
         database
             .process_discovered_items(&[item(known, 1)], &[known])

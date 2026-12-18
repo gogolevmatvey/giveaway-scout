@@ -13,10 +13,11 @@ pub enum GiveawaySource {
     GamerPower,
     EpicGamesStore,
     SteamDb,
+    Fanatical,
 }
 
 impl GiveawaySource {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::FreeSteamKeys,
         Self::GiveeClub,
         Self::GamesForFarm,
@@ -24,6 +25,7 @@ impl GiveawaySource {
         Self::GamerPower,
         Self::EpicGamesStore,
         Self::SteamDb,
+        Self::Fanatical,
     ];
 
     pub const fn tracking_prefix(self) -> &'static str {
@@ -35,6 +37,7 @@ impl GiveawaySource {
             Self::GamerPower => "GamerPower",
             Self::EpicGamesStore => "EpicGamesStore",
             Self::SteamDb => "SteamDb",
+            Self::Fanatical => "Fanatical",
         }
     }
 
@@ -47,6 +50,7 @@ impl GiveawaySource {
             Self::GamerPower => "gamerPower",
             Self::EpicGamesStore => "epicGamesStore",
             Self::SteamDb => "steamDb",
+            Self::Fanatical => "fanatical",
         }
     }
 }
@@ -199,6 +203,8 @@ pub struct AppSettings {
     pub epic_games_country: Option<String>,
     #[serde(default)]
     pub steam_db_enabled: bool,
+    #[serde(default)]
+    pub fanatical_enabled: bool,
     #[serde(default = "enabled_by_default")]
     pub steam_notifications_enabled: bool,
     #[serde(default = "enabled_by_default")]
@@ -239,6 +245,7 @@ pub struct SourceCheckIntervals {
     pub gamer_power: u32,
     pub epic_games_store: u32,
     pub steam_db: u32,
+    pub fanatical: u32,
 }
 
 impl SourceCheckIntervals {
@@ -251,6 +258,7 @@ impl SourceCheckIntervals {
             GiveawaySource::GamerPower => self.gamer_power,
             GiveawaySource::EpicGamesStore => self.epic_games_store,
             GiveawaySource::SteamDb => self.steam_db,
+            GiveawaySource::Fanatical => self.fanatical,
         }
     }
 }
@@ -265,6 +273,7 @@ impl Default for SourceCheckIntervals {
             gamer_power: 60,
             epic_games_store: 60,
             steam_db: 60,
+            fanatical: 60,
         }
     }
 }
@@ -312,6 +321,9 @@ impl AppSettings {
                 self.epic_games_store_enabled && self.epic_games_country.is_some()
             }
             GiveawaySource::SteamDb => self.steam_db_enabled,
+            // A profile may have been created on Windows. Keep its saved
+            // preference, but never schedule a WebView2 source elsewhere.
+            GiveawaySource::Fanatical => cfg!(windows) && self.fanatical_enabled,
         }
     }
 
@@ -342,6 +354,7 @@ impl Default for AppSettings {
             epic_games_store_enabled: false,
             epic_games_country: None,
             steam_db_enabled: true,
+            fanatical_enabled: false,
             steam_notifications_enabled: true,
             epic_games_notifications_enabled: true,
             gog_notifications_enabled: true,

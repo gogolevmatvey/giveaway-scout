@@ -1679,12 +1679,15 @@ dependencies = [
  "giveaway-scout-core",
  "log",
  "reqwest",
+ "rusqlite",
  "scraper",
  "serde",
  "serde_json",
  "tempfile",
  "time",
  "tokio",
+ "webview2-com",
+ "windows 0.62.2",
 ]
 
 [[package]]

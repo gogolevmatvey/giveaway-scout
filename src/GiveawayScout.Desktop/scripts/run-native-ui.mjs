@@ -6,13 +6,18 @@ import { desktop, repository, run, windowsToolchain } from './windows-ui-toolcha
 const args=process.argv.slice(2);
 const prebuilt=args.includes('--prebuilt');
 const noBuild=args.includes('--no-build');
-const historyFocusOnly=args.includes('--history-focus-only');
-const notificationTitlesOnly=args.includes('--notification-titles-only');
-if (args.some(arg=>!['--no-build','--prebuilt','--history-focus-only','--notification-titles-only'].includes(arg))
-    || (prebuilt && !noBuild) || ((historyFocusOnly || notificationTitlesOnly) && !prebuilt)
-    || (historyFocusOnly && notificationTitlesOnly)) {
-  throw new Error('Usage: pnpm test:ui:native [--no-build [--prebuilt [--history-focus-only | --notification-titles-only]]]');
+const scenarios=[
+  ['history-focus','native history shows focus rings for keyboard navigation and none for mouse scrolling'],
+  ['notification-titles','native notification titles keep store and type in the history captions'],
+  ['data-sizes','native saved data and download progress use decimal sizes in both languages'],
+];
+const selected=scenarios.filter(([name])=>args.includes(`--${name}-only`));
+const switches=scenarios.map(([name])=>`--${name}-only`);
+if (args.some(arg=>!['--no-build','--prebuilt',...switches].includes(arg))
+    || (prebuilt && !noBuild) || (selected.length && !prebuilt) || selected.length>1) {
+  throw new Error(`Usage: pnpm test:ui:native [--no-build [--prebuilt [${switches.join(' | ')}]]]`);
 }
+const [scenario]=selected;
 if (process.platform !== 'win32' || process.arch !== 'x64') {
   throw new Error('Run native UI tests with Windows x64 Node.js.');
 }
@@ -41,15 +46,11 @@ fs.mkdirSync(report,{recursive:true});
 console.log('Native UI reports:',report);
 run(process.execPath,[
   '--test','--test-concurrency=1',
-  ...(historyFocusOnly ? ['--test-name-pattern=^native history shows focus rings for keyboard navigation and none for mouse scrolling$'] : []),
-  ...(notificationTitlesOnly ? ['--test-name-pattern=^native notification titles keep store and type in the history captions$'] : []),
+  ...(scenario ? [`--test-name-pattern=^${scenario[1]}$`] : []),
   '--test-reporter=spec','--test-reporter-destination=stdout',
   '--test-reporter=junit',`--test-reporter-destination=${path.join(report,'junit.xml')}`,
   'tests/ui/native.wdio.mjs',
 ],desktop,{...environment,GIVEAWAY_SCOUT_UI_REPORT:report,GIVEAWAY_SCOUT_DOTNET:dotnet});
-if (historyFocusOnly && !fs.statSync(path.join(report,'history-focus','result.json'),{throwIfNoEntry:false})?.isFile()) {
-  throw new Error('The history focus test did not produce its measurements.');
-}
-if (notificationTitlesOnly && !fs.statSync(path.join(report,'notification-titles','result.json'),{throwIfNoEntry:false})?.isFile()) {
-  throw new Error('The notification title test did not produce its measurements.');
+if (scenario && !fs.statSync(path.join(report,scenario[0],'result.json'),{throwIfNoEntry:false})?.isFile()) {
+  throw new Error(`The ${scenario[0]} test did not produce its measurements.`);
 }

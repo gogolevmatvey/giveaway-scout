@@ -6,6 +6,8 @@ use tokio::sync::Semaphore;
 use super::*;
 use crate::epic_regions::{EpicRegionLookup, Restrictions};
 
+mod games_for_farm;
+
 #[test]
 fn source_failure_diagnostics_escape_controls_in_log_messages() {
     let result = Ok(MonitoringOutcome {
@@ -93,6 +95,8 @@ fn dependencies(
         observer,
         fail_on_delivery_error: false,
         epic_region_lookup: None,
+        fanatical_lookup: Some(|_| Box::pin(async { None })),
+        fanatical_source: || Box::pin(async { Ok(Vec::new()) }),
     }
 }
 
@@ -142,6 +146,179 @@ struct DelayedFetcher {
     fetcher: StaticFetcher,
     release: Arc<Notify>,
     delayed_source: GiveawaySource,
+}
+
+#[tokio::test]
+async fn fanatical_is_shared_once_for_both_feeds_and_never_uses_steamdb() {
+    struct Pages;
+    impl RedirectResolver for Pages {
+        fn resolve_batch(&self, urls: Vec<String>) -> RedirectLookup<'_> {
+            Box::pin(async move {
+                urls.into_iter()
+                    .map(|url| {
+                        (
+                            url,
+                            Ok("https://www.fanatical.com/en/game/letter-quest".to_owned()),
+                        )
+                    })
+                    .collect()
+            })
+        }
+    }
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    for confirmed in [true, false] {
+        let db = database(None);
+        {
+            let db = db.lock().unwrap();
+            let mut settings = db.settings().unwrap();
+            settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+            settings.givee_club_enabled = false;
+            settings.gamer_power_enabled = true;
+            settings.free_steam_keys_enabled = true;
+            settings.steam_db_enabled = false;
+            db.update_settings(&settings).unwrap();
+        }
+        let mut fsk = item(GiveawaySource::FreeSteamKeys, "256");
+        fsk.url = "https://www.freesteamkeys.com/open/letter-quest".into();
+        fsk.title = "Letter Quest".into();
+        let mut gp = item(GiveawaySource::GamerPower, "3843");
+        gp.url = "https://www.gamerpower.com/open/letter-quest-steam-key-giveaway".into();
+        gp.title = "Letter Quest Steam Key Giveaway".into();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = delivered.clone();
+        let mut deps = dependencies(
+            Arc::new(StaticFetcher(vec![fsk, gp])),
+            Arc::new(move |card, _| {
+                sink.lock().unwrap().push(card.title.clone());
+                Ok(())
+            }),
+            Arc::new(|_| {}),
+        );
+        deps.resolver = Arc::new(Pages);
+        if confirmed {
+            deps.set_fanatical_lookup(|slug| {
+                Box::pin(async move {
+                    assert_eq!(slug, "letter-quest");
+                    CALLS.fetch_add(1, Ordering::SeqCst);
+                    Some("2099-12-15T14:00:00Z".into())
+                })
+            });
+        }
+        let runtime = Runtime::new(db.clone(), deps).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(3), runtime.run(RunMode::Once))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.completions.len(), 2);
+        assert_eq!(*delivered.lock().unwrap(), ["Letter Quest"]);
+        let mut db = db.lock().unwrap();
+        let cards = db.notifications().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].origin_name.as_deref(), Some("Fanatical"));
+        assert_eq!(
+            cards[0].detected_sources.len(),
+            if confirmed { 2 } else { 1 }
+        );
+        assert_eq!(db.next_fanatical_retry().unwrap().is_none(), confirmed);
+        db.clear_giveaway_data().unwrap();
+        assert!(db.next_fanatical_retry().unwrap().is_none());
+        assert!(db.fanatical_lookup_due("letter-quest").unwrap());
+    }
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn overdue_fanatical_retry_runs_once_on_restart_even_if_both_feeds_are_empty() {
+    static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    for confirmed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.db");
+        let mut db = Database::open(&path).unwrap();
+        let mut settings = database(None).lock().unwrap().settings().unwrap();
+        settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+        settings.givee_club_enabled = false;
+        settings.free_steam_keys_enabled = true;
+        settings.gamer_power_enabled = true;
+        db.update_settings(&settings).unwrap();
+        let mut first = item(GiveawaySource::FreeSteamKeys, "256");
+        first.url = "https://www.freesteamkeys.com/open/letter-quest".into();
+        first.title = "Letter Quest".into();
+        let mut second = item(GiveawaySource::GamerPower, "3843");
+        second.url = "https://www.gamerpower.com/open/letter-quest-steam-key-giveaway".into();
+        second.title = "Letter Quest Steam Key Giveaway".into();
+        for listing in [first, second] {
+            db.cache_redirect(
+                &listing.url,
+                Some("https://www.fanatical.com/en/game/letter-quest"),
+                None,
+            )
+            .unwrap();
+            let source = listing.source;
+            db.process_discovered_items(&[listing], &[source]).unwrap();
+        }
+        let original = db.pending_notifications().unwrap().remove(0);
+        db.record_notification_delivered(&original.id).unwrap();
+        drop(db);
+        // Move only the stored alarm. No real-time sleep or OS clock change.
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE fanatical_waits SET due_utc='2000-01-01T00:00:00Z'",
+                    []
+                )
+                .unwrap(),
+            1
+        );
+        drop(connection);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..2 {
+            let db = Arc::new(Mutex::new(Database::open(&path).unwrap()));
+            let sink = sent.clone();
+            let mut deps = dependencies(
+                Arc::new(StaticFetcher(vec![])),
+                Arc::new(move |record, _| {
+                    sink.lock().unwrap().push(record.title.clone());
+                    Ok(())
+                }),
+                Arc::new(|_| {}),
+            );
+            deps.set_fanatical_lookup(if confirmed {
+                |_| {
+                    Box::pin(async {
+                        ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+                        Some("2099-12-15T14:00:00Z".into())
+                    })
+                }
+            } else {
+                |_| {
+                    Box::pin(async {
+                        ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+                        None
+                    })
+                }
+            });
+            let runtime = Runtime::new(db.clone(), deps).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), runtime.run(RunMode::Once))
+                .await
+                .unwrap()
+                .unwrap();
+            let db = db.lock().unwrap();
+            assert!(db.next_fanatical_retry().unwrap().is_none());
+            assert_eq!(
+                db.notifications().unwrap().len(),
+                if confirmed { 1 } else { 2 }
+            );
+            assert!(db.pending_notifications().unwrap().is_empty());
+        }
+        let messages = sent.lock().unwrap();
+        if confirmed {
+            assert!(messages.is_empty());
+        } else {
+            assert_eq!(*messages, ["Letter Quest"]);
+        }
+    }
+    assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2);
 }
 
 impl SourceFetcher for DelayedFetcher {

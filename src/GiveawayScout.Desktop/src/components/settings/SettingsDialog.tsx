@@ -22,6 +22,7 @@ interface SettingsDialogProps {
   focusEpicCountry: boolean;
   storageReady: boolean;
   isDevelopment: boolean;
+  fanaticalAvailable: boolean;
   version: string | undefined;
   logging: SettingsLoggingState;
   updates: SettingsUpdateActions;
@@ -37,7 +38,7 @@ function normalizedDraft(settings: AppSettings): AppSettings {
 }
 
 export function SettingsDialog({
-  initialSettings, focusEpicCountry, storageReady, isDevelopment, version, logging, updates,
+  initialSettings, focusEpicCountry, storageReady, isDevelopment, fanaticalAvailable, version, logging, updates,
   savedData, testNotification, updateConfirmationOpen, onSave, onClose,
 }: SettingsDialogProps) {
   const { t } = useTranslation();
@@ -234,6 +235,7 @@ export function SettingsDialog({
           </nav>
           <div className="settings-content" inert={settingsLocked} ref={contentRef}>
             <SourcesSettings
+              fanaticalAvailable={fanaticalAvailable}
               hidden={settingsSection !== "sources"}
               locked={settingsLocked}
               editingOrder={editingSourceOrder}

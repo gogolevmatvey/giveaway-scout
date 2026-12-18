@@ -2,6 +2,13 @@
 mod coordinator;
 mod epic_region_checks;
 mod epic_regions;
+mod fanatical_page;
+#[cfg(feature = "fanatical-diagnostics")]
+pub use fanatical_page::check as discover_fanatical;
+#[cfg(feature = "fanatical-diagnostics")]
+pub async fn lookup_fanatical(slug: &str) -> Option<String> {
+    fanatical_page::lookup(slug).await
+}
 pub mod logging;
 pub mod operations;
 mod redirects;
@@ -22,7 +29,8 @@ use giveaway_scout_core::{
     AppSettings, Database, DeliveryReport, GameStore, GiveawayKind, HttpPageFetcher,
     MonitoringOutcome, NotificationRecord, PageFetcher, SourceCheckResult, SourceFailure,
     SourceFailureReason, SourceStatus, apply_source_check_in_batch, check_source_in_region,
-    dispatch_pending_notifications_with_settings, steam_store_app_id,
+    dispatch_pending_notifications_with_settings, monitoring::GamesForFarmCheck,
+    steam_store_app_id,
 };
 use serde::Serialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -45,10 +53,17 @@ pub type NotificationSink =
     Arc<dyn Fn(&NotificationRecord, &AppSettings) -> Result<(), String> + Send + Sync>;
 pub type RuntimeObserver = Arc<dyn Fn(RuntimeEvent) + Send + Sync>;
 pub type SourceFuture<'a> = Pin<Box<dyn Future<Output = SourceCheckResult> + Send + 'a>>;
+pub type FanaticalSource = fn() -> Pin<
+    Box<dyn Future<Output = Result<Vec<giveaway_scout_core::GiveawayItem>, String>> + Send>,
+>;
 
 /// Object-safe boundary used by the native fixture harness and runtime tests.
 pub trait SourceFetcher: Send + Sync {
     fn check(&self, source: GiveawaySource, epic_country: Option<String>) -> SourceFuture<'_>;
+
+    fn check_games_for_farm<'a>(&'a self, _pages: &'a mut GamesForFarmCheck) -> SourceFuture<'a> {
+        self.check(GiveawaySource::GamesForFarm, None)
+    }
 }
 
 struct PageFetcherAdapter<F>(F);
@@ -57,6 +72,10 @@ impl<F: PageFetcher + Send + Sync> SourceFetcher for PageFetcherAdapter<F> {
         Box::pin(
             async move { check_source_in_region(&self.0, source, epic_country.as_deref()).await },
         )
+    }
+
+    fn check_games_for_farm<'a>(&'a self, pages: &'a mut GamesForFarmCheck) -> SourceFuture<'a> {
+        Box::pin(pages.check(&self.0))
     }
 }
 
@@ -73,6 +92,8 @@ pub struct RuntimeDependencies {
     pub fetcher_factory: FetcherFactory,
     pub resolver: Arc<dyn RedirectResolver>,
     pub(crate) epic_region_lookup: Option<Arc<dyn EpicRegionLookup>>,
+    pub(crate) fanatical_lookup: Option<redirects::PageLookup>,
+    fanatical_source: FanaticalSource,
     pub notification_sink: NotificationSink,
     pub observer: RuntimeObserver,
     /// Console output failures must terminate a pipe. Desktop transports keep
@@ -93,6 +114,8 @@ impl RuntimeDependencies {
             }),
             resolver: redirects::production_resolver(),
             epic_region_lookup: Some(epic_regions::production_epic_region_lookup()),
+            fanatical_lookup: None,
+            fanatical_source: || Box::pin(fanatical_page::check()),
             notification_sink,
             observer,
             fail_on_delivery_error: false,
@@ -102,6 +125,36 @@ impl RuntimeDependencies {
     /// Fixture profiles have deterministic transports and never use the public catalog.
     pub fn disable_epic_region_lookup_for_fixtures(&mut self) {
         self.epic_region_lookup = None;
+    }
+
+    pub fn set_fanatical_lookup(&mut self, lookup: redirects::PageLookup) {
+        self.fanatical_lookup = Some(lookup);
+    }
+
+    pub fn set_fanatical_source(&mut self, source: FanaticalSource) {
+        self.fanatical_source = source;
+    }
+
+    async fn check_fanatical(&self) -> SourceCheckResult {
+        let source = GiveawaySource::Fanatical;
+        let mut result = SourceCheckResult {
+            checked_sources: vec![source],
+            ..Default::default()
+        };
+        match tokio::time::timeout(Duration::from_secs(90), (self.fanatical_source)()).await {
+            Ok(Ok(items)) => result.items = items,
+            Ok(Err(message)) => result.failures.push(SourceFailure {
+                source,
+                message,
+                reason: SourceFailureReason::InvalidFeed,
+            }),
+            Err(_) => result.failures.push(SourceFailure {
+                source,
+                message: "Fanatical catalogue timed out".into(),
+                reason: SourceFailureReason::Timeout,
+            }),
+        }
+        result
     }
 }
 
@@ -139,6 +192,7 @@ struct CompletedCheck {
     epic_country: Option<String>,
     result: SourceCheckResult,
     unresolved_links: u64,
+    games_for_farm: Option<GamesForFarmCheck>,
 }
 
 // Holds are local to the current monitor loop. The notification remains
@@ -194,11 +248,15 @@ impl Runtime {
             )
         };
         let fetcher = (dependencies.fetcher_factory)(&settings)?;
-        let redirects = Arc::new(RedirectPipeline::new(
+        let mut redirects = RedirectPipeline::new(
             database.clone(),
             dependencies.resolver.clone(),
             dependencies.observer.clone(),
-        ));
+        );
+        if let Some(lookup) = dependencies.fanatical_lookup {
+            redirects.page_lookup = lookup;
+        }
+        let redirects = Arc::new(redirects);
         let epic_regions = Arc::new(EpicRegionChecks::new(
             dependencies.epic_region_lookup.clone(),
         ));
@@ -398,6 +456,8 @@ impl Runtime {
     ) -> Result<RunReport, String> {
         let mut report = RunReport::default();
         let mut waiting = DeliveryWait::new();
+        let mut retry = None;
+        let mut retry_not_before = Instant::now();
         if mode == RunMode::Once && !self.stop_requested.load(Ordering::Acquire) {
             self.start_source_checks(true)?;
         }
@@ -425,7 +485,20 @@ impl Runtime {
             let release_due = waiting
                 .values()
                 .any(|check| !is_waiting(*check, active_preferred, now));
-            if mode == RunMode::Once && !running && !release_due {
+            let fanatical_due = self
+                .database
+                .lock()
+                .ok()
+                .and_then(|db| db.next_fanatical_retry().ok().flatten())
+                .map(|at| {
+                    now + Duration::try_from(at - OffsetDateTime::now_utc())
+                        .unwrap_or(Duration::ZERO)
+                })
+                .map(|at| at.max(retry_not_before));
+            if retry.is_none() && fanatical_due.is_some_and(|at| at <= now) {
+                retry = Some(Box::pin(self.redirects.retry_fanatical()));
+            }
+            if mode == RunMode::Once && !running && !release_due && retry.is_none() {
                 return Ok(report);
             }
             let delivery_deadline = waiting.values().map(|check| check.deadline).min();
@@ -433,6 +506,7 @@ impl Runtime {
                 .filter(|_| mode == RunMode::Watch)
                 .into_iter()
                 .chain(delivery_deadline)
+                .chain(fanatical_due.filter(|_| retry.is_none()))
                 .min()
                 .map_or(Duration::from_secs(60), |due| {
                     due.saturating_duration_since(Instant::now())
@@ -440,6 +514,16 @@ impl Runtime {
             tokio::select! {
                 biased;
                 () = self.stop_changed.notified() => {},
+                ids = async { retry.as_mut().expect("active retry").await }, if retry.is_some() => {
+                    retry = None;
+                    retry_not_before = Instant::now() + Duration::from_secs(1);
+                    let (_, error) = self.deliver_pending(|record| ids.contains(&record.id));
+                    self.emit(RuntimeEvent::HistoryChanged);
+                    self.emit(RuntimeEvent::MonitorChanged);
+                    if self.dependencies.fail_on_delivery_error && let Some(error) = error {
+                        return Err(error);
+                    }
+                },
                 completed = receiver.recv() => {
                     let Some(completed) = completed else { return Ok(report); };
                     let mut ready = vec![completed];
@@ -576,17 +660,28 @@ impl Runtime {
                 tokio::select! {
                     biased;
                     () = launch.cancel.notified() => {},
-                    (result, unresolved_links) = async {
-                        let result = fetcher.check(launch.token.source, launch.epic_country.clone()).await;
+                    (result, unresolved_links, games_for_farm) = async {
+                        let mut games_for_farm = None;
+                        let result = match launch.token.source {
+                            GiveawaySource::Fanatical => runtime.dependencies.check_fanatical().await,
+                            GiveawaySource::GamesForFarm => {
+                                let mut pages = runtime.games_for_farm_pages();
+                                let result = fetcher.check_games_for_farm(&mut pages).await;
+                                games_for_farm = Some(pages);
+                                result
+                            }
+                            source => fetcher.check(source, launch.epic_country.clone()).await,
+                        };
                         let (result, unresolved_links) = redirects.prepare_source_check(result).await;
                         runtime.prepare_epic_regions(&result).await;
-                        (result, unresolved_links)
+                        (result, unresolved_links, games_for_farm)
                     } => {
                         let _ = sender.send(CompletedCheck {
                             token: launch.token,
                             epic_country: launch.epic_country,
                             result,
                             unresolved_links,
+                            games_for_farm,
                         });
                     }
                 }
@@ -597,6 +692,16 @@ impl Runtime {
             self.schedule_changed.notify_one();
         }
         Ok(report)
+    }
+
+    fn games_for_farm_pages(&self) -> GamesForFarmCheck {
+        let Ok(database) = self.database.lock() else {
+            return GamesForFarmCheck::default();
+        };
+        GamesForFarmCheck::from_database(&database).unwrap_or_else(|error| {
+            log::warn!("Failed to read Games for Farm store cache: {error}");
+            GamesForFarmCheck::default()
+        })
     }
 
     async fn prepare_epic_regions(&self, result: &SourceCheckResult) {
@@ -729,6 +834,12 @@ impl Runtime {
                         .into_iter()
                         .try_for_each(|(original, product)| {
                             database.cache_epic_product_link(original, &product)
+                        })
+                        .and_then(|_| {
+                            if let Some(pages) = completed.games_for_farm {
+                                pages.apply(&mut database)?;
+                            }
+                            Ok(())
                         })
                         .and_then(|_| {
                             apply_source_check_in_batch(
@@ -893,6 +1004,7 @@ pub fn source_failure_description(failure: &SourceFailure) -> String {
         GiveawaySource::GamerPower => "GamerPower",
         GiveawaySource::EpicGamesStore => "Epic Games Store",
         GiveawaySource::SteamDb => "SteamDB",
+        GiveawaySource::Fanatical => "Fanatical",
     };
     let mut message = String::with_capacity(failure.message.len());
     for character in failure.message.chars() {

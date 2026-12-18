@@ -1737,6 +1737,12 @@ body:has(.settings-backdrop) { overflow: hidden; }
   font-size: 13px;
 }
 
+.setting-card-heading {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 750;
+}
+
 .source-setting-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) max-content;
@@ -1815,6 +1821,14 @@ body:has(.settings-backdrop) { overflow: hidden; }
 .source-order-handle:not(:disabled):active { cursor: grabbing; }
 .source-order-item .icon-button[aria-disabled="true"] { opacity: .45; cursor: default; }
 .source-order-actions { justify-content: flex-end; }
+
+@media (max-height: 660px) {
+  .source-order-editor { gap: 6px; }
+  .source-order-editor .setting-hint { margin: 0; }
+  .source-order-list { gap: 3px; }
+  .source-order-item { min-height: 34px; padding-block: 1px; }
+  .source-order-item .icon-button { width: 30px; height: 30px; }
+}
 
 .source-order-announcement {
   position: absolute;

@@ -15,8 +15,8 @@ export function ApplicationSettings({ hidden, isDevelopment, settingsDraft, onDr
   return (
     <section className="settings-panel" role="tabpanel" id="settings-panel-application"
       aria-labelledby="settings-tab-application" hidden={hidden}>
-      <fieldset className="settings-group setting-card-block">
-        <legend>{t("language")}</legend>
+      <div className="settings-group setting-card-block" role="group" aria-labelledby="language-heading">
+        <h3 id="language-heading" className="setting-card-heading">{t("language")}</h3>
         <div className="segmented-control">
           {(["ru", "en"] as const).map((language) => (
             <button
@@ -32,7 +32,7 @@ export function ApplicationSettings({ hidden, isDevelopment, settingsDraft, onDr
           ))}
         </div>
         <small className="setting-hint">{t("languageHint")}</small>
-      </fieldset>
+      </div>
 
       <fieldset className="settings-group">
         <legend>{t("systemBehavior")}</legend>

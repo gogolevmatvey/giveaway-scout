@@ -7,6 +7,8 @@ fn reset_defaults_prioritize_the_saved_epic_country() {
     assert!(settings.epic_games_store_enabled);
     assert!(settings.gamer_power_enabled);
     assert!(settings.steam_db_enabled);
+    assert!(!settings.fanatical_enabled);
+    assert_eq!(settings.source_check_intervals.fanatical, 60);
     assert!(settings.zeros_enabled);
     assert_eq!(settings.source_display_order, Some(Vec::new()));
 }
@@ -34,6 +36,9 @@ fn settings_accept_all_existing_fields_and_reject_unknown_or_invalid_changes() {
         ("initialSyncMode", "notifyCurrent"),
         ("languageCode", "ru"),
         ("sourceCheckIntervals.giveeClub", "15"),
+        ("sourceCheckIntervals.fanatical", "5"),
+        ("sourceCheckIntervals.fanatical", "1440"),
+        ("fanaticalEnabled", "true"),
         ("httpTimeoutSeconds", "45"),
     ] {
         assert!(settings_with_value(&baseline, key, input).is_ok(), "{key}");
@@ -46,6 +51,9 @@ fn settings_accept_all_existing_fields_and_reject_unknown_or_invalid_changes() {
         ("unknown", "true"),
         ("sourceCheckIntervals.other", "15"),
         ("sourceCheckIntervals.giveeClub.other", "15"),
+        ("sourceCheckIntervals.fanatical", "4"),
+        ("sourceCheckIntervals.fanatical", "1441"),
+        ("fanaticalEnabled", "sometimes"),
         ("autostartTarget", "other"),
         ("startAtLogin", "yes"),
         ("httpTimeoutSeconds", "0"),

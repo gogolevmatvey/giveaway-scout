@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use giveaway_scout_core::{
     Database, FREE_STEAM_KEYS_FEED_URL, GAMES_FOR_FARM_FEED_URL, GIVEE_CLUB_FEED_URL,
     GiveawaySource, HttpPageFetcher, PageFetchError, PageFetcher, SourceFailureReason,
-    ZEROS_FEED_URL, apply_source_check, check_sources,
+    ZEROS_FEED_URL, apply_source_check, check_source, check_sources,
 };
 
 struct FixtureFetcher {
@@ -12,11 +12,38 @@ struct FixtureFetcher {
 
 impl PageFetcher for FixtureFetcher {
     async fn get_text(&self, url: &str) -> Result<String, PageFetchError> {
+        if matches!(
+            url,
+            "https://give.gamesforfarm.com/game?n=42" | "https://give.gamesforfarm.com/game?n=43"
+        ) {
+            return Ok(r#"<div class="game__content__vertical-buttons"><a class="vertical-button" href="https://store.steampowered.com/app/42/">Steam</a></div>"#.into());
+        }
         match self.responses.get(url).expect("fixture URL should exist") {
             Ok(html) => Ok((*html).to_owned()),
             Err(message) => Err(PageFetchError::Message((*message).to_owned())),
         }
     }
+}
+
+#[tokio::test]
+async fn plain_http_cannot_mark_fanatical_as_successfully_checked() {
+    let fetcher = FixtureFetcher {
+        responses: HashMap::new(),
+    };
+    let source = GiveawaySource::Fanatical;
+    let result = check_source(&fetcher, source).await;
+    assert_eq!(result.checked_sources, [source]);
+    assert!(result.items.is_empty());
+    assert_eq!(result.failures.len(), 1);
+    assert_eq!(result.failures[0].source, source);
+    assert!(result.failures[0].message.contains("WebView2"));
+    let mut db = Database::open_in_memory().unwrap();
+    assert!(
+        apply_source_check(&mut db, result)
+            .unwrap()
+            .baseline_deferred
+    );
+    assert!(!db.source_tracking_initialized(source).unwrap());
 }
 
 #[tokio::test]
