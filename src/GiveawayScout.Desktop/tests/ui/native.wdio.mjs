@@ -563,6 +563,16 @@ test('native Zeros failure has a stable reason and switches between English and 
   assert.equal(await browser.$('[data-source="gamesForFarm"] .source-row div > span').getText(),'Steam');
   const original=await browser.getWindowRect();
   const detailsSelector='[data-source="zeros"] .source-details';
+  // WebDriver can report a visible summary as hidden when its details is closed.
+  const inspectPart=part=>browser.execute(({selector,part})=>{
+    const details=document.querySelector(selector);
+    const node=details.querySelector(':scope > '+part);
+    node.scrollIntoView({block:'center',behavior:'instant'});
+    const {left,top,width,height}=node.getBoundingClientRect();
+    const visible=width>0&&height>0&&node.checkVisibility()&&
+      node.contains(document.elementFromPoint(left+width/2,top+height/2));
+    return {visible,open:details.open,text:node.textContent};
+  },{selector:detailsSelector,part});
   for(const [language,caption,expected] of [
     ['en','Details','Zeros rejected the connection. Try again later.'],
     ['ru','Подробности','Zeros отклонил подключение. Повторите проверку позже.'],
@@ -574,25 +584,21 @@ test('native Zeros failure has a stable reason and switches between English and 
       await saveSettings(browser);
     }
     await waitUntil(()=>browser.execute(expected=>document.documentElement.lang===expected,language),'Zeros failure language '+language);
-    const details=browser.$(detailsSelector);
-    const summary=browser.$(detailsSelector+' > summary');
-    const message=browser.$(detailsSelector+' > p.setting-error');
-    await details.waitForExist();
-    await summary.waitForDisplayed();
-    assert.equal(await summary.getProperty('textContent'),caption);
-    if(await details.getAttribute('open')===null) {
-      await summary.scrollIntoView({block:'nearest'});
-      await summary.click();
+    await browser.$(detailsSelector+' > summary').waitForExist();
+    const summary=await inspectPart('summary');
+    assert.equal(summary.visible,true);
+    assert.equal(summary.text,caption);
+    if(!summary.open) {
+      await browser.saveScreenshot(path.join(evidence,language+'-failure-closed.png'));
+      await browser.$(detailsSelector+' > summary').click();
     }
-    await message.waitForDisplayed();
-    assert.equal(await message.getProperty('textContent'),expected);
+    await waitUntil(()=>browser.execute(selector=>document.querySelector(selector)?.open,detailsSelector),'Zeros details expanded '+language);
     assert.equal(await browser.$$(detailsSelector+' .setting-error').length,1);
     assert.equal(await browser.$('[data-source="zeros"] .source-diagnostic').isExisting(),false);
     assert.equal(await browser.execute(text=>document.body.textContent.includes(text),failure.message),false);
     for(const [width,height] of [[960,600],[1100,740]]) {
       await setClientSize(browser,width,height);
-      await message.scrollIntoView({block:'nearest'});
-      await message.waitForDisplayed();
+      assert.deepEqual(await inspectPart('p.setting-error'),{visible:true,open:true,text:expected});
       await browser.saveScreenshot(path.join(evidence,`${language}-${width}x${height}-failure.png`));
     }
   }
@@ -2099,9 +2105,15 @@ test('native WebView2 layout keeps source and history controls reachable at orig
           sourceList.scrollTop=0;historyList.scrollTop=0;
           return measurement;
         });
+        const {visible}=await settledHistoryViewport(layoutApp.browser);
+        geometry.historyRows=visible.map(({position,top,bottom})=>({position,top,bottom}));
         measurements.push(geometry);
         await fs.writeFile(path.join(layoutReport,'bounds.json'),JSON.stringify({banner:'display-only Rust fixture through real IPC; real WebView2 and OS window resizing',measurements},null,2)+'\n');
         await layoutApp.browser.saveScreenshot(path.join(layoutReport,language+'-'+width+'x'+height+'.png'));
+        assert.ok(visible.length>=2,'expected adjacent history cards: '+JSON.stringify(geometry));
+        for(let index=1;index<visible.length;index++) {
+          assert.ok(visible[index-1].bottom<=visible[index].top,'overlapping history cards: '+JSON.stringify(geometry));
+        }
         assert.equal(geometry.width,width);
         assert.equal(geometry.height,height);
         assert.equal(geometry.pageScroll,false,JSON.stringify(geometry));
