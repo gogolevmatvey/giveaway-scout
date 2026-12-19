@@ -129,6 +129,64 @@ foreach ($case in @(
 `);
 });
 
+test('Fanatical VM proof distinguishes two empty catalogues from a verified live offer and from failures', { skip: process.platform !== 'win32' }, () => {
+  powershell(String.raw`
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$tokens = $null
+$parseErrors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile(${quote(host)}, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count) { throw 'The host runner has PowerShell parse errors' }
+$check = $ast.Find({ param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Confirm-FanaticalProbe'
+}, $true)
+# Load only the receipt validator, without connecting to a VM.
+. ([scriptblock]::Create($check.Extent.Text))
+$offer = @{
+    url = 'https://www.fanatical.com/en/game/dynamic-slug'
+    source = 'fanatical'; store = 'steam'; kind = 'giveaway'; details = '2099-12-19T14:00:00Z'
+}
+$live = @{
+    runId = 'probe'; probeSha256 = 'abc'; samples = 100; httpsStatus = 200
+    focusChanged = $false; newVisibleWindows = 0; remainingProfiles = 0
+    discovery = @(@{Ok = @($offer)}, @{Ok = @($offer)})
+    directSlug = 'dynamic-slug'; directLookup = $offer.details; foundInBoth = $true
+}
+$empty = $live.Clone()
+$empty.discovery = @(@{Ok = @()}, @{Ok = @()})
+$empty.directLookup = $null
+$empty.directSlug = $null
+$empty.foundInBoth = $false
+function Read-Proof($Sample) {
+    $proof = $Sample | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    Confirm-FanaticalProbe $proof 'probe' 'abc'
+}
+function Assert-RejectedProof($Sample) {
+    try { Read-Proof $Sample } catch { return }
+    throw "Accepted an invalid Fanatical receipt: $($Sample | ConvertTo-Json -Compress -Depth 10)"
+}
+if ((Read-Proof $live) -notlike '*matched the active giveaway*') { throw 'Active discovery was not confirmed' }
+if ((Read-Proof $empty) -notlike '*positive discovery was not tested*') { throw 'Empty catalogues misreported' }
+foreach ($change in @(
+    @{ runId = 'different' }, @{ probeSha256 = 'different' }, @{ samples = 1 },
+    @{ focusChanged = $true }, @{ newVisibleWindows = 1 }, @{ remainingProfiles = 1 },
+    @{ httpsStatus = 503 }, @{ directSlug = 'another-game' }, @{ directLookup = 'sold_out' },
+    @{ directLookup = '2099-12-20T14:00:00Z' }, @{ directLookup = '2020-12-20T14:00:00Z' },
+    @{ discovery = @(@{Ok = @()}, @{Ok = @($offer)}) }
+)) {
+    $bad = $live.Clone()
+    foreach ($key in $change.Keys) { $bad[$key] = $change[$key] }
+    Assert-RejectedProof $bad
+}
+foreach ($pass in @(@{Err = 'timeout'}, @{Ok = $null}, @{Ok = @($offer)})) {
+    $bad = $empty.Clone()
+    $bad.discovery = @(@{Ok = @()}, $pass)
+    Assert-RejectedProof $bad
+}
+'verified VM test Fanatical receipt'
+`);
+});
+
 for (const suite of ['NativeUi', 'PreviewDiagnostics']) {
   const reportDirectory = suite === 'NativeUi' ? 'reports/native' : 'reports/preview';
   const proofFile = suite === 'NativeUi' ? 'junit.xml' : 'diagnostic.json';

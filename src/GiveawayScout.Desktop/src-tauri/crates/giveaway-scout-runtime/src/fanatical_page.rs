@@ -4,9 +4,18 @@
 mod webview;
 
 #[cfg(any(windows, test))]
+use giveaway_scout_core::GiveawayItem;
+#[cfg(any(windows, test))]
+use std::collections::{HashSet, VecDeque};
+#[cfg(any(windows, test))]
 use time::{
     OffsetDateTime, PrimitiveDateTime, format_description, format_description::well_known::Rfc3339,
 };
+#[cfg(any(windows, test))]
+use tokio::time::{Duration, Instant, timeout_at};
+
+#[cfg(any(windows, test))]
+const OFFER_SCRIPT: &str = include_str!("fanatical_page/offer.js");
 
 #[cfg(windows)]
 pub(crate) async fn lookup(slug: &str) -> Option<String> {
@@ -14,7 +23,11 @@ pub(crate) async fn lookup(slug: &str) -> Option<String> {
     if giveaway_scout_core::fanatical_game_slug(&url).as_deref() != Some(slug) {
         return None;
     }
-    let raw = webview::read(url, include_str!("fanatical_page/offer.js").into()).await?;
+    // Keep redirect checks on their own budget, including the browser queue.
+    let deadline = Instant::now() + Duration::from_secs(18);
+    let raw = webview::read(url, OFFER_SCRIPT.into(), deadline)
+        .await
+        .ok()?;
     parse_offer(&raw, OffsetDateTime::now_utc())
 }
 
@@ -106,7 +119,7 @@ pub async fn check() -> Result<Vec<giveaway_scout_core::GiveawayItem>, String> {
 }
 
 #[cfg(any(windows, test))]
-fn candidates(raw: &str) -> Result<Vec<String>, String> {
+fn candidates(raw: &str, expected_order: &str) -> Result<Vec<String>, String> {
     #[derive(serde::Deserialize)]
     struct Catalogue {
         status: String,
@@ -117,98 +130,142 @@ fn candidates(raw: &str) -> Result<Vec<String>, String> {
     let catalogue: Catalogue =
         serde_json::from_str(raw).map_err(|_| "Invalid Fanatical catalogue")?;
     if catalogue.status != "loaded"
-        || catalogue.games == 0
-        || !matches!(
-            catalogue.order.as_str(),
-            "Price: Low to High" | "Top Discount"
-        )
+        || catalogue.games < 12
+        || catalogue.order != expected_order
         || catalogue.free.len() > catalogue.games
         || catalogue.free.len() > 12
     {
         return Err("Missing or incomplete sorted Fanatical catalogue".into());
     }
-    let mut products = catalogue.free;
-    products.sort();
-    products.dedup();
-    for slug in &products {
+    for slug in &catalogue.free {
         let url = format!("https://www.fanatical.com/en/game/{slug}");
         if slug.len() > 256 || giveaway_scout_core::fanatical_game_slug(&url).as_ref() != Some(slug)
         {
             return Err("Invalid Fanatical game URL".into());
         }
     }
-    Ok(products)
+    Ok(catalogue.free)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+enum ReadFailure {
+    Temporary,
+    Permanent,
+    OutOfTime,
 }
 
 #[cfg(windows)]
-pub async fn check() -> Result<Vec<giveaway_scout_core::GiveawayItem>, String> {
-    let mut empty = false;
+pub async fn check() -> Result<Vec<GiveawayItem>, String> {
+    // Leave time to return verified items before the runtime's 90 s limit.
+    let deadline = Instant::now() + Duration::from_secs(88);
+    discover(deadline, |url, script, end| async move {
+        webview::read(url, script, end).await.map_err(|error| {
+            if error.is_transient() {
+                ReadFailure::Temporary
+            } else {
+                ReadFailure::Permanent
+            }
+        })
+    })
+    .await
+}
+
+#[cfg(any(windows, test))]
+async fn discover<F>(
+    deadline: Instant,
+    mut read: impl FnMut(String, String, Instant) -> F,
+) -> Result<Vec<GiveawayItem>, String>
+where
+    F: Future<Output = Result<String, ReadFailure>>,
+{
+    let mut fetch = async |url, script| {
+        if Instant::now() >= deadline {
+            return Err(ReadFailure::OutOfTime);
+        }
+        timeout_at(deadline, read(url, script, deadline))
+            .await
+            .unwrap_or(Err(ReadFailure::OutOfTime))
+    };
+    let mut seen = HashSet::new();
+    let mut products = Vec::new();
     let mut failure = None;
-    // Both public sorts surface 100%-off products on the first page. A
-    // timeout or an unexpected layout must not initialize an empty baseline.
     for order in ["Top Discount", "Price: Low to High"] {
         let script = include_str!("fanatical_page/catalog.js").replace("__ORDER__", order);
-        if let Some(raw) =
-            webview::read("https://www.fanatical.com/en/all-games".into(), script).await
-            && let Ok(slugs) = candidates(&raw)
-        {
-            match verify_products(slugs).await {
-                Ok(items) if !items.is_empty() => return Ok(items),
-                Ok(_) => empty = true,
-                Err(message) => failure = Some(message),
+        let result = fetch("https://www.fanatical.com/en/all-games".into(), script)
+            .await
+            .map_err(|_| "Fanatical catalogue unavailable".to_owned())
+            .and_then(|raw| candidates(&raw, order));
+        match result {
+            Ok(slugs) => {
+                log::debug!("Fanatical order={order} candidates={}", slugs.len());
+                for slug in slugs {
+                    if seen.insert(slug.clone()) {
+                        products.push((slug, None));
+                    }
+                }
             }
-        }
-    }
-    match (failure, empty) {
-        (Some(message), _) => Err(message),
-        (_, true) => Ok(Vec::new()),
-        _ => Err("Fanatical catalogue unavailable".into()),
-    }
-}
-
-#[cfg(windows)]
-async fn verify_products(
-    slugs: Vec<String>,
-) -> Result<Vec<giveaway_scout_core::GiveawayItem>, String> {
-    let mut items = Vec::new();
-    let mut failure = None;
-    for slug in slugs {
-        match product(&slug).await {
-            Ok(Some(item)) => items.push(item),
-            Ok(None) => (),
             Err(message) => {
-                log::warn!("Fanatical: {message}");
+                log::debug!("Fanatical order={order} error={message}");
                 failure = Some(message);
             }
         }
     }
-    // A broken recommendation must not hide a different, verified giveaway.
-    // Never mark an inconclusive scan as a successful empty baseline.
-    if items.is_empty()
-        && let Some(message) = failure
-    {
-        return Err(message);
+
+    // Keep catalogue order even if a product succeeds only on its second try.
+    // All first attempts precede retries, including candidates from the other sort.
+    let mut queue: VecDeque<_> = (0..products.len()).map(|index| (index, false)).collect();
+    while let Some((index, retry)) = queue.pop_front() {
+        let (slug, page) = &mut products[index];
+        let url = format!("https://www.fanatical.com/en/game/{slug}");
+        match fetch(url, OFFER_SCRIPT.into()).await {
+            Ok(raw) => *page = Some(raw),
+            Err(ReadFailure::Temporary) if !retry => {
+                log::debug!("Fanatical temporarily unavailable product queued for retry");
+                queue.push_back((index, true));
+            }
+            Err(ReadFailure::OutOfTime) => {
+                failure = Some("Fanatical product verification timed out".into());
+                break;
+            }
+            Err(_) => {
+                failure = Some("Fanatical offer unavailable".into());
+            }
+        }
+    }
+
+    // Use the time at the end of the scan so a promotion that ended during
+    // another product's retry cannot invalidate the whole batch in storage.
+    let now = OffsetDateTime::now_utc();
+    let mut items = Vec::new();
+    for (slug, page) in products {
+        let Some(raw) = page else { continue };
+        match product(&slug, &raw, now) {
+            Ok(Some(item)) => items.push(item),
+            Ok(None) => (),
+            Err(message) => failure = Some(message),
+        }
+    }
+    log::debug!("Fanatical products={} verified={}", seen.len(), items.len());
+    // Report partial success only when we can return a confirmed giveaway.
+    // An inconclusive empty scan must never initialize the silent baseline.
+    if let Some(message) = failure {
+        if items.is_empty() {
+            return Err(message);
+        }
+        log::warn!("Fanatical: incomplete scan: {message}");
     }
     Ok(items)
 }
 
-#[cfg(windows)]
-async fn product(slug: &str) -> Result<Option<giveaway_scout_core::GiveawayItem>, String> {
-    let url = format!("https://www.fanatical.com/en/game/{slug}");
-    let script = include_str!("fanatical_page/offer.js");
-    let raw = match webview::read(url.clone(), script.into()).await {
-        Some(raw) => raw,
-        None => webview::read(url, script.into())
-            .await
-            .ok_or_else(|| format!("Fanatical offer unavailable: {slug}"))?,
-    };
-    let now = OffsetDateTime::now_utc();
+#[cfg(any(windows, test))]
+fn product(slug: &str, raw: &str, now: OffsetDateTime) -> Result<Option<GiveawayItem>, String> {
     let data: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|_| "Invalid Fanatical game page")?;
+        serde_json::from_str(raw).map_err(|_| "Invalid Fanatical game page")?;
     if data["unrelated"] == true {
         return Ok(None);
     }
-    let end = parse_offer(&raw, now).ok_or("Could not verify Fanatical giveaway")?;
+    let end = parse_offer(raw, now).ok_or("Could not verify Fanatical giveaway")?;
     if end == "sold_out" {
         return Ok(None);
     }
@@ -233,21 +290,161 @@ mod tests {
 
     #[test]
     fn only_a_loaded_sorted_catalogue_can_report_no_giveaways() {
+        let order = "Price: Low to High";
         let valid = r#"{"status":"loaded","order":"Price: Low to High","games":50,"free":["letter-quest"]}"#;
-        assert_eq!(candidates(valid).unwrap(), ["letter-quest"]);
+        assert_eq!(candidates(valid, order).unwrap(), ["letter-quest"]);
+        assert!(candidates(valid, "Top Discount").is_err());
         assert!(
-            candidates(&valid.replace("\"letter-quest\"", ""))
+            candidates(&valid.replace("\"letter-quest\"", ""), order)
                 .unwrap()
                 .is_empty()
         );
         for invalid in [
             valid.replace("50", "0"),
+            valid.replace("50", "11"),
             valid.replace("loaded", "unknown"),
             valid.replace("Low to High", "High to Low"),
             valid.replace("letter-quest", "example.com/other"),
         ] {
-            assert!(candidates(&invalid).is_err());
+            assert!(candidates(&invalid, order).is_err());
         }
+    }
+
+    fn catalogue(order: &str, free: &[&str]) -> String {
+        serde_json::json!({"status":"loaded", "order":order, "games":50, "free":free}).to_string()
+    }
+
+    fn active() -> String {
+        serde_json::json!({
+            "title": "Breathedge", "steam": true, "text": OFFER.replace("2026", "2099")
+        })
+        .to_string()
+    }
+
+    async fn scan(
+        pages: impl IntoIterator<Item = (&'static str, Result<String, ReadFailure>)>,
+    ) -> Result<Vec<GiveawayItem>, String> {
+        let mut pages = pages.into_iter();
+        let deadline = Instant::now() + Duration::from_secs(88);
+        let result = discover(deadline, |url, script, limit| {
+            assert_eq!(limit, deadline);
+            let (page, response) = pages.next().expect("unexpected page request");
+            if matches!(page, "Top Discount" | "Price: Low to High") {
+                assert_eq!(url, "https://www.fanatical.com/en/all-games");
+                assert!(script.contains(page));
+            } else {
+                assert_eq!(url, format!("https://www.fanatical.com/en/game/{page}"));
+                assert_eq!(script, OFFER_SCRIPT);
+            }
+            std::future::ready(response)
+        })
+        .await;
+        assert!(pages.next().is_none(), "skipped expected page");
+        result
+    }
+
+    #[tokio::test]
+    async fn unique_products_from_both_sorts_precede_a_single_temporary_retry() {
+        let first = catalogue("Top Discount", &["slow", "breathedge", "slow"]);
+        let second = catalogue("Price: Low to High", &["breathedge", "paid"]);
+        let items = scan([
+            ("Top Discount", Ok(first)),
+            ("Price: Low to High", Ok(second)),
+            ("slow", Err(ReadFailure::Temporary)),
+            ("breathedge", Ok(active())),
+            ("paid", Ok(r#"{"unrelated":true}"#.into())),
+            ("slow", Err(ReadFailure::Temporary)),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source_id, "breathedge:2099-12-15T14:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn successful_retry_preserves_distinct_products_and_catalogue_priority() {
+        let first = catalogue("Top Discount", &["first", "breathedge"]);
+        let second = catalogue("Price: Low to High", &["breathedge", "first"]);
+        let items = scan([
+            ("Top Discount", Ok(first)),
+            ("Price: Low to High", Ok(second)),
+            ("first", Err(ReadFailure::Temporary)),
+            ("breathedge", Ok(active())),
+            ("first", Ok(active())),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].source_id, "first:2099-12-15T14:00:00Z");
+        assert_eq!(items[1].source_id, "breathedge:2099-12-15T14:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn only_fully_verified_negative_results_initialize_an_empty_baseline() {
+        let first = catalogue("Top Discount", &["sold-out", "paid"]);
+        let second = catalogue("Price: Low to High", &["paid"]);
+        let items = scan([
+            ("Top Discount", Ok(first)),
+            ("Price: Low to High", Ok(second)),
+            ("sold-out", Err(ReadFailure::Temporary)),
+            ("paid", Ok(r#"{"unrelated":true}"#.into())),
+            (
+                "sold-out",
+                Ok(r#"{"steam":true,"text":"All keys have been claimed!"}"#.into()),
+            ),
+        ])
+        .await
+        .unwrap();
+        assert!(items.is_empty());
+
+        for error in [Err(ReadFailure::Permanent), Ok("{}".into())] {
+            let result = scan([
+                ("Top Discount", Ok(catalogue("Top Discount", &["unknown"]))),
+                (
+                    "Price: Low to High",
+                    Ok(catalogue("Price: Low to High", &[])),
+                ),
+                ("unknown", error),
+            ])
+            .await;
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_sort_or_exhausted_budget_keeps_only_confirmed_products() {
+        let empty = scan([
+            ("Top Discount", Err(ReadFailure::Temporary)),
+            (
+                "Price: Low to High",
+                Ok(catalogue("Price: Low to High", &[])),
+            ),
+        ])
+        .await;
+        assert!(empty.is_err());
+        let second = catalogue("Price: Low to High", &["breathedge", "slow", "unread"]);
+        let items = scan([
+            ("Top Discount", Err(ReadFailure::Temporary)),
+            ("Price: Low to High", Ok(second)),
+            ("breathedge", Ok(active())),
+            ("slow", Err(ReadFailure::OutOfTime)),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Breathedge");
+    }
+
+    #[tokio::test]
+    async fn expired_budget_starts_no_browser() {
+        let mut calls = 0;
+        let result = discover(Instant::now(), |_, _, _| {
+            calls += 1;
+            std::future::ready(Err(ReadFailure::Temporary))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 0);
     }
 
     #[test]
@@ -277,6 +474,11 @@ mod tests {
 
     #[test]
     fn distinguishes_a_sold_out_offer_from_a_conditional_warning() {
+        // The confirmed SOLD OUT notice on Breathedge can precede its deadline.
+        let ended = r#"{"steam":true,"title":"Breathedge","text":"This giveaway is sold out"}"#;
+        let now = OffsetDateTime::parse("2026-12-19T10:00:00Z", &Rfc3339).unwrap();
+        assert_eq!(parse_offer(ended, now).as_deref(), Some("sold_out"));
+        assert_eq!(product("breathedge", ended, now).unwrap(), None);
         assert_eq!(
             parse("All keys have been claimed!", true).as_deref(),
             Some("sold_out")

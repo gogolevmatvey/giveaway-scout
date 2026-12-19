@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { before, beforeEach, after, afterEach, test } from 'node:test';
 import { remote } from 'webdriverio';
 import { startFixtureServer } from './fixture-server.mjs';
+import { registerFanaticalChecks } from './fanatical-ui.mjs';
 import { historyViewport, scrollHistory, walkHistory, historyAnchor } from './history-ui.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -95,6 +96,8 @@ after(async () => {
   try { if (browser) await browser.deleteSession(); }
   finally { if (server) await server.close(); }
 });
+
+registerFanaticalChecks(() => browser);
 
 const firstLaunchDialog = '[aria-labelledby="first-launch-title"]';
 const firstLaunchMode = mode => browser.$('[data-first-launch-mode="' + mode + '"]');

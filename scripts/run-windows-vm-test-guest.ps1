@@ -275,6 +275,8 @@ try {
                 samples = $samples
                 focusChanged = $focusChanged
                 newVisibleWindows = $newVisibleWindows
+                # TEMP and TMP point at this run's private directory.
+                remainingProfiles = @(Get-ChildItem -LiteralPath $temp -Directory -Force -Filter 'giveaway-scout-fanatical-*').Count
             }
             [IO.File]::WriteAllText((Join-Path $output 'diagnostic.json'), ($receipt | ConvertTo-Json -Depth 12), $utf8)
         }

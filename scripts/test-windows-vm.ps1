@@ -295,24 +295,43 @@ if ($DisplayPreferencesOnly -and -not (Test-Path -LiteralPath (Join-Path $runDir
 if ($LogLevelsOnly -and -not (Test-Path -LiteralPath (Join-Path $runDirectory 'reports\native\log-levels\result.json') -PathType Leaf)) {
     throw 'The guest reported success without the log level measurements.'
 }
+function Confirm-FanaticalProbe($Receipt, $RunId, $ProbeHash) {
+    if ($Receipt.runId -cne $RunId -or $Receipt.probeSha256 -ine $ProbeHash -or
+        $Receipt.discovery.Count -ne 2 -or $Receipt.samples -lt 2) {
+        throw 'Incomplete or mismatched Fanatical evidence.'
+    }
+    if ($Receipt.focusChanged -ne $false -or $Receipt.newVisibleWindows -ne 0 -or $Receipt.remainingProfiles -ne 0) {
+        throw 'The Fanatical probe changed the foreground, opened a window or left a browser profile.'
+    }
+    if ($Receipt.httpsStatus -ne 200) { throw 'Fanatical HTTPS preflight failed.' }
+    foreach ($pass in $Receipt.discovery) {
+        if ($pass.PSObject.Properties['Err'] -or $pass.Ok -isnot [array]) {
+            throw 'A Fanatical catalogue check failed. See diagnostic.json and reports/stderr.log.'
+        }
+    }
+    if ($Receipt.discovery[0].Ok.Count -eq 0 -and $Receipt.discovery[1].Ok.Count -eq 0) {
+        if ($Receipt.foundInBoth -ne $false -or $Receipt.directSlug -or $Receipt.directLookup) {
+            throw 'The empty Fanatical catalogue conflicts with the direct lookup.'
+        }
+        return 'Both catalogue passes confirmed no active giveaways. Live positive discovery was not tested.'
+    }
+    if ($Receipt.foundInBoth -ne $true -or $Receipt.directSlug -cnotmatch '^[a-z0-9][a-z0-9-]{0,255}$' -or
+        -not $Receipt.directLookup -or $Receipt.directLookup -eq 'sold_out' -or
+        [DateTimeOffset]$Receipt.directLookup -le [DateTimeOffset]::UtcNow) {
+        throw 'No matching active Fanatical giveaway was confirmed by both passes and a direct lookup.'
+    }
+    $url = "https://www.fanatical.com/en/game/$($Receipt.directSlug)"
+    foreach ($pass in $Receipt.discovery) {
+        $confirmed = @($pass.Ok | Where-Object {
+            $_.url -ceq $url -and $_.source -ceq 'fanatical' -and $_.store -ceq 'steam' -and
+            $_.kind -ceq 'giveaway' -and $_.details -ceq $Receipt.directLookup
+        })
+        if ($confirmed.Count -ne 1) { throw 'The Fanatical product page or deadline does not match the direct lookup.' }
+    }
+    return "Both catalogue passes matched the active giveaway at $url and the deadline on its product page."
+}
 if ($Suite -eq 'FanaticalProbe') {
     $receipt = Get-Content -LiteralPath (Join-Path $runDirectory $proof) -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($receipt.runId -cne $runId -or $receipt.probeSha256 -ine $probeHash -or
-        $receipt.discovery.Count -ne 2 -or $receipt.samples -lt 2) {
-        throw "Incomplete or mismatched Fanatical evidence. Inspect $runDirectory."
-    }
-    if ($receipt.focusChanged -or $receipt.newVisibleWindows -gt 0) {
-        throw "The guest foreground or visible windows changed during the probe. Inspect $runDirectory."
-    }
-    Write-Host "Fanatical guest HTTPS status: $($receipt.httpsStatus). Discovered in both passes: $($receipt.foundInBoth). Direct lookup: $($receipt.directLookup)"
-    if ($receipt.directLookup -eq 'sold_out') {
-        throw "The known offer has ended. Active-offer discovery is inconclusive. Inspect $runDirectory."
-    }
-    if (-not $receipt.directLookup -or [DateTimeOffset]$receipt.directLookup -le [DateTimeOffset]::UtcNow) {
-        throw "The probe could not confirm the known Fanatical offer or its end. Inspect $runDirectory."
-    }
-    if (-not $receipt.foundInBoth) {
-        throw "The two discovery passes did not independently verify the same active offer. Inspect $runDirectory."
-    }
+    Write-Host (Confirm-FanaticalProbe $receipt $runId $probeHash)
 }
 Write-Host "PASS: $Suite in $vmName. Results: $runDirectory"

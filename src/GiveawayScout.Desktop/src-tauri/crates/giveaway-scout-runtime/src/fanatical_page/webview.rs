@@ -17,7 +17,7 @@ use webview2_com::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_ABORT, E_FAIL, HWND, RECT, WAIT_FAILED},
+        Foundation::{E_ABORT, E_FAIL, ERROR_CANCELLED, ERROR_TIMEOUT, HWND, RECT, WAIT_FAILED},
         System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
         UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, MWMO_INPUTAVAILABLE,
@@ -32,18 +32,71 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 static BROWSER: Semaphore = Semaphore::const_new(1);
 
-pub(super) async fn read(url: String, script: String) -> Option<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadError {
+    QueueTimeout,
+    Deadline,
+    Cancelled,
+    Browser,
+    Unavailable,
+    InvalidResult,
+}
+
+impl ReadError {
+    pub(super) fn is_transient(self) -> bool {
+        matches!(self, Self::QueueTimeout | Self::Deadline | Self::Browser)
+    }
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::QueueTimeout => "browser-queue-timeout",
+            Self::Deadline => "deadline",
+            Self::Cancelled => "caller-cancelled",
+            Self::Browser => "browser-error",
+            Self::Unavailable => "browser-unavailable",
+            Self::InvalidResult => "unexpected-result",
+        })
+    }
+}
+
+type PageResult = std::result::Result<String, ReadError>;
+
+// Reserve cleanup time before joining the queue. Never let a queued product
+// start a fresh 15-second attempt after the enclosing scan has expired.
+pub(super) async fn read(
+    url: String,
+    script: String,
+    deadline: tokio::time::Instant,
+) -> PageResult {
     let (page, timeout) = if url.ends_with("/all-games") {
         ("catalogue", Duration::from_secs(22))
     } else {
         ("product", TIMEOUT)
     };
-    let Ok(Ok(permit)) = tokio::time::timeout(TIMEOUT, BROWSER.acquire()).await else {
-        log::debug!("Fanatical page unavailable: page={page} stage=browser-queue");
-        return None;
+    let queued = Instant::now();
+    let Some(until) = deadline
+        .into_std()
+        .checked_sub(CLOSE_TIMEOUT)
+        .filter(|t| *t > queued)
+    else {
+        return Err(ReadError::Deadline);
+    };
+    let queue_limit = until.min(queued + TIMEOUT);
+    let Ok(Ok(permit)) = tokio::time::timeout_at(queue_limit.into(), BROWSER.acquire()).await
+    else {
+        log::debug!(
+            "Fanatical page={page} stage=browser-queue queue_ms={}",
+            queued.elapsed().as_millis()
+        );
+        return Err(ReadError::QueueTimeout);
     };
     let started = Instant::now();
-    let deadline = started + timeout;
+    if started >= until {
+        return Err(ReadError::Deadline);
+    }
+    let deadline = until.min(started + timeout);
     let (tx, rx) = oneshot::channel();
     std::thread::Builder::new()
         .name("fanatical-webview".into())
@@ -51,25 +104,75 @@ pub(super) async fn read(url: String, script: String) -> Option<String> {
             // Keep the permit until the worker has closed the browser even if
             // the caller cancels an in-flight check or clears its profile.
             let _permit = permit;
-            // E_ABORT covers several unrelated failures. Identify the operation
-            // without logging the requested URL, profile path or page contents.
             let mut stage = "preflight";
-            let result = run(&url, &script, deadline, &tx, &mut stage);
-            if let Err(error) = &result {
+            let budget = Budget { deadline, tx: &tx };
+            log::debug!(
+                "Fanatical page={page} queue_ms={} budget_ms={}",
+                started.duration_since(queued).as_millis(),
+                deadline.duration_since(started).as_millis()
+            );
+            let result = run(&url, &script, budget, &mut stage).map_err(|error| {
+                let reason = match error.code() {
+                    WAIT_EXPIRED => ReadError::Deadline,
+                    CALL_CANCELLED => ReadError::Cancelled,
+                    _ if stage == "validate-result" => ReadError::InvalidResult,
+                    _ if matches!(
+                        stage,
+                        "profile-isolation" | "verify-profile-folder" | "configure-view"
+                    ) =>
+                    {
+                        ReadError::Unavailable
+                    }
+                    _ => ReadError::Browser,
+                };
                 log::debug!(
-                    "Fanatical page unavailable: {} page={page} stage={stage} elapsed_ms={}",
+                    "Fanatical page={page} stage={stage} reason={reason} code={} elapsed_ms={}",
                     error.code(),
                     started.elapsed().as_millis()
                 );
-            }
-            let _ = tx.send(result.ok());
+                reason
+            });
+            let _ = tx.send(result);
         })
-        .inspect_err(|_| log::debug!("Fanatical page unavailable: page={page} stage=worker-start"))
-        .ok()?;
+        .map_err(|_| ReadError::Unavailable)?;
     tokio::time::timeout_at((deadline + CLOSE_TIMEOUT).into(), rx)
         .await
-        .ok()?
-        .ok()?
+        .map_err(|_| ReadError::Deadline)?
+        .map_err(|_| ReadError::Browser)?
+}
+
+// Internal HRESULTs distinguish time spent waiting from a real COM E_ABORT.
+const WAIT_EXPIRED: windows::core::HRESULT = windows::core::HRESULT::from_win32(ERROR_TIMEOUT.0);
+const CALL_CANCELLED: windows::core::HRESULT =
+    windows::core::HRESULT::from_win32(ERROR_CANCELLED.0);
+
+#[derive(Clone, Copy)]
+struct Budget<'a> {
+    deadline: Instant,
+    tx: &'a oneshot::Sender<PageResult>,
+}
+
+impl Budget<'_> {
+    fn check(&self) -> Result<()> {
+        if self.tx.is_closed() {
+            Err(CALL_CANCELLED.into())
+        } else if Instant::now() >= self.deadline {
+            Err(WAIT_EXPIRED.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn receive<T>(self, rx: Receiver<T>) -> Result<T> {
+        loop {
+            self.check()?;
+            match rx.try_recv() {
+                Ok(value) => return Ok(value),
+                Err(TryRecvError::Disconnected) => return Err(E_FAIL.into()),
+                Err(TryRecvError::Empty) => pump(self.deadline)?,
+            }
+        }
+    }
 }
 
 struct Apartment;
@@ -88,16 +191,9 @@ impl Drop for HiddenParent {
     }
 }
 
-fn run(
-    url: &str,
-    script: &str,
-    deadline: Instant,
-    tx: &oneshot::Sender<Option<String>>,
-    stage: &mut &'static str,
-) -> Result<String> {
-    if tx.is_closed() || Instant::now() >= deadline {
-        return Err(E_ABORT.into());
-    }
+fn run(url: &str, script: &str, budget: Budget<'_>, stage: &mut &'static str) -> Result<String> {
+    budget.check()?;
+    let started = Instant::now();
     *stage = "profile-isolation";
     if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some() {
         return Err(E_ABORT.into());
@@ -127,7 +223,8 @@ fn run(
             None,
         )?);
         *stage = "environment";
-        let env = environment(folder.path(), deadline, stage)?;
+        let env = environment(folder.path(), budget, stage)?;
+        budget.check()?;
         *stage = "controller";
         let (exited, exit) = mpsc::channel();
         let mut token = 0;
@@ -150,19 +247,29 @@ fn run(
                 Ok(())
             })),
         )?;
-        let controller = receive(controller, deadline)??;
-        let result = inspect(&controller, url, script, deadline, tx, stage);
+        let controller = budget.receive(controller)??;
+        log::debug!(
+            "Fanatical stage=controller-ready setup_ms={}",
+            started.elapsed().as_millis()
+        );
+        let result = inspect(&controller, url, script, budget, stage);
         let _ = controller.Close();
         drop(controller);
         // Wait for WebView2 to release its files before TempDir is dropped.
-        let _ = receive(exit, Instant::now() + CLOSE_TIMEOUT);
+        let close_deadline = Instant::now() + CLOSE_TIMEOUT;
+        while matches!(exit.try_recv(), Err(TryRecvError::Empty)) && Instant::now() < close_deadline
+        {
+            if pump(close_deadline).is_err() {
+                break;
+            }
+        }
         result
     }
 }
 
 fn environment(
     folder: &Path,
-    deadline: Instant,
+    budget: Budget<'_>,
     stage: &mut &'static str,
 ) -> Result<ICoreWebView2Environment10> {
     let (ready, rx) = mpsc::channel();
@@ -185,7 +292,7 @@ fn environment(
                 Ok(())
             })),
         )?;
-        let env: ICoreWebView2Environment10 = receive(rx, deadline)??.cast()?;
+        let env: ICoreWebView2Environment10 = budget.receive(rx)??.cast()?;
         // System policies can override the requested folder. Reject such a
         // profile before creating a controller or loading the remote page.
         *stage = "verify-profile-folder";
@@ -301,8 +408,7 @@ fn inspect(
     controller: &ICoreWebView2Controller,
     url: &str,
     script: &str,
-    deadline: Instant,
-    tx: &oneshot::Sender<Option<String>>,
+    budget: Budget<'_>,
     stage: &mut &'static str,
 ) -> Result<String> {
     // SAFETY: the controller is alive on its STA, with no pending callbacks
@@ -319,20 +425,39 @@ fn inspect(
         let view = controller.CoreWebView2()?;
         restrict(&view, url)?;
         *stage = "navigation";
+        let navigation = Instant::now();
+        budget.check()?;
         view.Navigate(&HSTRING::from(url))?;
         let script = HSTRING::from(script);
         *stage = "await-page";
-        while Instant::now() < deadline && !tx.is_closed() {
-            let next_read = deadline.min(Instant::now() + Duration::from_millis(250));
+        let mut last_pending = "";
+        let mut attempts = 0;
+        let mut script_time = Duration::ZERO;
+        loop {
+            let next_read = budget
+                .deadline
+                .min(Instant::now() + Duration::from_millis(250));
             while Instant::now() < next_read {
+                budget.check()?;
                 pump(next_read)?;
             }
+            // In particular, do not report the last poll as a failed
+            // ExecuteScript when the page never supplied the required data.
+            budget.check()?;
             let mut source = PWSTR::null();
             view.Source(&mut source)?;
             if !same_page(&take_pwstr(source), url) {
                 *stage = "await-page";
                 continue;
             }
+            let started = Instant::now();
+            if attempts == 0 {
+                log::debug!(
+                    "Fanatical stage=page-arrived navigation_ms={}",
+                    navigation.elapsed().as_millis()
+                );
+            }
+            budget.check()?;
             *stage = "execute-script";
             let (done, rx) = mpsc::channel();
             view.ExecuteScript(
@@ -342,34 +467,65 @@ fn inspect(
                     Ok(())
                 })),
             )?;
-            let result = receive(rx, deadline)??;
-            if result != "null" && !result.is_empty() {
-                *stage = "validate-result";
-                let mut source = PWSTR::null();
-                view.Source(&mut source)?;
-                if same_page(&take_pwstr(source), url) && result.len() <= 65536 {
-                    return Ok(result);
-                }
-                break;
+            let result = budget.receive(rx)??;
+            attempts += 1;
+            script_time += started.elapsed();
+            *stage = "validate-result";
+            let mut source = PWSTR::null();
+            view.Source(&mut source)?;
+            if !same_page(&take_pwstr(source), url) || result.len() > 65536 {
+                return Err(E_ABORT.into());
             }
-            *stage = "await-content";
+            if let Some(reason) = pending_reason(&result) {
+                *stage = "await-content";
+                if last_pending != reason {
+                    log::debug!(
+                        "Fanatical stage=await-content pending={reason} attempts={attempts} elapsed_ms={} script_ms={}",
+                        navigation.elapsed().as_millis(),
+                        script_time.as_millis()
+                    );
+                    last_pending = reason;
+                }
+                continue;
+            }
+            log::debug!(
+                "Fanatical stage=ready attempts={attempts} elapsed_ms={} script_ms={}",
+                navigation.elapsed().as_millis(),
+                script_time.as_millis()
+            );
+            return Ok(result);
         }
-        if tx.is_closed() {
-            *stage = "caller-cancelled";
-        }
-        Err(E_ABORT.into())
     }
 }
 
-fn receive<T>(rx: Receiver<T>, deadline: Instant) -> Result<T> {
-    loop {
-        match rx.try_recv() {
-            Ok(value) => return Ok(value),
-            Err(TryRecvError::Disconnected) => return Err(E_FAIL.into()),
-            Err(TryRecvError::Empty) if Instant::now() >= deadline => return Err(E_ABORT.into()),
-            Err(TryRecvError::Empty) => pump(deadline)?,
-        }
+// Treat the page as untrusted. Only fixed diagnostic labels may enter logs.
+fn pending_reason(raw: &str) -> Option<&'static str> {
+    if raw.is_empty() || raw == "null" {
+        return Some("no-result");
     }
+    #[derive(serde::Deserialize)]
+    struct Pending<'a> {
+        pending: &'a str,
+    }
+    let pending = serde_json::from_str::<Pending<'_>>(raw).ok()?.pending;
+    Some(
+        [
+            "document",
+            "sort",
+            "grid",
+            "price",
+            "title",
+            "platform",
+            "purchase",
+            "giveaway",
+            "stable",
+            "price-link",
+            "product-path",
+        ]
+        .into_iter()
+        .find(|&label| label == pending)
+        .unwrap_or("unknown"),
+    )
 }
 
 fn pump(deadline: Instant) -> Result<()> {
@@ -399,6 +555,39 @@ fn pump(deadline: Instant) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_wait_labels_are_logged() {
+        assert_eq!(
+            pending_reason(r#"{"pending":"purchase"}"#),
+            Some("purchase")
+        );
+        assert_eq!(
+            pending_reason(r#"{"pending":"https://example.com/secret"}"#),
+            Some("unknown")
+        );
+        assert_eq!(pending_reason("null"), Some("no-result"));
+        assert_eq!(pending_reason(r#"{"unrelated":true}"#), None);
+        assert_eq!(
+            pending_reason(r#"{"status":"loaded","games":12,"free":[]}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn cancellation_and_expiry_stop_polling_before_the_next_script() {
+        let (tx, rx) = oneshot::channel();
+        let budget = Budget {
+            deadline: Instant::now(),
+            tx: &tx,
+        };
+        assert_eq!(budget.check().unwrap_err().code(), WAIT_EXPIRED);
+        drop(rx);
+        assert_eq!(budget.check().unwrap_err().code(), CALL_CANCELLED);
+        assert!(!ReadError::Cancelled.is_transient());
+        assert!(!ReadError::InvalidResult.is_transient());
+        assert!(ReadError::Deadline.is_transient());
+    }
 
     #[test]
     fn only_the_requested_product_can_supply_the_deadline() {
