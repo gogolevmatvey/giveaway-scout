@@ -22,7 +22,7 @@ Giveaway Scout tracks game giveaways and raffles. The desktop app provides syste
 - Givee Club
 - Games for Farm
 - Zeros
-- Fanatical (Windows only)
+- Fanatical
 - Epic Games Store
 
 ## Features

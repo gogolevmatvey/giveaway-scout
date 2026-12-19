@@ -22,7 +22,7 @@ Giveaway Scout отслеживает раздачи игр и розыгрыш�
 - Givee Club
 - Games for Farm
 - Zeros
-- Fanatical (только в Windows)
+- Fanatical
 - Epic Games Store
 
 ## Возможности
