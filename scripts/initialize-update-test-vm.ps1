@@ -10,10 +10,11 @@ param(
     [ValidatePattern('^[a-f0-9]{64}$')][string]$ExpectedManifestSha256,
     [ValidatePattern('^[a-f0-9]{64}$')][string]$ExpectedVerificationSha256,
     [string]$PublicKey,
+    [string]$LegacyPublicKey,
     [string]$ReleaseVerifier,
     [ValidatePattern('^[a-f0-9]{64}$')][string]$ExpectedVerifierSha256,
     [string]$NodePath,
-    [ValidateSet('normal', 'manifest-503', 'package-503', 'manifest-oversize', 'package-oversize', 'invalid-signature', 'truncated-package')]
+    [ValidateSet('normal', 'manifest-503', 'package-503', 'manifest-oversize', 'package-oversize', 'invalid-signature', 'truncated-package', 'missing-signature', 'legacy-in-v2')]
     [string]$Mode = 'normal',
     [switch]$ExecuteInTestVm,
     [switch]$Cleanup
@@ -176,12 +177,13 @@ if ($StateDirectory.StartsWith($InputDirectory.TrimEnd('\') + '\', [StringCompar
     $StateDirectory -ieq $InputDirectory) { throw 'Private state must be outside the read-only release input.' }
 if (Test-Path -LiteralPath $StateDirectory) { throw 'Use a new private state directory for each fixture run.' }
 $nodeVersion = & $NodePath -p 'process.versions.node'
-if ($LASTEXITCODE -ne 0 -or $nodeVersion -cne '26.15.0') { throw 'Use the checked Node.js 26.15.0 LTS runtime.' }
+if ($LASTEXITCODE -ne 0 -or $nodeVersion -cne '26.15.1') { throw 'Use the checked Node.js 26.15.1 LTS runtime.' }
 $server = Join-Path $PSScriptRoot 'update-fixture-server.mjs'
 $arguments = @($server, '--input-directory', $InputDirectory, '--expected-version', $ExpectedVersion,
     '--expected-manifest-sha256', $ExpectedManifestSha256, '--expected-verification-sha256', $ExpectedVerificationSha256,
     '--public-key', $PublicKey, '--release-verifier', $ReleaseVerifier, '--expected-verifier-sha256', $ExpectedVerifierSha256,
     '--mode', $Mode)
+if ($LegacyPublicKey) { $arguments += @('--legacy-public-key', $LegacyPublicKey) }
 & $NodePath @arguments --inspect-only
 if ($LASTEXITCODE -ne 0) { throw 'Frozen input preflight failed.' }
 if (-not $ExecuteInTestVm) {

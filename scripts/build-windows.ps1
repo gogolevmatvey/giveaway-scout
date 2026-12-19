@@ -174,8 +174,8 @@ if ($UpdaterConfig) {
     Invoke-CheckedProcess -FilePath $node -ProcessArguments @(
         (Join-Path $PSScriptRoot "prepare-github-updates.mjs"), "--verify", $UpdaterConfig
     ) -WorkingDirectory $desktopDirectory
-    if (-not $CheckOnly -and -not $DeferUpdaterSigning -and -not $env:TAURI_SIGNING_PRIVATE_KEY) {
-        throw "A signed release requires TAURI_SIGNING_PRIVATE_KEY. Do not put the private key in the repository."
+    if (-not $CheckOnly -and -not $DeferUpdaterSigning) {
+        throw "SLH-DSA packages require -DeferUpdaterSigning. Use build-signed-release.ps1 to sign the final installer."
     }
 }
 

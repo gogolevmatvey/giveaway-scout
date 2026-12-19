@@ -5,19 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createHash, generateKeyPairSync } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createConfig, verifyConfig, publicKey, endpoint } from './prepare-github-updates.mjs';
 
 // Disposable public test key. No production key is read or generated.
-const rawPublic = generateKeyPairSync('ed25519').publicKey.export({format: 'jwk'}).x;
-const bytes = Buffer.concat([Buffer.from('Ed'), Buffer.alloc(8, 1), Buffer.from(rawPublic, 'base64url')]);
+const bytes = Buffer.concat([Buffer.from('SL'), randomBytes(40)]);
 const key = Buffer.from(`untrusted comment: minisign public key\n${bytes.toString('base64')}\n`).toString('base64');
 const script = fileURLToPath(new URL('./prepare-github-updates.mjs', import.meta.url));
 
 test('Windows overlay uses only agreed GitHub Releases, HTTPS and signed versions', () => {
   const config = createConfig(key);
-  assert.equal(endpoint, 'https://github.com/gogolevmatvey/giveaway-scout/releases/latest/download/latest.json');
-  assert.deepEqual(config.bundle, {targets: ['nsis'], createUpdaterArtifacts: true});
+  assert.equal(endpoint, 'https://github.com/gogolevmatvey/giveaway-scout/releases/latest/download/latest-v2.json');
+  assert.deepEqual(config.bundle, {targets: ['nsis'], createUpdaterArtifacts: false});
   assert.equal(verifyConfig(config), createHash('sha256').update(key).digest('hex'));
   assert.equal(publicKey(` ${key}\r\n`), key);
 });
@@ -38,7 +37,10 @@ test('channel changes and weakened or extra configuration are refused', () => {
     c => c.plugins.updater.requireSignedVersion = false,
     c => c.plugins.updater.allowDowngrades = true,
     c => c.plugins.updater.dangerousInsecureTransportProtocol = true,
-    c => c.bundle.createUpdaterArtifacts = false,
+    c => c.bundle.createUpdaterArtifacts = true,
+    c => c.plugins.updater.endpoints = [endpoint.replace('latest-v2.json', 'latest.json')],
+    c => c.plugins.updater.pubkey = Buffer.from(Buffer.from(key, 'base64').toString()
+      .replace(bytes.toString('base64'), Buffer.concat([Buffer.from('Ed'), bytes.subarray(2)]).toString('base64'))).toString('base64'),
     c => c.bundle.targets = ['nsis','appimage'],
     c => c.identifier = 'another.profile',
     c => c.build = {beforeBuildCommand: 'unexpected-command'},

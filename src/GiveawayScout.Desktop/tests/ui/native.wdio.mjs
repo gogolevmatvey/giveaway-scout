@@ -10,6 +10,7 @@ import { createProfile, launchApp, readEvents, setScenario, waitUntil, preserveP
 import { historyViewport, settledHistoryViewport, scrollHistory, walkHistory, historyAnchor } from './history-ui.mjs';
 
 const report = process.env.GIVEAWAY_SCOUT_UI_REPORT;
+const defaultCheckSources = ['freeSteamKeys','giveeClub','gamesForFarm','zeros','gamerPower','steamDb','fanatical'];
 const dotnet = process.env.GIVEAWAY_SCOUT_DOTNET ?? path.join(process.env.ProgramFiles,'dotnet/dotnet.exe');
 if(!report) throw new Error('Run pnpm test:ui:native, not the test file directly');
 let root;
@@ -561,11 +562,10 @@ test('native Zeros failure has a stable reason and switches between English and 
   assert.equal(await browser.$('[data-source="giveeClub"] .source-row div > span').getText(),'Steam · Epic Games · GOG');
   assert.equal(await browser.$('[data-source="gamesForFarm"] .source-row div > span').getText(),'Steam');
   const original=await browser.getWindowRect();
-  const details=browser.$('[data-source="zeros"] .source-details');
-  const message=details.$('.setting-error');
-  for(const [language,expected] of [
-    ['en','Zeros rejected the connection. Try again later.'],
-    ['ru','Zeros отклонил подключение. Повторите проверку позже.'],
+  const detailsSelector='[data-source="zeros"] .source-details';
+  for(const [language,caption,expected] of [
+    ['en','Details','Zeros rejected the connection. Try again later.'],
+    ['ru','Подробности','Zeros отклонил подключение. Повторите проверку позже.'],
   ]) {
     if(language==='ru') {
       await browser.$('.header-button').click();
@@ -574,13 +574,19 @@ test('native Zeros failure has a stable reason and switches between English and 
       await saveSettings(browser);
     }
     await waitUntil(()=>browser.execute(expected=>document.documentElement.lang===expected,language),'Zeros failure language '+language);
+    const details=browser.$(detailsSelector);
+    const summary=browser.$(detailsSelector+' > summary');
+    const message=browser.$(detailsSelector+' > p.setting-error');
     await details.waitForExist();
+    await summary.waitForDisplayed();
+    assert.equal(await summary.getProperty('textContent'),caption);
     if(await details.getAttribute('open')===null) {
-      await details.$('summary').scrollIntoView({block:'nearest'});
-      await details.$('summary').click();
+      await summary.scrollIntoView({block:'nearest'});
+      await summary.click();
     }
-    assert.equal(await message.getText(),expected);
-    assert.equal(await details.$$('.setting-error').length,1);
+    await message.waitForDisplayed();
+    assert.equal(await message.getProperty('textContent'),expected);
+    assert.equal(await browser.$$(detailsSelector+' .setting-error').length,1);
     assert.equal(await browser.$('[data-source="zeros"] .source-diagnostic').isExisting(),false);
     assert.equal(await browser.execute(text=>document.body.textContent.includes(text),failure.message),false);
     for(const [width,height] of [[960,600],[1100,740]]) {
@@ -1220,7 +1226,7 @@ test('FreeSteamKeys uses the API parser, persists its toggle, reports failures a
   }
 },{timeout:150_000});
 
-test('GamerPower starts disabled and displays provider attribution at 960 px',async()=>{
+test('GamerPower starts enabled and displays provider attribution at 960 px',async()=>{
   const gamerPowerRoot=await createProfile();
   const gamerPowerReport=path.join(report,'gamerpower-source');
   await fs.mkdir(gamerPowerReport);
@@ -1252,7 +1258,7 @@ test('GamerPower starts disabled and displays provider attribution at 960 px',as
     const chromeWidth=rect.width-inner.width;
     const chromeHeight=rect.height-inner.height;
 
-    await invoke('update_settings',{settings:{...before,freeSteamKeysEnabled:false,giveeClubEnabled:false,gamesForFarmEnabled:false,zerosEnabled:false,steamDbEnabled:false}});
+    await invoke('update_settings',{settings:{...before,freeSteamKeysEnabled:false,giveeClubEnabled:false,gamesForFarmEnabled:false,zerosEnabled:false,steamDbEnabled:false,fanaticalEnabled:false}});
     await checkGamerPower();
     assert.equal((await state()).counts.notificationHistory,0);
     await setScenario(gamerPowerRoot,'gamerPowerGiveaways');
@@ -1356,7 +1362,7 @@ test('Epic Games Store and SteamDB load verified offers',async()=>{
     assert.equal(before.epicGamesCountry,null);
     assert.equal(before.steamDbEnabled,true);
     await invoke('update_settings',{settings:{...before,freeSteamKeysEnabled:false,giveeClubEnabled:false,gamesForFarmEnabled:false,
-      zerosEnabled:false,gamerPowerEnabled:false,steamDbEnabled:false}});
+      zerosEnabled:false,gamerPowerEnabled:false,steamDbEnabled:false,fanaticalEnabled:false}});
 
     await click('[data-source="epicGamesStore"] .source-row');
     await waitUntil(()=>browser.execute(()=>document.activeElement?.id==='epic-games-country'),'required country receives focus from Epic toggle');
@@ -1784,7 +1790,7 @@ test('a slow source does not delay fast history, manual checks coalesce and clea
     await waitUntil(async()=>{const snapshot=await state();return !snapshot.monitor.isChecking&&snapshot.monitor.lastSuccessfulCheckUtc;},'independent baseline');
     await setScenario(monitorRoot,'slowGivee');
     const started=await invoke('check_now');
-    assert.deepEqual(started.startedSources,['freeSteamKeys','giveeClub','gamesForFarm','zeros','gamerPower','steamDb']);
+    assert.deepEqual(started.startedSources,defaultCheckSources);
     const second=await invoke('check_now');
     assert.ok(second.alreadyRunningSources.includes('giveeClub'));
     await waitUntil(async()=>(await state()).counts.notificationHistory===2,'fast FreeSteamKeys history while Givee waits',3_000);
@@ -2320,7 +2326,7 @@ test('real window focus and main-thread database polling cannot deadlock on sour
     for(let round=0;round<3;round++) {
       const token=await armAttentionRace(raceRoot);
       const started=await invoke('check_now');
-      assert.deepEqual(started.startedSources,['freeSteamKeys','giveeClub','gamesForFarm','zeros','gamerPower','steamDb']);
+      assert.deepEqual(started.startedSources,defaultCheckSources);
       // Wait through the profile file, not WebDriver: the historic failure
       // blocks the UI thread. The in-process 20s watchdog exits only this owned
       // test child, leaving no stuck WebView or background process on failure.

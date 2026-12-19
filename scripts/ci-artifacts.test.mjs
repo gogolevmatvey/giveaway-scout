@@ -51,7 +51,7 @@ test('CI and the HTTPS update fixture use the project tool versions',()=>{
   assert.equal(fixture.match(/\$nodeVersion -cne '([^']+)'/)?.[1],pinnedNodeVersion);
 });
 test('app/tool versions must be pinned and consistent',()=>{
-  const pkg={version:'0.1.0',packageManager:'pnpm@12.29.0'};
+  const pkg={version:'0.1.0',packageManager:'pnpm@12.30.1'};
   const cargo='version = "0.1.0"\nrust-version = "1.99.1"\n'; const toolchain='channel = "1.100.1"\n';
   assert.equal(requireVersions(pkg,{version:'0.1.0'},cargo,toolchain).rust,'1.100.1');
   assert.throws(()=>requireVersions(pkg,{version:'0.2.0'},cargo,toolchain));

@@ -42,7 +42,7 @@ The app automatically sends usage statistics to estimate the number of active us
 
 ## Development on Windows
 
-You need Node.js 26.15.0 LTS, pnpm 12.29.0, Rust 1.100.1, Visual Studio Build Tools with C++ and the Windows SDK, and Microsoft Edge WebView2 Runtime. The Rust toolchain is pinned in `rust-toolchain.toml`. The Cargo manifests specify Rust 1.99.1 as the minimum version.
+You need Node.js 26.15.1 LTS, pnpm 12.30.1, Rust 1.100.1, Visual Studio Build Tools with C++ and the Windows SDK, and Microsoft Edge WebView2 Runtime. The Rust toolchain is pinned in `rust-toolchain.toml`. The Cargo manifests specify Rust 1.99.1 as the minimum version.
 
 From the repository root, run these commands.
 

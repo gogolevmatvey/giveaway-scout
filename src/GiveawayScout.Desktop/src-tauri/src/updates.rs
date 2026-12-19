@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use giveaway_scout_updater::{MANIFEST_URL, parse_public_key, validate_signature_encoding};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, utils::config::BundleType};
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -238,22 +238,30 @@ fn secure_url(url: &url::Url) -> bool {
 fn validate_config(value: &serde_json::Value) -> Result<(), String> {
     let config: tauri_plugin_updater::Config = serde_json::from_value(value.clone())
         .map_err(|_| "invalid updater configuration".to_owned())?;
-    if config.endpoints.is_empty()
-        || config.endpoints.iter().any(|url| !secure_url(url))
+    if config.endpoints.len() != 1
+        || config.endpoints[0].as_str() != MANIFEST_URL
         || config.dangerous_insecure_transport_protocol
         || config.dangerous_accept_invalid_certs
         || config.dangerous_accept_invalid_hostnames
         || config.allow_downgrades
         || !config.require_signed_version
     {
-        return Err("updater requires HTTPS, signed versions and no unsafe overrides".to_owned());
+        return Err(
+            "updater requires the v2 channel, signed versions and no unsafe overrides".to_owned(),
+        );
     }
-    let decoded = STANDARD
-        .decode(&config.pubkey)
-        .map_err(|_| "invalid update public key".to_owned())?;
-    let key = std::str::from_utf8(&decoded).map_err(|_| "invalid update public key".to_owned())?;
-    minisign_verify::PublicKey::decode(key).map_err(|_| "invalid update public key".to_owned())?;
-    Ok(())
+    parse_public_key(&config.pubkey).map(|_| ())
+}
+
+fn update_target() -> Result<&'static str, String> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Ok("windows-x86_64"),
+        ("windows", "aarch64") => Ok("windows-aarch64"),
+        ("linux", "x86_64") => Ok("linux-x86_64"),
+        ("linux", "aarch64") => Ok("linux-aarch64"),
+        ("macos", "aarch64") => Ok("darwin-aarch64"),
+        _ => Err("unsupported update target".to_owned()),
+    }
 }
 
 fn distribution_mode(
@@ -499,7 +507,10 @@ async fn check_updates(
         model.snapshot.last_error = None;
     });
     let result = async {
+        // Bind Tauri's package selection to the same OS and architecture
+        // that are authenticated in the SLH-DSA trusted comment.
         app.updater_builder()
+            .target(update_target()?)
             .timeout(Duration::from_secs(20))
             .configure_client(client_policy)
             .build()
@@ -510,10 +521,11 @@ async fn check_updates(
     }
     .await;
     let result = result.and_then(|update| {
-        if let Some(update) = &update
-            && (!secure_url(&update.download_url) || update.signature.trim().is_empty())
-        {
-            return Err("unsafe update download or missing signature".to_owned());
+        if let Some(update) = &update {
+            if !secure_url(&update.download_url) {
+                return Err("unsafe update download".to_owned());
+            }
+            validate_signature_encoding(&update.signature)?;
         }
         Ok(update)
     });
@@ -726,7 +738,7 @@ fn require_consent(
     Ok(())
 }
 
-async fn download(update: &Update, service: &Service) -> Result<Vec<u8>, String> {
+async fn download(update: &Update, service: &Service, public_key: &str) -> Result<Vec<u8>, String> {
     let mut response = client_policy(reqwest::Client::builder())
         .timeout(Duration::from_secs(120))
         .build()
@@ -753,6 +765,14 @@ async fn download(update: &Update, service: &Service) -> Result<Vec<u8>, String>
         });
     }
     update.verify(&bytes).map_err(|error| error.to_string())?;
+    giveaway_scout_updater::verify_download(
+        public_key,
+        &update.signature,
+        &bytes,
+        &update.version,
+        &update.download_url,
+        update_target()?,
+    )?;
     Ok(bytes)
 }
 
@@ -789,7 +809,15 @@ pub(crate) async fn install_update(
         model.snapshot.total_bytes = None;
     });
     let result = async {
-        let bytes = download(&update, &service).await?;
+        let public_key = app
+            .config()
+            .plugins
+            .0
+            .get("updater")
+            .and_then(|value| value.get("pubkey"))
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| "missing update public key".to_owned())?;
+        let bytes = download(&update, &service, public_key).await?;
         service.edit(|model| model.snapshot.phase = Phase::Installing);
         let storage = app.state::<crate::StorageState>();
         if !storage
@@ -806,14 +834,6 @@ pub(crate) async fn install_update(
             // Spawn before stopping the runtime: an OS launch error must leave
             // monitoring usable. The setup waits for this exact installed PID;
             // the application's ExitRequested hook drains the shared runtime.
-            let public_key = app
-                .config()
-                .plugins
-                .0
-                .get("updater")
-                .and_then(|value| value.get("pubkey"))
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| "missing update public key".to_owned())?;
             let filename = format!("Giveaway Scout_{}_x64-setup.exe", update.version);
             let package = giveaway_scout_updater::stage_installer(
                 public_key,
@@ -857,6 +877,7 @@ pub(crate) async fn install_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use minisign::{KeyAlgorithm, KeyPair};
 
     #[test]
@@ -1094,15 +1115,30 @@ mod tests {
 
     fn test_public_key() -> String {
         // Test-only, one-time keys remain in memory. Never configure them for a release.
-        let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap();
         STANDARD.encode(keys.pk.to_box().unwrap().into_string())
     }
 
     #[test]
     fn valid_configuration_cannot_enable_insecure_transport_or_downgrades() {
         let key = test_public_key();
-        let config = serde_json::json!({"pubkey":key,"endpoints":["https://example.org/latest.json"],"requireSignedVersion":true});
+        let config = serde_json::json!({"pubkey":key,"endpoints":[MANIFEST_URL],"requireSignedVersion":true});
         validate_config(&config).unwrap();
+        let legacy_url = MANIFEST_URL.replace("latest-v2.json", "latest.json");
+        for endpoints in [
+            serde_json::json!([legacy_url]),
+            serde_json::json!([MANIFEST_URL, legacy_url]),
+        ] {
+            let mut legacy = config.clone();
+            legacy["endpoints"] = endpoints;
+            assert!(validate_config(&legacy).is_err());
+        }
+        let mut legacy = config.clone();
+        let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        legacy["pubkey"] = STANDARD
+            .encode(keys.pk.to_box().unwrap().into_string())
+            .into();
+        assert!(validate_config(&legacy).is_err());
         for field in [
             "dangerousInsecureTransportProtocol",
             "dangerousAcceptInvalidCerts",

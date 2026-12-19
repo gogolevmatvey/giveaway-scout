@@ -1,7 +1,7 @@
 [package]
 name = "giveaway-scout"
 license = "MIT"
-version = "1.4.0"
+version = "1.5.0"
 description = "Cross-platform game giveaway monitor"
 edition = "2024"
 rust-version = "1.99.1"
@@ -11,6 +11,7 @@ members = [
     "crates/giveaway-scout-core",
     "crates/giveaway-scout-notifications",
     "crates/giveaway-scout-release-tools",
+    "crates/giveaway-scout-signer",
     "crates/giveaway-scout-runtime",
     "crates/giveaway-scout-platform",
     "crates/giveaway-scout-updater",
@@ -29,7 +30,7 @@ name = "giveaway_scout_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.8.0", features = [] }
+tauri-build = { version = "2.8.1", features = [] }
 
 [features]
 ui-tests = ["dep:tauri-plugin-wdio-webdriver"]
@@ -42,7 +43,7 @@ giveaway-scout-platform = { path = "crates/giveaway-scout-platform" }
 giveaway-scout-updater = { path = "crates/giveaway-scout-updater" }
 log = "0.4.35"
 fern = "0.7.1"
-tauri = { version = "2.13.0", features = ["tray-icon"] }
+tauri = { version = "2.13.1", features = ["tray-icon"] }
 tauri-plugin-autostart = "2.7.0"
 tauri-plugin-deep-link = "2.6.3"
 tauri-plugin-dialog = "2.9.0"
@@ -77,7 +78,7 @@ notify-rust = "4.19.0"
 
 [dev-dependencies]
 giveaway-scout-release-tools = { path = "crates/giveaway-scout-release-tools" }
-tauri = { version = "2.13.0", features = ["test"] }
+tauri = { version = "2.13.1", features = ["test"] }
 minisign = "0.11.0"
 tempfile = "3.27.0"
 

@@ -1,5 +1,8 @@
 use std::{env, fs, path::PathBuf};
 
+#[path = "src/channel.rs"]
+mod channel;
+
 fn main() {
     println!("cargo:rerun-if-env-changed=GIVEAWAY_SCOUT_RELEASE_CONFIG");
     let declaration = match env::var_os("GIVEAWAY_SCOUT_RELEASE_CONFIG") {
@@ -16,7 +19,7 @@ fn main() {
             let root: serde_json::Value =
                 serde_json::from_slice(&bytes).expect("Invalid release configuration JSON");
             let config = &root["plugins"]["updater"];
-            let endpoint = "https://github.com/gogolevmatvey/giveaway-scout/releases/latest/download/latest.json";
+            let endpoint = channel::MANIFEST_URL;
             assert_eq!(
                 config["endpoints"],
                 serde_json::json!([endpoint]),
@@ -44,6 +47,7 @@ fn main() {
                 .as_str()
                 .filter(|key| !key.is_empty() && key.len() <= 4096)
                 .expect("Missing update public key");
+            channel::parse_public_key(public_key).expect("Invalid release update key");
             format!(
                 "pub const COMPILED_CONFIG: Option<UpdateConfig> = Some(UpdateConfig {{ endpoint: {endpoint:?}, public_key: {public_key:?} }});\n"
             )

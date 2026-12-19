@@ -7,7 +7,7 @@ use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 const PAYLOAD: &[u8] = b"Giveaway Scout updater verification fixture - never an installer";
 
 fn signed_fixture(comment: &str) -> (String, String) {
-    let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+    let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap();
     let key = STANDARD.encode(keys.pk.to_box().unwrap().into_string());
     let signature = minisign::sign(
         Some(&keys.pk),
@@ -50,17 +50,27 @@ fn fixture_update(key: &str, signature: &str) -> Update {
 
 #[test]
 fn real_updater_verifies_signed_bytes_but_rejects_tampering_and_missing_signatures() {
-    let (key, signature) = signed_fixture("timestamp:0\tfile:fixture\tversion:1.2.3");
+    let (key, signature) = signed_fixture(
+        "timestamp:0\tfile:fixture\tversion:1.2.3\ttarget:windows-x86_64\tproduct:giveaway-scout",
+    );
     fixture_update(&key, &signature).verify(PAYLOAD).unwrap();
-    giveaway_scout_release_tools::verify_signature(&key, &signature, PAYLOAD, "1.2.3", "fixture")
-        .unwrap();
+    giveaway_scout_updater::verify_signature(
+        &key,
+        &signature,
+        PAYLOAD,
+        "1.2.3",
+        "fixture",
+        "windows-x86_64",
+    )
+    .unwrap();
     assert!(
-        giveaway_scout_release_tools::verify_signature(
+        giveaway_scout_updater::verify_signature(
             &key,
             &signature,
             b"modified payload",
             "1.2.3",
-            "fixture"
+            "fixture",
+            "windows-x86_64"
         )
         .is_err()
     );
@@ -70,7 +80,8 @@ fn real_updater_verifies_signed_bytes_but_rejects_tampering_and_missing_signatur
             .is_err()
     );
     assert!(fixture_update(&key, "").verify(PAYLOAD).is_err());
-    let (other_key, _) = signed_fixture("version:1.2.3");
+    let other = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap();
+    let other_key = STANDARD.encode(other.pk.to_box().unwrap().into_string());
     assert!(
         fixture_update(&other_key, &signature)
             .verify(PAYLOAD)
@@ -113,7 +124,7 @@ fn windows_only_manifest_is_consumable_without_offering_experimental_platform_up
 fn generated_manifest_for_profile(profile: giveaway_scout_release_tools::ReleaseProfile) {
     use giveaway_scout_release_tools::{Artifact, ReleaseInput, TARGETS, prepare};
     let temporary = tempfile::tempdir().unwrap();
-    let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+    let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap();
     let public_key = STANDARD.encode(keys.pk.to_box().unwrap().into_string());
     let public_path = temporary.path().join("updater.pub");
     std::fs::write(&public_path, &public_key).unwrap();
@@ -124,14 +135,16 @@ fn generated_manifest_for_profile(profile: giveaway_scout_release_tools::Release
             "linux-aarch64" => "fixture-arm64.AppImage",
             "linux-x86_64" => "fixture-amd64.AppImage",
             "windows-aarch64" => "fixture_arm64-setup.exe",
-            _ => "fixture_x64-setup.exe",
+            _ => "Giveaway Scout_1.2.3_x64-setup.exe",
         };
         std::fs::write(temporary.path().join(name), PAYLOAD).unwrap();
         let signature = minisign::sign(
             Some(&keys.pk),
             &keys.sk,
             std::io::Cursor::new(PAYLOAD),
-            Some(&format!("timestamp:0\tfile:{name}\tversion:1.2.3")),
+            Some(&format!(
+                "timestamp:0\tfile:{name}\tversion:1.2.3\ttarget:{target}\tproduct:giveaway-scout"
+            )),
             Some("ephemeral test fixture"),
         )
         .unwrap();
@@ -145,11 +158,13 @@ fn generated_manifest_for_profile(profile: giveaway_scout_release_tools::Release
             target: target.to_owned(),
             path: name.into(),
             signature_path: signature_name.into(),
+            legacy_signature_path: None,
             url: format!("https://example.invalid/never-downloaded/{name}"),
         });
     }
     let input = ReleaseInput {
         release_profile: profile,
+        bridge: None,
         version: "1.2.3".to_owned(),
         previous_version: "1.2.2".to_owned(),
         pub_date: "2020-01-01T00:00:00Z".to_owned(),
@@ -168,7 +183,7 @@ fn generated_manifest_for_profile(profile: giveaway_scout_release_tools::Release
     assert_eq!(report.release_profile, profile);
     assert!(!report.public_release_ready && !report.native_acceptance_verified);
     let raw: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(output.join("latest.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(output.join("latest-v2.json")).unwrap()).unwrap();
     let release: tauri_plugin_updater::RemoteRelease = serde_json::from_value(raw.clone()).unwrap();
     assert_eq!(release.version.to_string(), "1.2.3");
     for target in TARGETS {
@@ -192,5 +207,46 @@ fn generated_manifest_for_profile(profile: giveaway_scout_release_tools::Release
             serde_json::json!(input.notes_by_language)
         );
         update.verify(PAYLOAD).unwrap();
+        assert_eq!(update.target, target);
+        assert!(update.signature.len() > 8192);
+        giveaway_scout_updater::validate_signature_encoding(&update.signature).unwrap();
+        giveaway_scout_updater::verify_download(
+            &public_key,
+            &update.signature,
+            PAYLOAD,
+            &update.version,
+            &update.download_url,
+            target,
+        )
+        .unwrap();
+        let wrong_target = if target == "linux-x86_64" {
+            "linux-aarch64"
+        } else {
+            "linux-x86_64"
+        };
+        assert!(
+            giveaway_scout_updater::verify_download(
+                &public_key,
+                &update.signature,
+                PAYLOAD,
+                &update.version,
+                &update.download_url,
+                wrong_target,
+            )
+            .is_err()
+        );
+        let mut renamed = update.download_url.clone();
+        renamed.set_path("/other-package.AppImage");
+        assert!(
+            giveaway_scout_updater::verify_download(
+                &public_key,
+                &update.signature,
+                PAYLOAD,
+                &update.version,
+                &renamed,
+                target,
+            )
+            .is_err()
+        );
     }
 }

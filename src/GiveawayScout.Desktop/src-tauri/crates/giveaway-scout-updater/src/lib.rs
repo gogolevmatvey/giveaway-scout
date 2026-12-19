@@ -8,12 +8,18 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use minisign_verify::{PublicKey, Signature};
+use minisign_verify::Signature;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+mod channel;
+pub use channel::{MANIFEST_URL, parse_public_key};
+
 pub const MAX_PACKAGE_BYTES: usize = 256 * 1024 * 1024;
+/// Limit on the outer Base64 value used in Tauri's manifest and .sig files.
+pub const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
+const WINDOWS_X64: &str = "windows-x86_64";
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 pub const MAX_NOTES_CHARS: usize = 20_000;
 
@@ -69,13 +75,24 @@ pub fn client_policy(client: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         }))
 }
 
-fn decode(text: &str) -> Result<String, String> {
-    String::from_utf8(
-        STANDARD
-            .decode(text.trim())
-            .map_err(|_| "Invalid base64".to_owned())?,
-    )
-    .map_err(|_| "Invalid UTF-8 in signature/key".to_owned())
+fn decode_signature(encoded: &str) -> Result<Signature, String> {
+    if encoded.len() > MAX_SIGNATURE_BYTES {
+        return Err("Update signature exceeds the size limit".to_owned());
+    }
+    let invalid = || "Invalid signature encoding".to_owned();
+    let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    // SLH-DSA binds the trusted comment directly. Ed25519 needs a fourth
+    // (global signature) line, which is not part of this channel's format.
+    if text.lines().count() != 3 || !text.starts_with("untrusted comment: ") {
+        return Err(invalid());
+    }
+    Signature::decode(text).map_err(|_| invalid())
+}
+
+/// Check shape before offering an update. Authentication requires the package.
+pub fn validate_signature_encoding(encoded: &str) -> Result<(), String> {
+    decode_signature(encoded).map(|_| ())
 }
 
 fn signed_field<'a>(comment: &'a str, prefix: &str) -> Result<&'a str, String> {
@@ -94,29 +111,78 @@ fn signed_field<'a>(comment: &'a str, prefix: &str) -> Result<&'a str, String> {
     Ok(value)
 }
 
-/// Verify the package AND global signature before trusting version/filename.
+fn authenticated_filename(
+    key: &str,
+    signature: &str,
+    bytes: &[u8],
+    version: &str,
+    target: &str,
+) -> Result<String, String> {
+    let key = parse_public_key(key)?;
+    let signature = decode_signature(signature)?;
+    key.verify(bytes, &signature, false)
+        .map_err(|_| "Package or trusted comment signature is invalid".to_owned())?;
+    signed_filename(signature.trusted_comment(), version, target).map(str::to_owned)
+}
+
+fn signed_filename<'a>(comment: &'a str, version: &str, target: &str) -> Result<&'a str, String> {
+    Version::parse(version).map_err(|_| "Invalid announced version".to_owned())?;
+    if signed_field(comment, "version:")? != version {
+        return Err("Signed version does not match announced version".to_owned());
+    }
+    if signed_field(comment, "product:")? != "giveaway-scout" {
+        return Err("Signed product does not match Giveaway Scout".to_owned());
+    }
+    if signed_field(comment, "target:")? != target {
+        return Err("Signed target does not match update target".to_owned());
+    }
+    signed_field(comment, "file:")
+}
+
+/// Authenticate an artifact whose original filename is known locally.
 pub fn verify_signature(
     key: &str,
     signature: &str,
     bytes: &[u8],
     version: &str,
     filename: &str,
+    target: &str,
 ) -> Result<(), String> {
-    let key = PublicKey::decode(&decode(key)?).map_err(|_| "Invalid public key".to_owned())?;
-    let signature = Signature::decode(&decode(signature)?)
-        .map_err(|_| "Invalid signature encoding".to_owned())?;
-    key.verify(bytes, &signature, true)
-        .map_err(|_| "Package or trusted comment signature is invalid".to_owned())?;
-    let signed = Version::parse(
-        signed_field(signature.trusted_comment(), "version:")?.trim_start_matches('v'),
-    )
-    .map_err(|_| "Invalid signed version".to_owned())?;
-    let announced = Version::parse(version).map_err(|_| "Invalid announced version".to_owned())?;
-    if signed != announced {
-        return Err("Signed version does not match announced version".to_owned());
-    }
-    if signed_field(signature.trusted_comment(), "file:")? != filename {
+    if authenticated_filename(key, signature, bytes, version, target)? != filename {
         return Err("Signed filename does not match package filename".to_owned());
+    }
+    Ok(())
+}
+
+fn matches_download_name(url: &Url, filename: &str) -> bool {
+    // GitHub normalizes spaces to dots. Never use that alias as the local
+    // filename when checking the original name in the trusted comment.
+    let base = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back());
+    base.is_some_and(|s| s == filename.replace(' ', "%20") || s == filename.replace(' ', "."))
+}
+
+/// The GUI also installs AppImages, NSIS ARM64 and macOS archives. Tauri
+/// checks the signed version, but only Scout knows the product and target.
+pub fn verify_download(
+    key: &str,
+    signature: &str,
+    bytes: &[u8],
+    version: &str,
+    url: &Url,
+    target: &str,
+) -> Result<(), String> {
+    let name = authenticated_filename(key, signature, bytes, version, target)?;
+    let expected_kind = match target {
+        WINDOWS_X64 => name == format!("Giveaway Scout_{version}_x64-setup.exe"),
+        "windows-aarch64" => name.ends_with("_arm64-setup.exe"),
+        "linux-x86_64" | "linux-aarch64" => name.ends_with(".AppImage"),
+        "darwin-aarch64" => name.ends_with(".app.tar.gz"),
+        _ => false,
+    };
+    if !expected_kind || !secure_url(url) || !matches_download_name(url, &name) {
+        return Err("Signed filename does not match download URL or target".to_owned());
     }
     Ok(())
 }
@@ -134,29 +200,19 @@ pub fn parse_manifest(
         Version::parse(current_version).map_err(|_| "Invalid current version".to_owned())?;
     let available =
         Version::parse(&manifest.version).map_err(|_| "Invalid update version".to_owned())?;
-    if available <= current {
+    if !available.cmp_precedence(&current).is_gt() {
         return Ok(None);
     }
     let target = manifest
         .platforms
-        .get("windows-x86_64")
+        .get(WINDOWS_X64)
         .ok_or_else(|| "Update does not support Windows x64".to_owned())?;
     if !secure_url(&target.url) {
         return Err("Update package requires a safe HTTPS URL".to_owned());
     }
-    if target.signature.len() > 16_384 {
-        return Err("Update signature exceeds the size limit".to_owned());
-    }
+    validate_signature_encoding(&target.signature)?;
     let filename = format!("Giveaway Scout_{}_x64-setup.exe", manifest.version);
-    // GitHub replaces spaces in uploaded asset names with dots. The signature
-    // remains bound to the original local filename, as in release-tools.
-    let encoded_filename = target
-        .url
-        .path_segments()
-        .and_then(|mut segments| segments.next_back())
-        .unwrap_or("");
-    let decoded_filename = filename.replace(' ', "%20");
-    if encoded_filename != decoded_filename && encoded_filename != filename.replace(' ', ".") {
+    if !matches_download_name(&target.url, &filename) {
         return Err("Unexpected Windows update package filename".to_owned());
     }
     Ok(Some(UpdateCandidate {
@@ -198,17 +254,15 @@ pub async fn check(
     config: UpdateConfig,
     current_version: &str,
 ) -> Result<Option<UpdateCandidate>, String> {
-    let endpoint = Url::parse(config.endpoint).map_err(|_| "Invalid update endpoint".to_owned())?;
-    if !secure_url(&endpoint) {
-        return Err("Update endpoint requires HTTPS".to_owned());
+    if config.endpoint != MANIFEST_URL {
+        return Err("Unexpected update endpoint".to_owned());
     }
-    PublicKey::decode(&decode(config.public_key)?)
-        .map_err(|_| "Invalid update public key".to_owned())?;
+    parse_public_key(config.public_key)?;
     let response = client_policy(reqwest::Client::builder())
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|error| error.to_string())?
-        .get(endpoint)
+        .get(config.endpoint)
         .send()
         .await
         .map_err(|error| error.to_string())?
@@ -241,12 +295,13 @@ pub async fn download(
         .error_for_status()
         .map_err(|error| error.to_string())?;
     let bytes = bounded_response(response, MAX_PACKAGE_BYTES).await?;
-    verify_signature(
+    verify_download(
         config.public_key,
         &candidate.signature,
         &bytes,
         &candidate.version,
-        &candidate.filename,
+        &candidate.url,
+        WINDOWS_X64,
     )?;
     Ok(bytes)
 }
@@ -276,7 +331,7 @@ pub fn stage_installer(
     if bytes.len() > MAX_PACKAGE_BYTES {
         return Err("Update package exceeds the size limit".to_owned());
     }
-    verify_signature(public_key, signature, bytes, version, filename)?;
+    verify_signature(public_key, signature, bytes, version, filename, WINDOWS_X64)?;
     let directory = tempfile::Builder::new()
         .prefix("giveaway-scout-update-")
         .tempdir()
@@ -305,7 +360,14 @@ pub fn stage_installer(
         .take(MAX_PACKAGE_BYTES as u64 + 1)
         .read_to_end(&mut staged)
         .map_err(|error| error.to_string())?;
-    verify_signature(public_key, signature, &staged, version, filename)?;
+    verify_signature(
+        public_key,
+        signature,
+        &staged,
+        version,
+        filename,
+        WINDOWS_X64,
+    )?;
     Ok(StagedInstaller {
         directory,
         path,
@@ -353,16 +415,23 @@ impl StagedInstaller {
 mod tests {
     use super::*;
     use minisign::{KeyAlgorithm, KeyPair};
-    use std::io::Cursor;
+    use std::{io::Cursor, sync::LazyLock};
 
-    fn signed(comment: &str) -> (String, String, Vec<u8>) {
-        let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+    const SETUP: &str = "Giveaway Scout_1.2.3_x64-setup.exe";
+    static FIXTURE: LazyLock<(String, String, Vec<u8>)> =
+        LazyLock::new(|| signed(KeyAlgorithm::SlhDsa));
+
+    fn signed(algorithm: KeyAlgorithm) -> (String, String, Vec<u8>) {
+        let keys = KeyPair::generate_unencrypted_keypair(algorithm).unwrap();
         let bytes = b"ephemeral signed fixture, never an executable".to_vec();
+        let comment = format!(
+            "timestamp:0\tfile:{SETUP}\tversion:1.2.3\ttarget:{WINDOWS_X64}\tproduct:giveaway-scout"
+        );
         let signature = minisign::sign(
             Some(&keys.pk),
             &keys.sk,
             Cursor::new(&bytes),
-            Some(comment),
+            Some(&comment),
             None,
         )
         .unwrap();
@@ -375,25 +444,81 @@ mod tests {
 
     #[test]
     fn authenticates_package_and_signed_metadata() {
-        let (key, sig, bytes) = signed("timestamp:0\tfile:setup.exe\tversion:1.2.3");
-        verify_signature(&key, &sig, &bytes, "1.2.3", "setup.exe").unwrap();
-        assert!(verify_signature(&key, &sig, b"changed", "1.2.3", "setup.exe").is_err());
-        assert!(verify_signature(&key, &sig, &bytes, "1.2.4", "setup.exe").is_err());
-        assert!(verify_signature(&key, &sig, &bytes, "1.2.3", "different.exe").is_err());
-        let (wrong, _, _) = signed("file:setup.exe\tversion:1.2.3");
-        assert!(verify_signature(&wrong, &sig, &bytes, "1.2.3", "setup.exe").is_err());
-        for comment in [
+        let (key, sig, bytes) = &*FIXTURE;
+        verify_signature(key, sig, bytes, "1.2.3", SETUP, WINDOWS_X64).unwrap();
+        assert!(verify_signature(key, sig, b"changed", "1.2.3", SETUP, WINDOWS_X64).is_err());
+        assert!(verify_signature(key, sig, bytes, "1.2.4", SETUP, WINDOWS_X64).is_err());
+        assert!(verify_signature(key, sig, bytes, "1.2.3", "different.exe", WINDOWS_X64).is_err());
+        assert!(verify_signature(key, sig, bytes, "1.2.3", SETUP, "windows-aarch64").is_err());
+        let other = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap();
+        let wrong = STANDARD.encode(other.pk.to_box().unwrap().into_string());
+        assert!(verify_signature(&wrong, sig, bytes, "1.2.3", SETUP, WINDOWS_X64).is_err());
+    }
+
+    #[test]
+    fn metadata_requires_one_exact_value_for_each_field() {
+        let fields = [
+            "version:1.2.3",
             "file:setup.exe",
-            "file:setup.exe\tversion:1.2.3\tversion:1.2.3",
-            "file:setup.exe\tfile:setup.exe\tversion:1.2.3",
-        ] {
-            let (key, sig, bytes) = signed(comment);
-            assert!(verify_signature(&key, &sig, &bytes, "1.2.3", "setup.exe").is_err());
+            "product:giveaway-scout",
+            "target:windows-x86_64",
+        ];
+        let correct = fields.join("\t");
+        assert_eq!(
+            signed_filename(&correct, "1.2.3", WINDOWS_X64).unwrap(),
+            "setup.exe"
+        );
+        for field in fields {
+            let missing = correct.replace(field, "");
+            let duplicate = format!("{correct}\t{field}");
+            let empty = correct.replace(field, &format!("{}:", field.split_once(':').unwrap().0));
+            for bad in [missing, duplicate, empty] {
+                assert!(
+                    signed_filename(&bad, "1.2.3", WINDOWS_X64).is_err(),
+                    "{bad}"
+                );
+            }
         }
+        assert!(
+            signed_filename(
+                &correct.replace("giveaway-scout", "other"),
+                "1.2.3",
+                WINDOWS_X64
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn no_legacy_key_or_signature_fallback() {
+        let (key, sig, bytes) = signed(KeyAlgorithm::Ed25519);
+        assert!(parse_public_key(&key).is_err());
+        assert!(validate_signature_encoding(&sig).is_err());
+        assert!(verify_signature(&key, &sig, &bytes, "1.2.3", SETUP, WINDOWS_X64).is_err());
+        assert!(verify_signature(&FIXTURE.0, &sig, &bytes, "1.2.3", SETUP, WINDOWS_X64).is_err());
+        assert!(validate_signature_encoding("").is_err());
+        assert!(validate_signature_encoding(&"A".repeat(MAX_SIGNATURE_BYTES + 1)).is_err());
+        let mut altered = STANDARD.decode(&FIXTURE.1).unwrap();
+        let last = altered
+            .iter()
+            .rposition(|b| b.is_ascii_alphanumeric())
+            .unwrap();
+        altered[last] ^= 1;
+        assert!(
+            verify_signature(
+                &FIXTURE.0,
+                &STANDARD.encode(altered),
+                &bytes,
+                "1.2.3",
+                SETUP,
+                WINDOWS_X64
+            )
+            .is_err()
+        );
     }
 
     fn manifest(version: &str, url: &str) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({"version":version,"platforms":{"windows-x86_64":{"url":url,"signature":"fixture"}}})).unwrap()
+        serde_json::to_vec(&serde_json::json!({"version":version,"platforms":{"windows-x86_64":{"url":url,"signature":FIXTURE.1}}})).unwrap()
     }
 
     #[test]
@@ -440,7 +565,7 @@ mod tests {
             "notes_by_language": { "ru": "Обновление", "en": "Update" },
             "platforms": { "windows-x86_64": {
                 "url": "https://example.invalid/Giveaway.Scout_1.2.3_x64-setup.exe",
-                "signature": "fixture",
+                "signature": FIXTURE.1,
             }}
         });
         let candidate = parse_manifest(&serde_json::to_vec(&response).unwrap(), "1.2.2")
@@ -488,14 +613,20 @@ mod tests {
 
     #[test]
     fn installer_is_verified_and_handoff_is_explicit() {
-        let filename = "Giveaway Scout_1.2.3_x64-setup.exe";
-        let (key, sig, bytes) = signed(&format!("timestamp:0\tfile:{filename}\tversion:1.2.3"));
-        let staged = stage_installer(&key, &sig, "1.2.3", filename, &bytes).unwrap();
-        assert_eq!(std::fs::read(&staged.path).unwrap(), bytes);
+        let (key, sig, bytes) = &*FIXTURE;
+        let staged = stage_installer(key, sig, "1.2.3", SETUP, bytes).unwrap();
+        assert_eq!(&std::fs::read(&staged.path).unwrap(), bytes);
+        #[cfg(windows)]
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&staged.path)
+                .is_err()
+        );
         let directory = staged.directory.path().to_path_buf();
         drop(staged);
         assert!(!directory.exists());
-        assert!(stage_installer(&key, &sig, "1.2.3", filename, b"changed").is_err());
+        assert!(stage_installer(key, sig, "1.2.3", SETUP, b"changed").is_err());
         assert_eq!(
             installer_arguments(42, false),
             ["/P", "/UPDATE", "/WAITPID=42"]

@@ -18,8 +18,8 @@ concurrency:
   group: desktop-candidate-${{ github.ref }}
   cancel-in-progress: false
 env:
-  NODE_VERSION: 26.15.0
-  PNPM_VERSION: 12.29.0
+  NODE_VERSION: 26.15.1
+  PNPM_VERSION: 12.30.1
   RUST_VERSION: 1.100.1
   CARGO_BUILD_JOBS: 2
 
@@ -32,7 +32,7 @@ jobs:
       matrix:
         # Default: only the platform the owner can currently test. Explicit
         # opt-in preserves build checks for experimental ports, not acceptance.
-        include: ${{ fromJSON(inputs.include_experimental && '[{"id":"windows-x86_64","runner":"windows-2025","target":"x86_64-pc-windows-msvc","arch":"x64","bundles":"nsis"},{"id":"windows-aarch64","runner":"windows-11-arm","target":"aarch64-pc-windows-msvc","arch":"arm64","bundles":"nsis"},{"id":"darwin-aarch64","runner":"macos-14","target":"aarch64-apple-darwin","arch":"arm64","bundles":"app,dmg"}]' || '[{"id":"windows-x86_64","runner":"windows-2025","target":"x86_64-pc-windows-msvc","arch":"x64","bundles":"nsis"}]') }}
+        include: ${{ fromJSON(inputs.include_experimental && '[{"id":"windows-x86_64","runner":"windows-2025","target":"x86_64-pc-windows-msvc","arch":"x64","bundles":"nsis"},{"id":"windows-aarch64","runner":"windows-11-arm","target":"aarch64-pc-windows-msvc","arch":"arm64","bundles":"nsis"},{"id":"darwin-aarch64","runner":"macos-26","target":"aarch64-apple-darwin","arch":"arm64","bundles":"app,dmg"}]' || '[{"id":"windows-x86_64","runner":"windows-2025","target":"x86_64-pc-windows-msvc","arch":"x64","bundles":"nsis"}]') }}
     runs-on: ${{ matrix.runner }}
     env:
       RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
@@ -109,15 +109,15 @@ jobs:
       matrix:
         include:
           - id: linux-x86_64
-            runner: ubuntu-24.04
+            runner: ubuntu-26.04
             target: x86_64-unknown-linux-gnu
           - id: linux-aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     # Official multi-arch Rust image; native CPU, Debian 12/GLIBC 2.36.
     container:
-      image: rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+      image: rust:1.100.1-bookworm@sha256:06c6f058ead65e977c85a8efe6896e543d0785db44c185831733b58ec74084cd
     env:
       RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/src/GiveawayScout.Desktop/src-tauri/target-ci/${{ matrix.id }}

@@ -1,9 +1,10 @@
 //! Real one-time Minisign keys; payloads are text fixtures, never installers.
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf, process::Command, sync::OnceLock};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use giveaway_scout_release_tools::{
-    Artifact, ReleaseInput, ReleaseProfile, TARGETS, prepare, verify_signature,
+    Artifact, Bridge, BridgeArchive, ReleaseInput, ReleaseProfile, TARGETS, prepare,
+    prepare_with_legacy_key, verify_signature,
 };
 use minisign::{KeyAlgorithm, KeyPair};
 use sha2::{Digest, Sha256};
@@ -17,7 +18,7 @@ fn expected_sha256(bytes: &[u8]) -> String {
 
 struct Fixture {
     directory: tempfile::TempDir,
-    keys: KeyPair,
+    keys: &'static KeyPair,
     input: ReleaseInput,
     input_path: PathBuf,
     public_path: PathBuf,
@@ -27,7 +28,12 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        // SLH-DSA signing is expensive in debug mode. Reuse the immutable
+        // per-process fixtures, while every test has a private copy on disk.
+        static KEYS: OnceLock<KeyPair> = OnceLock::new();
+        static SIGNATURES: OnceLock<Vec<String>> = OnceLock::new();
+        let keys = KEYS
+            .get_or_init(|| KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap());
         let public_path = directory.path().join("updater.pub");
         fs::write(
             &public_path,
@@ -54,6 +60,7 @@ impl Fixture {
                 target: target.to_owned(),
                 path: name.into(),
                 signature_path: format!("{name}.sig").into(),
+                legacy_signature_path: None,
                 url: url.to_string(),
             });
         }
@@ -72,32 +79,77 @@ impl Fixture {
                 notes: "Plain text: <img src=x onerror=alert(1)>".to_owned(),
                 notes_by_language: Default::default(),
                 pub_date: "2020-01-01T00:00:00Z".to_owned(),
+                bridge: None,
                 artifacts,
             },
         };
-        for index in 0..fixture.input.artifacts.len() {
-            let name = fixture.input.artifacts[index].path.to_str().unwrap();
-            fixture.resign(index, &format!("timestamp:0\tfile:{name}\tversion:1.2.3"));
+        let signatures = SIGNATURES.get_or_init(|| {
+            fixture
+                .input
+                .artifacts
+                .iter()
+                .enumerate()
+                .map(|(index, artifact)| {
+                    let name = artifact.path.to_str().unwrap();
+                    fixture.signature(index, &format!("timestamp:0\tfile:{name}\tversion:1.2.3"))
+                })
+                .collect()
+        });
+        for (artifact, signature) in fixture.input.artifacts.iter().zip(signatures) {
+            fs::write(
+                fixture.directory.path().join(&artifact.signature_path),
+                signature,
+            )
+            .unwrap();
         }
         fixture
     }
 
-    fn resign(&self, index: usize, comment: &str) {
+    fn signature(&self, index: usize, comment: &str) -> String {
         let artifact = &self.input.artifacts[index];
         let bytes = fs::read(self.directory.path().join(&artifact.path)).unwrap();
+        let comment = format!(
+            "{comment}\ttarget:{}\tproduct:giveaway-scout",
+            artifact.target
+        );
         let signature = minisign::sign(
             Some(&self.keys.pk),
             &self.keys.sk,
             std::io::Cursor::new(bytes),
-            Some(comment),
+            Some(&comment),
             Some("ephemeral test signature"),
         )
         .unwrap();
+        STANDARD.encode(signature.into_string())
+    }
+
+    fn resign(&self, index: usize, comment: &str) {
+        let path = self
+            .directory
+            .path()
+            .join(&self.input.artifacts[index].signature_path);
+        fs::write(path, self.signature(index, comment)).unwrap();
+    }
+
+    fn windows(version: &str) -> Self {
+        let mut f = Self::new();
+        f.input.release_profile = ReleaseProfile::WindowsX64;
+        f.input.version = version.into();
+        f.input.artifacts.retain(|a| a.target == "windows-x86_64");
+        let name = format!("Giveaway Scout_{version}_x64-setup.exe");
+        let a = &mut f.input.artifacts[0];
+        a.path = name.clone().into();
+        a.url = format!(
+            "https://github.com/gogolevmatvey/giveaway-scout/releases/download/v{version}/{}",
+            name.replace(' ', ".")
+        );
         fs::write(
-            self.directory.path().join(&artifact.signature_path),
-            STANDARD.encode(signature.into_string()),
+            f.directory.path().join(&name),
+            format!("test fixture for {version}"),
         )
         .unwrap();
+        f.resign(0, &format!("timestamp:0\tfile:{name}\tversion:{version}"));
+        f
     }
 
     fn save(&self) {
@@ -124,6 +176,156 @@ impl Fixture {
 }
 
 #[test]
+fn transition_issues_two_manifests_then_carries_only_the_original_legacy_bytes_until_expiry() {
+    let mut first = Fixture::windows("1.5.0");
+    first.fails("legacySignaturePath");
+    first.input.artifacts[0].legacy_signature_path = Some("old.sig".into());
+    first.fails("--legacy-public-key");
+    let keys = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+    let key_path = first.directory.path().join("old.pub");
+    fs::write(
+        &key_path,
+        STANDARD.encode(keys.pk.to_box().unwrap().into_string()),
+    )
+    .unwrap();
+    let prepare_dual = |f: &Fixture| {
+        f.save();
+        prepare_with_legacy_key(&f.input_path, &f.public_path, &f.output, Some(&key_path))
+    };
+    let sign_old = |payload: &[u8], version: &str| {
+        let comment =
+            format!("timestamp:0\tfile:Giveaway Scout_1.5.0_x64-setup.exe\tversion:{version}");
+        let sig = minisign::sign(
+            Some(&keys.pk),
+            &keys.sk,
+            payload,
+            Some(&comment),
+            Some("ephemeral"),
+        )
+        .unwrap();
+        fs::write(
+            first.directory.path().join("old.sig"),
+            STANDARD.encode(sig.into_string()),
+        )
+        .unwrap();
+    };
+    let payload = fs::read(first.directory.path().join(&first.input.artifacts[0].path)).unwrap();
+    sign_old(b"another package", "1.5.0");
+    assert!(
+        prepare_dual(&first)
+            .unwrap_err()
+            .contains("signature is invalid")
+    );
+    sign_old(&payload, "1.5.1");
+    assert!(
+        prepare_dual(&first)
+            .unwrap_err()
+            .contains("signed filename")
+    );
+    sign_old(&payload, "1.5.0");
+    let issued = prepare_dual(&first).unwrap();
+    assert_eq!(issued.schema_version, 2);
+    let ed = issued.legacy.unwrap();
+    let old = fs::read(first.output.join("latest.json")).unwrap();
+    let current = fs::read(first.output.join("latest-v2.json")).unwrap();
+    assert_eq!(ed.manifest_sha256, expected_sha256(&old));
+    assert_eq!(issued.manifest_sha256, expected_sha256(&current));
+    assert_ne!(old, current);
+    assert_eq!(ed.package_sha256, issued.files[0].sha256);
+    assert_eq!(
+        fs::read(first.output.join(&ed.package_path)).unwrap(),
+        payload
+    );
+    for (bytes, suffix) in [(&current, ".slh-dsa.sig"), (&old, ".sig")] {
+        let manifest: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let sig_path = first.output.join(format!("{}{suffix}", ed.package_path));
+        assert_eq!(
+            manifest["platforms"]["windows-x86_64"]["signature"],
+            fs::read_to_string(sig_path).unwrap()
+        );
+    }
+
+    let mut next = Fixture::windows("1.5.1");
+    next.input.previous_version = "1.5.0".into();
+    next.input.pub_date = "2020-02-29T11:59:59Z".into();
+    next.fails("bridge.publishedAt");
+    next.input.bridge = Some(Bridge {
+        published_at: "2020-01-31T12:00:00Z".into(),
+        archive: None,
+    });
+    next.fails("bridge.archive");
+    let manifest = next.directory.path().join("archive.json");
+    let setup = next.directory.path().join("archive.exe");
+    fs::write(&setup, &payload).unwrap();
+    fs::write(&manifest, b"changed").unwrap();
+    next.input.bridge.as_mut().unwrap().archive = Some(BridgeArchive {
+        manifest_path: "archive.json".into(),
+        manifest_sha256: ed.manifest_sha256,
+        package_path: "archive.exe".into(),
+    });
+    next.fails("--legacy-public-key");
+    assert!(prepare_dual(&next).unwrap_err().contains("SHA-256"));
+    let altered = String::from_utf8(old.clone())
+        .unwrap()
+        .replace("/v1.5.0/", "/v1.5.1/");
+    fs::write(&manifest, &altered).unwrap();
+    next.input
+        .bridge
+        .as_mut()
+        .unwrap()
+        .archive
+        .as_mut()
+        .unwrap()
+        .manifest_sha256 = expected_sha256(altered.as_bytes());
+    assert!(prepare_dual(&next).unwrap_err().contains("fixed v1.5.0"));
+    let mut frozen = old;
+    frozen.push(b'\n');
+    fs::write(&manifest, &frozen).unwrap();
+    next.input
+        .bridge
+        .as_mut()
+        .unwrap()
+        .archive
+        .as_mut()
+        .unwrap()
+        .manifest_sha256 = expected_sha256(&frozen);
+    fs::write(&setup, b"altered archived package").unwrap();
+    assert!(
+        prepare_dual(&next)
+            .unwrap_err()
+            .contains("signature is invalid")
+    );
+    fs::write(&setup, &payload).unwrap();
+    let carried = prepare_dual(&next).unwrap().legacy.unwrap();
+    assert_eq!(fs::read(next.output.join("latest.json")).unwrap(), frozen);
+    assert!(carried.package_path.starts_with("legacy/"));
+    assert_eq!(
+        fs::read(next.output.join(carried.package_path)).unwrap(),
+        payload
+    );
+    assert!(
+        !next
+            .output
+            .join("packages")
+            .join(ed.download_filename)
+            .exists()
+    );
+
+    next.input.pub_date = "2020-02-29T12:00:00Z".into();
+    next.output = next.directory.path().join("expired");
+    assert!(
+        prepare_dual(&next)
+            .unwrap_err()
+            .contains("after the transition")
+    );
+    next.input.bridge.as_mut().unwrap().archive = None;
+    assert!(next.prepare().unwrap().legacy.is_none());
+    assert!(next.output.join("latest-v2.json").is_file());
+    assert!(!next.output.join("latest.json").exists());
+    assert!(!next.output.join("legacy").exists());
+}
+
+#[test]
 fn stages_localized_notes_with_the_legacy_fallback() {
     let mut fixture = Fixture::new();
     fixture.input.notes_by_language = [
@@ -133,7 +335,7 @@ fn stages_localized_notes_with_the_legacy_fallback() {
     .into();
     fixture.prepare().unwrap();
     let latest: serde_json::Value =
-        serde_json::from_slice(&fs::read(fixture.output.join("latest.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(fixture.output.join("latest-v2.json")).unwrap()).unwrap();
     assert_eq!(latest["notes"], fixture.input.notes);
     assert_eq!(
         latest["notes_by_language"],
@@ -178,7 +380,7 @@ fn verifies_all_five_signatures_and_copies_the_exact_bytes_without_claiming_rele
     );
     assert_eq!(report.files.len(), 5);
     let latest: serde_json::Value =
-        serde_json::from_slice(&fs::read(fixture.output.join("latest.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(fixture.output.join("latest-v2.json")).unwrap()).unwrap();
     assert_eq!(latest["version"], "1.2.3");
     assert_eq!(latest["notes"], fixture.input.notes);
     assert!(latest.get("notes_by_language").is_none());
@@ -192,13 +394,14 @@ fn verifies_all_five_signatures_and_copies_the_exact_bytes_without_claiming_rele
         assert_eq!(file.sha256, expected_sha256(&bytes));
         assert!(!file.package_format_verified && !file.payload_architecture_verified);
         verify_signature(
-            &fs::read_to_string(&fixture.public_path).unwrap(),
+            key_text.trim(),
             latest["platforms"][&file.target]["signature"]
                 .as_str()
                 .unwrap(),
             &bytes,
             "1.2.3",
             &file.filename,
+            &file.target,
         )
         .unwrap();
     }
@@ -222,7 +425,7 @@ fn rejects_changed_package_bytes() {
 #[test]
 fn rejects_another_public_key() {
     let fixture = Fixture::new();
-    let other = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+    let other = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap();
     fs::write(
         &fixture.public_path,
         STANDARD.encode(other.pk.to_box().unwrap().into_string()),
@@ -233,7 +436,7 @@ fn rejects_another_public_key() {
 
 #[test]
 fn rejects_missing_and_oversized_signature_files() {
-    for bytes in [Vec::new(), vec![b'x'; 8193]] {
+    for bytes in [Vec::new(), vec![b'x'; 16385]] {
         let fixture = Fixture::new();
         fs::write(
             fixture
@@ -264,7 +467,7 @@ fn rejects_unversioned_mismatched_duplicate_and_wrong_filename_comments() {
 }
 
 #[test]
-fn verifies_the_global_signature_before_reading_trusted_metadata() {
+fn verifies_the_signature_before_reading_trusted_metadata() {
     let fixture = Fixture::new();
     let path = fixture
         .directory
@@ -307,7 +510,7 @@ fn windows_profile_prepares_only_windows_x64_without_requiring_experimental_pack
     assert_eq!(report.files[0].target, "windows-x86_64");
     assert!(!report.public_release_ready && !report.native_acceptance_verified);
     let latest: serde_json::Value =
-        serde_json::from_slice(&fs::read(fixture.output.join("latest.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(fixture.output.join("latest-v2.json")).unwrap()).unwrap();
     assert_eq!(latest["platforms"].as_object().unwrap().len(), 1);
     assert!(latest["platforms"]["windows-x86_64"].is_object());
     assert_eq!(
@@ -421,14 +624,32 @@ fn github_normalizes_only_hosted_names_while_signed_names_and_bytes_stay_verifie
         fixture
             .output
             .join("packages")
-            .join(format!("{hosted}.sig")),
+            .join(format!("{hosted}.slh-dsa.sig")),
     )
     .unwrap();
     let key = fs::read_to_string(&fixture.public_path).unwrap();
-    verify_signature(&key, &signature, &bytes, "1.2.3", &original).unwrap();
-    assert!(verify_signature(&key, &signature, &bytes, "1.2.3", &hosted).is_err());
+    verify_signature(
+        key.trim(),
+        &signature,
+        &bytes,
+        "1.2.3",
+        &original,
+        "windows-x86_64",
+    )
+    .unwrap();
+    assert!(
+        verify_signature(
+            key.trim(),
+            &signature,
+            &bytes,
+            "1.2.3",
+            &hosted,
+            "windows-x86_64"
+        )
+        .is_err()
+    );
     let latest: serde_json::Value =
-        serde_json::from_slice(&fs::read(fixture.output.join("latest.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(fixture.output.join("latest-v2.json")).unwrap()).unwrap();
     assert_eq!(latest["platforms"]["windows-x86_64"]["url"], url);
 }
 
@@ -502,12 +723,15 @@ fn never_overwrites_existing_output() {
 fn output_is_repeatable_with_the_same_inputs_even_in_a_different_input_order() {
     let mut fixture = Fixture::new();
     fixture.prepare().unwrap();
-    let first = fs::read(fixture.output.join("latest.json")).unwrap();
+    let first = fs::read(fixture.output.join("latest-v2.json")).unwrap();
     let first_report = fs::read(fixture.output.join("verification.json")).unwrap();
     fixture.output = fixture.directory.path().join("second-output");
     fixture.input.artifacts.reverse();
     fixture.prepare().unwrap();
-    assert_eq!(first, fs::read(fixture.output.join("latest.json")).unwrap());
+    assert_eq!(
+        first,
+        fs::read(fixture.output.join("latest-v2.json")).unwrap()
+    );
     assert_eq!(
         first_report,
         fs::read(fixture.output.join("verification.json")).unwrap()
@@ -551,7 +775,7 @@ fn actual_cli_prepares_only_a_local_snapshot_and_rejects_unknown_arguments() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("NOT established"));
-    assert!(fixture.output.join("latest.json").is_file());
+    assert!(fixture.output.join("latest-v2.json").is_file());
     assert!(
         !Command::new(env!("CARGO_BIN_EXE_giveaway-scout-release"))
             .args(["prepare", "--publish", "now"])

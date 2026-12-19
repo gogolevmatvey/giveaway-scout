@@ -18,6 +18,8 @@ url = { version = "2.5.9", features = ["serde"] }
 tempfile = "3.27.0"
 
 [build-dependencies]
+base64 = "0.23.1"
+minisign-verify = "0.3.2"
 serde_json = "1.0.157"
 
 [dev-dependencies]

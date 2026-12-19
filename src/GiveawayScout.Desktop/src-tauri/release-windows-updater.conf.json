@@ -3,14 +3,14 @@
     "targets": [
       "nsis"
     ],
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": false
   },
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://github.com/gogolevmatvey/giveaway-scout/releases/latest/download/latest.json"
+        "https://github.com/gogolevmatvey/giveaway-scout/releases/latest/download/latest-v2.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE2N0Y4NDAwRTYyODZDM0QKUldROWJDam1BSVIvcGtJU3Ntcks2bnRTd2JFbjhVUjcwSnNSbi9wcWtINEFBQWNpNjBZWXBoNWkK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduMiBwdWJsaWMga2V5OiBDRThBNTQ5RjI4OTY4MTg0ClUweUVnWllvbjFTS3pweXo1b3ZacldSK3o0dU5LRStkY3p2dXhUL28rVVBuU3RWaTZjaVRlU3hTCg==",
       "requireSignedVersion": true,
       "allowDowngrades": false,
       "windows": {

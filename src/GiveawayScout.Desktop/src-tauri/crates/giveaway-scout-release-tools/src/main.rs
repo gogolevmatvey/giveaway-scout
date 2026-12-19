@@ -5,7 +5,7 @@ fn main() {
     let first = args.next();
     if first.as_deref() == Some(std::ffi::OsStr::new("--help")) {
         println!(
-            "giveaway-scout-release prepare --input release.json --public-key updater.pub --output NEW_DIRECTORY\nOffline verification/staging only. No private key, network, installation or publication."
+            "giveaway-scout-release prepare --input release.json --public-key updater-slh-dsa.pub --output NEW_DIRECTORY [--legacy-public-key updater.pub]\nThe separate Ed25519 public key is required only for 1.5.0 and its one-month transition.\nOffline verification/staging only. No private key, network, installation or publication."
         );
         return;
     }
@@ -13,12 +13,13 @@ fn main() {
         if first != Some(OsString::from("prepare")) {
             return Err("Expected prepare command".to_owned());
         }
-        let mut paths: [Option<PathBuf>; 3] = [None, None, None];
+        let mut paths: [Option<PathBuf>; 4] = [None, None, None, None];
         while let Some(flag) = args.next() {
             let index = match flag.to_str() {
                 Some("--input") => 0,
                 Some("--public-key") => 1,
                 Some("--output") => 2,
+                Some("--legacy-public-key") => 3,
                 _ => return Err("Unknown argument".to_owned()),
             };
             if paths[index].is_some() {
@@ -26,10 +27,15 @@ fn main() {
             }
             paths[index] = Some(PathBuf::from(args.next().ok_or("Missing argument value")?));
         }
-        let [Some(input), Some(public_key), Some(output)] = paths else {
-            return Err("All three paths are required".to_owned());
+        let [Some(input), Some(public_key), Some(output), legacy] = paths else {
+            return Err("Input, public key and output paths are required".to_owned());
         };
-        giveaway_scout_release_tools::prepare(&input, &public_key, &output)?;
+        giveaway_scout_release_tools::prepare_with_legacy_key(
+            &input,
+            &public_key,
+            &output,
+            legacy.as_deref(),
+        )?;
         println!(
             "Updater signatures verified; local snapshot prepared. Public release readiness is NOT established. Nothing was published or installed."
         );

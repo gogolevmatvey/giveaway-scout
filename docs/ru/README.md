@@ -42,7 +42,7 @@ giveaway-scout-cli watch
 
 ## Разработка в Windows
 
-Требуются Node.js 26.15.0 LTS, pnpm 12.29.0, Rust 1.100.1, Visual Studio Build Tools с C++ и Windows SDK, а также Microsoft Edge WebView2 Runtime. Версия компилятора закреплена в `rust-toolchain.toml`. Минимальная версия Rust в Cargo-манифестах — 1.99.1.
+Требуются Node.js 26.15.1 LTS, pnpm 12.30.1, Rust 1.100.1, Visual Studio Build Tools с C++ и Windows SDK, а также Microsoft Edge WebView2 Runtime. Версия компилятора закреплена в `rust-toolchain.toml`. Минимальная версия Rust в Cargo-манифестах — 1.99.1.
 
 Из корня проекта:
 
