@@ -230,6 +230,7 @@ fn parse_offer(offer: &Offer, now: OffsetDateTime) -> Result<Vec<GiveawayItem>, 
 
         items.push(GiveawayItem {
             source: GiveawaySource::EpicGamesStore,
+            mobile_platforms: Default::default(),
             source_id: format!("{namespace}:{offer_id}:{}", start.unix_timestamp()),
             title,
             url: format!("https://store.epicgames.com/p/{slug}"),

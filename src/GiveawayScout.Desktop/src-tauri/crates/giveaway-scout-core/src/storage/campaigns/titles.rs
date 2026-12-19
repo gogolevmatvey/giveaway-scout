@@ -3,7 +3,24 @@ use rusqlite::{Transaction, params};
 use crate::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource, StorageError};
 
 pub(super) fn display_title(item: &GiveawayItem) -> &str {
-    notification_title(item.source, item.kind, item.store, &item.title)
+    let title = notification_title(item.source, item.kind, item.store, &item.title);
+    if item.source == GiveawaySource::GamerPower
+        && item.mobile_platforms.is_mobile()
+        && title == item.title
+    {
+        return strip_giveaway_suffix(
+            title,
+            &[
+                " (Android) Giveaway",
+                " (iOS) Giveaway",
+                " (Android, iOS) Giveaway",
+                " (iOS, Android) Giveaway",
+                " Giveaway",
+            ],
+        )
+        .unwrap_or(title);
+    }
+    title
 }
 
 pub(super) fn notification_title(
@@ -22,30 +39,34 @@ pub(super) fn notification_title(
 }
 
 fn gamer_power_title(store: GameStore, title: &str) -> &str {
-    if store == GameStore::Steam
-        && let Some(name) = strip_words(title, &["Steam", "Key", "Giveaway"])
-        && !name.is_empty()
-    {
+    if let Some(name) = crate::sources::mobile_title(title) {
         return name;
     }
     let suffixes: &[&str] = match store {
         GameStore::EpicGames => &[" (Epic Games) Giveaway", " (Epic Games Store) Giveaway"],
         GameStore::Gog => &[" (GOG) Giveaway"],
-        GameStore::Steam => &[" (Steam) Giveaway"],
+        GameStore::Steam => {
+            return strip_words(title, &["Steam", "Key", "Giveaway"])
+                .or_else(|| strip_words(title, &["(Steam)", "Key", "Giveaway"]))
+                .or_else(|| strip_words(title, &["(Steam)", "Giveaway"]))
+                .filter(|name| !name.is_empty())
+                .unwrap_or(title);
+        }
         GameStore::Unknown => return title,
     };
+    strip_giveaway_suffix(title, suffixes).unwrap_or(title)
+}
+
+fn strip_giveaway_suffix<'a>(title: &'a str, suffixes: &[&str]) -> Option<&'a str> {
     let trimmed = title.trim_end();
-    suffixes
-        .iter()
-        .find_map(|suffix| {
-            let split = trimmed.len().checked_sub(suffix.len())?;
-            if !trimmed.get(split..)?.eq_ignore_ascii_case(suffix) {
-                return None;
-            }
-            let name = trimmed[..split].trim_end();
-            (!name.trim().is_empty()).then_some(name)
-        })
-        .unwrap_or(title)
+    suffixes.iter().find_map(|suffix| {
+        let split = trimmed.len().checked_sub(suffix.len())?;
+        if !trimmed.get(split..)?.eq_ignore_ascii_case(suffix) {
+            return None;
+        }
+        let name = trimmed[..split].trim_end();
+        (!name.trim().is_empty()).then_some(name)
+    })
 }
 
 fn givee_club_title(kind: GiveawayKind, store: GameStore, title: &str) -> &str {
@@ -100,7 +121,7 @@ fn migrate_source_titles(
              JOIN campaign_members m ON m.campaign_id=c.id AND m.title=c.title
                  AND m.kind=c.kind AND m.store=c.store
              WHERE m.source=?1 AND c.origin_source IS NOT 'epicGamesStore'
-                 AND c.origin_source IS NOT 'steamDb'",
+                 AND c.origin_source IS NOT 'steamDb' AND c.origin_source IS NOT 'fanatical'",
         )?;
         statement
             .query_map([source.storage_name()], |row| {

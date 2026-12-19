@@ -1,5 +1,5 @@
-//! A Fanatical product may be given away more than once. Only a verified
-//! store deadline identifies an offer. Titles can delay delivery, never merge it.
+//! Only a verified store deadline identifies a specific Fanatical offer.
+//! The separate pair fallback never assigns a deadline to a product.
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -176,6 +176,7 @@ pub(in crate::storage) fn reconcile(
          LEFT JOIN steam_campaign_observations o ON o.tracking_key=m.tracking_key
          LEFT JOIN redirect_cache r ON r.original_url=m.url
          WHERE m.tracking_key=?1 AND m.store='steam' AND m.kind='giveaway'
+          AND m.mobile_platforms='none'
           AND m.source IN ('freeSteamKeys','gamerPower') AND c.origin_source IS NOT 'steamDb'
           AND (julianday(o.observed_at_utc)>=julianday(?2,'-20 minutes') OR EXISTS(
            SELECT 1 FROM fanatical_waits w JOIN notification_history h ON h.id=w.notification_id
@@ -211,8 +212,8 @@ pub(in crate::storage) fn reconcile(
         if let Some((_, true)) = page {
             tx.execute(
                 "UPDATE campaigns SET origin_name='Fanatical',origin_source=NULL,url=?1,
-                expires_at_utc=COALESCE(expires_at_utc,?2) WHERE id=?3",
-                params![target, now, id],
+                expires_at_utc=COALESCE(expires_at_utc,strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?2",
+                params![target, id],
             )?;
             synchronize(tx, &id)?;
             return Ok(Decision::Ended);
@@ -283,12 +284,16 @@ pub(in crate::storage) fn reconcile(
         "SELECT m.tracking_key,m.url,r.resolved_url,c.title,c.expires_at_utc FROM campaign_members m
          JOIN campaigns c ON c.id=m.campaign_id
          LEFT JOIN steam_campaign_observations o ON o.tracking_key=m.tracking_key
+         LEFT JOIN tracked_giveaways t ON t.tracking_key=m.tracking_key
          LEFT JOIN redirect_cache r ON r.original_url=m.url
          WHERE m.source IN ('freeSteamKeys','gamerPower','fanatical') AND m.source<>?1 AND m.store='steam'
+           AND m.mobile_platforms='none'
            AND m.kind='giveaway' AND c.id<>?2 AND c.anchor_history_id IS NOT NULL
            AND (c.expires_at_utc IS NULL OR julianday(c.expires_at_utc)>julianday(?3))
-           AND (julianday(o.observed_at_utc)>=julianday(?3,'-1 hour') OR c.identity LIKE 'fanatical:%')")?;
-    let mut rows = statement.query(params![source, id, now])?;
+           AND (julianday(o.observed_at_utc)>=julianday(?3,'-1 hour') OR c.identity LIKE 'fanatical:%'
+                OR julianday(t.first_seen_utc)>=julianday(?3,'-1 hour'))
+         ORDER BY c.title=?4 COLLATE NOCASE DESC, julianday(t.first_seen_utc) DESC")?;
+    let mut rows = statement.query(params![source, id, now, title])?;
     while let Some(row) = rows.next()? {
         let other_url: String = row.get(1)?;
         let other_resolved: Option<String> = row.get(2)?;
@@ -363,16 +368,20 @@ pub(super) fn store_page(
         params![slug, now, expiry, sold_out],
     )?;
     if sold_out {
+        // Use the delivery query's clock for an immediate stop. SQLite can
+        // round a Rust timestamp up past its own millisecond value of 'now'.
         tx.execute(
-            "UPDATE campaigns SET expires_at_utc=?2 WHERE url=?1 AND origin_name='Fanatical'
-              AND (expires_at_utc IS NULL OR julianday(expires_at_utc)>julianday(?2))",
-            params![canonical(slug), now],
+            "UPDATE campaigns SET expires_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+              WHERE url=?1 AND origin_name='Fanatical'
+              AND (expires_at_utc IS NULL OR julianday(expires_at_utc)>julianday('now'))",
+            [canonical(slug)],
         )?;
     } else if expiry.is_some() {
         let members = {
             let mut stmt=tx.prepare("SELECT m.tracking_key,COALESCE(r.resolved_url,m.url) FROM campaign_members m
                     LEFT JOIN redirect_cache r ON r.original_url=m.url
                     WHERE m.source IN ('freeSteamKeys','gamerPower') AND m.kind='giveaway' AND m.store='steam'
+                    AND m.mobile_platforms='none'
                     AND COALESCE(r.resolved_url,m.url) LIKE 'https://%fanatical.com/%'")?;
             stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?
@@ -435,7 +444,9 @@ impl Database {
             let now = now_utc()?;
             reconcile(&tx, &partner, &now)?;
             let ended = matches!(reconcile(&tx, &tracking, &now)?, Decision::Ended);
-            if !ended {
+            if !ended
+                && !super::pairs::reconcile(&tx, &tracking, super::pairs::Check::Retry(&partner))?
+            {
                 tx.execute("UPDATE campaigns SET anchor_history_id=?1 WHERE anchor_history_id IS NULL
                     AND id IN(SELECT campaign_id FROM notification_campaigns WHERE notification_id=?1)",[id])?;
             }

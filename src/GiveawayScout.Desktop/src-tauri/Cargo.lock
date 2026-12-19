@@ -1591,6 +1591,7 @@ dependencies = [
 name = "giveaway-scout-cli"
 version = "1.4.0"
 dependencies = [
+ "chrono",
  "fern",
  "giveaway-scout-core",
  "giveaway-scout-platform",
@@ -1648,6 +1649,7 @@ dependencies = [
  "giveaway-scout-core",
  "rusqlite",
  "serde_json",
+ "sys-locale",
  "tempfile",
  "thiserror 2.0.21",
  "windows 0.101.0",

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { NotificationRecord } from "./api";
 import { detectedSources, notificationDetectorNames, notificationOriginName, notificationStoreAndOrigin, sourceCatalog } from "./history";
 
+const labels = ["Unknown platform", "Unknown source", "Mobile"] as const;
+
 const merged: NotificationRecord = {
   id: "merged", trackingKey: "fsk:1", campaignId: "givee:123", source: "freeSteamKeys",
   originSource: "giveeClub", originName: "Givee Club", detectedSources: ["freeSteamKeys", "giveeClub"],
@@ -25,7 +27,7 @@ describe("campaign history", () => {
   it("attributes a Fanatical campaign to its feeds without repeating Fanatical", () => {
     const direct = { ...merged, source: "fanatical", originSource: "fanatical", originName: "Fanatical",
       detectedSources: ["fanatical"] } satisfies NotificationRecord;
-    expect(notificationStoreAndOrigin(direct, "Unknown platform", "Unknown source")).toBe("Steam · Fanatical");
+    expect(notificationStoreAndOrigin(direct, ...labels)).toBe("Steam · Fanatical");
     expect(notificationDetectorNames(direct)).toBeNull();
     expect(notificationDetectorNames({ ...direct, detectedSources: ["freeSteamKeys", "gamerPower", "fanatical"] }))
       .toBe("FreeSteamKeys, GamerPower");
@@ -63,19 +65,31 @@ describe("campaign history", () => {
   it("uses one store label for an official Epic offer discovered by an aggregator", () => {
     const epic = { ...merged, source: "gamerPower", originSource: "epicGamesStore", originName: "Epic Games Store",
       detectedSources: ["gamerPower", "epicGamesStore"], store: "epicGames" } satisfies NotificationRecord;
-    expect(notificationStoreAndOrigin(epic, "Unknown platform", "Unknown source")).toBe("Epic Games Store");
+    expect(notificationStoreAndOrigin(epic, ...labels)).toBe("Epic Games Store");
+    expect(notificationStoreAndOrigin({ ...epic, mobilePlatforms: "both" }, ...labels)).toBe("Epic Games Store · Android, iOS");
     expect(notificationDetectorNames(epic)).toBeNull();
   });
   it("uses one store label for a legacy Epic source-only record", () => {
     const epic = { ...merged, source: "EpicGamesStore", originSource: null, originName: null,
       detectedSources: undefined, store: "epicGames" } satisfies NotificationRecord;
-    expect(notificationStoreAndOrigin(epic, "Unknown platform", "Unknown source")).toBe("Epic Games Store");
+    expect(notificationStoreAndOrigin(epic, ...labels)).toBe("Epic Games Store");
     expect(notificationDetectorNames(epic)).toBeNull();
   });
   it("keeps the store and the origin on aggregator offers", () => {
     const gamerPower = { ...merged, source: "gamerPower", originSource: null, originName: null, store: "epicGames" } satisfies NotificationRecord;
-    expect(notificationStoreAndOrigin(gamerPower, "Unknown platform", "Unknown source")).toBe("Epic Games · GamerPower");
-    expect(notificationStoreAndOrigin(merged, "Unknown platform", "Unknown source")).toBe("Steam · Givee Club");
-    expect(notificationStoreAndOrigin(other, "Unknown platform", "Unknown source")).toBe("Unknown platform · Games for Farm");
+    expect(notificationStoreAndOrigin(gamerPower, ...labels)).toBe("Epic Games · GamerPower");
+    expect(notificationStoreAndOrigin(merged, ...labels)).toBe("Steam · Givee Club");
+    expect(notificationStoreAndOrigin(other, ...labels)).toBe("Unknown platform · Games for Farm");
+  });
+  it.each([
+    ["epicGames", "both", "Epic Games · Android, iOS · GamerPower"],
+    ["epicGames", "none", "Epic Games · GamerPower"],
+    ["unknown", "android", "Android · GamerPower"],
+    ["unknown", "ios", "iOS · GamerPower"],
+    ["unknown", "both", "Android, iOS · GamerPower"],
+    ["unknown", "mobile", "Mobile · GamerPower"],
+  ] as const)("shows confirmed devices with store %s and device scope %s", (store, mobilePlatforms, expected) => {
+    const record = { ...merged, source: "gamerPower", originSource: null, originName: null, store, mobilePlatforms };
+    expect(notificationStoreAndOrigin(record, ...labels)).toBe(expected);
   });
 });

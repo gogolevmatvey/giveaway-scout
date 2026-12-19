@@ -4,11 +4,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
 };
 
-use giveaway_scout_core::AppSettings;
+use giveaway_scout_core::{AppSettings, LogLevels};
+use log::Level;
 use serde::Serialize;
 
 const LOG_NAME: &str = "Giveaway Scout.log";
@@ -46,7 +47,17 @@ pub struct LoggingSnapshot {
 }
 
 #[derive(Clone)]
-pub struct LoggingState(Arc<Mutex<LoggingInner>>);
+pub struct LoggingState {
+    inner: Arc<Mutex<LoggingInner>>,
+    levels: Arc<AtomicU8>,
+}
+
+fn level_mask(levels: LogLevels) -> u8 {
+    (u8::from(levels.error) << Level::Error as u8)
+        | (u8::from(levels.warn) << Level::Warn as u8)
+        | (u8::from(levels.info) << Level::Info as u8)
+        | (u8::from(levels.debug) << Level::Debug as u8)
+}
 
 struct LoggingInner {
     requested_at_startup: LogConfiguration,
@@ -58,10 +69,30 @@ struct LoggingInner {
 }
 
 impl LoggingState {
+    /// Install upstream of both outputs so rejected records are never formatted.
+    pub fn record_filter(&self) -> impl Fn(&log::Metadata<'_>) -> bool + use<> {
+        let levels = Arc::clone(&self.levels);
+        move |metadata| {
+            let level = metadata.level();
+            if levels.load(Ordering::Relaxed) & (1 << level as u8) == 0 {
+                return false;
+            }
+            level != Level::Debug
+                || !matches!(
+                    metadata.target().split("::").next(),
+                    Some("html5ever" | "selectors")
+                )
+        }
+    }
+
+    pub fn set_levels(&self, levels: LogLevels) {
+        self.levels.store(level_mask(levels), Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self, saved_settings: &AppSettings) -> LoggingSnapshot {
         // Recover the diagnostic state even if a previous logging callback panicked.
         let inner = self
-            .0
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         LoggingSnapshot {
@@ -85,7 +116,7 @@ impl LoggingState {
 
     fn write_message(&self, message: &str) {
         let mut inner = self
-            .0
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(writer) = &mut inner.writer
@@ -147,14 +178,17 @@ pub fn initialize(
             }
         }
     };
-    let state = LoggingState(Arc::new(Mutex::new(LoggingInner {
-        requested_at_startup,
-        writer,
-        max_file_size_mb,
-        file_count,
-        using_fallback,
-        last_error,
-    })));
+    let state = LoggingState {
+        inner: Arc::new(Mutex::new(LoggingInner {
+            requested_at_startup,
+            writer,
+            max_file_size_mb,
+            file_count,
+            using_fallback,
+            last_error,
+        })),
+        levels: Arc::new(AtomicU8::new(level_mask(settings.log_levels))),
+    };
     let output = state.clone();
     let dispatch = fern::Dispatch::new().chain(fern::Output::call(move |record| {
         // Output::call receives the complete upstream-formatted message. Unlike
@@ -465,6 +499,115 @@ mod tests {
         fs::read_to_string(directory.join(name)).unwrap()
     }
 
+    fn emit(logger: &dyn log::Log, level: Level, target: &str) {
+        logger.log(
+            &log::Record::builder()
+                .args(format_args!("{level} {target}"))
+                .level(level)
+                .target(target)
+                .build(),
+        );
+    }
+
+    #[test]
+    fn all_level_combinations_apply_to_file_and_console_without_restart() {
+        let directory = tempdir().unwrap();
+        let mut settings = AppSettings::default();
+        settings.log_levels.info = false;
+        let (state, file) = initialize(&settings, directory.path().to_owned(), None);
+        let console = Arc::new(Mutex::new(String::new()));
+        let captured = Arc::clone(&console);
+        let (_, logger) = fern::Dispatch::new()
+            .level(log::LevelFilter::Debug)
+            .filter(state.record_filter())
+            .chain(file)
+            .chain(fern::Output::call(move |record| {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push_str(&format!("{}\n", record.args()));
+            }))
+            .into_log();
+        emit(&*logger, Level::Info, "startup");
+        emit(&*logger, Level::Debug, "startup");
+        let mut expected = String::from("DEBUG startup\n");
+        for mask in 0..16 {
+            let levels = LogLevels {
+                error: mask & 1 != 0,
+                warn: mask & 2 != 0,
+                info: mask & 4 != 0,
+                debug: mask & 8 != 0,
+            };
+            settings.log_levels = levels;
+            state.set_levels(levels);
+            assert!(!state.snapshot(&settings).restart_required);
+            for (level, enabled) in [
+                (Level::Error, levels.error),
+                (Level::Warn, levels.warn),
+                (Level::Info, levels.info),
+                (Level::Debug, levels.debug),
+                (Level::Trace, false),
+            ] {
+                emit(&*logger, level, "scout");
+                if enabled {
+                    expected.push_str(&format!("{level} scout\n"));
+                }
+            }
+            assert_eq!(read(directory.path(), LOG_NAME), expected, "file {mask}");
+            assert_eq!(*console.lock().unwrap(), expected, "console {mask}");
+        }
+    }
+
+    #[test]
+    fn debug_filter_reduces_log_bytes_only_for_html5ever_and_selectors() {
+        let directory = tempdir().unwrap();
+        let settings = AppSettings::default();
+        let write_sample = |filtered| {
+            let path = directory
+                .path()
+                .join(if filtered { "filtered" } else { "baseline" });
+            let (state, file) = initialize(&settings, path.clone(), None);
+            let mut dispatch = fern::Dispatch::new().level(log::LevelFilter::Debug);
+            if filtered {
+                dispatch = dispatch.filter(state.record_filter());
+            }
+            let (_, logger) = dispatch.chain(file).into_log();
+            for target in [
+                "html5ever",
+                "html5ever::tree_builder",
+                "selectors",
+                "selectors::matching::context",
+                "selectors_extra",
+                "html5ever2",
+                "scout::selectors",
+            ] {
+                for level in [Level::Error, Level::Warn, Level::Info, Level::Debug] {
+                    emit(&*logger, level, target);
+                }
+            }
+            read(&path, LOG_NAME)
+        };
+        let baseline = write_sample(false);
+        let filtered = write_sample(true);
+        let mut expected = baseline.clone();
+        for excluded in [
+            "DEBUG html5ever\n",
+            "DEBUG html5ever::tree_builder\n",
+            "DEBUG selectors\n",
+            "DEBUG selectors::matching::context\n",
+        ] {
+            assert!(expected.contains(excluded));
+            expected = expected.replace(excluded, "");
+        }
+        assert_eq!(filtered, expected);
+        assert!(filtered.len() < baseline.len());
+        eprintln!(
+            "Same records: {} bytes before, {} after filtering",
+            baseline.len(),
+            filtered.len()
+        );
+    }
+
     #[test]
     fn single_file_replaces_old_content_only_when_next_whole_record_crosses_limit() {
         let directory = tempdir().unwrap();
@@ -511,9 +654,19 @@ mod tests {
     #[test]
     fn dispatch_preserves_complete_upstream_formatted_multiline_message() {
         let directory = tempdir().unwrap();
-        let settings = AppSettings::default();
+        let settings = AppSettings {
+            log_file_count: 1,
+            ..AppSettings::default()
+        };
         let (state, output) = initialize(&settings, directory.path().to_owned(), None);
-        state.0.lock().unwrap().writer.as_mut().unwrap().max_size = 5;
+        state
+            .inner
+            .lock()
+            .unwrap()
+            .writer
+            .as_mut()
+            .unwrap()
+            .max_size = 5;
         let (_, logger) = fern::Dispatch::new()
             .format(|output, message, record| {
                 output.finish(format_args!("[{}] {message}", record.level()));
@@ -534,23 +687,26 @@ mod tests {
                 .build(),
         );
         assert_eq!(read(directory.path(), LOG_NAME), "[INFO] three\n");
-        // Default count=1 discards the previous whole record, without preserving
+        // A count of one discards the previous whole record, without preserving
         // only a fragment as would happen with a chunk-oriented Write callback.
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
-    fn default_threshold_is_two_million_bytes_and_existing_full_file_rotates_on_next_message() {
+    fn default_rotation_keeps_three_files_and_accepts_exactly_five_million_bytes() {
         let directory = tempdir().unwrap();
-        fs::write(directory.path().join(LOG_NAME), "a".repeat(2_000_000)).unwrap();
-        let settings = AppSettings {
-            log_file_count: 2,
-            ..AppSettings::default()
-        };
+        File::create(directory.path().join(LOG_NAME))
+            .unwrap()
+            .set_len(4_999_999)
+            .unwrap();
+        fs::write(directory.path().join("Giveaway Scout.1.log"), "recent").unwrap();
+        fs::write(directory.path().join("Giveaway Scout.2.log"), "oldest").unwrap();
+        let settings = AppSettings::default();
         let (state, _) = initialize(&settings, directory.path().to_owned(), None);
+        state.write_message("\n");
         assert_eq!(
-            state.0.lock().unwrap().writer.as_ref().unwrap().max_size,
-            2_000_000
+            fs::metadata(directory.path().join(LOG_NAME)).unwrap().len(),
+            5_000_000
         );
         state.write_message("next\n");
         assert_eq!(read(directory.path(), LOG_NAME), "next\n");
@@ -558,8 +714,10 @@ mod tests {
             fs::metadata(directory.path().join("Giveaway Scout.1.log"))
                 .unwrap()
                 .len(),
-            2_000_000
+            5_000_000
         );
+        assert_eq!(read(directory.path(), "Giveaway Scout.2.log"), "recent");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 3);
     }
 
     #[test]

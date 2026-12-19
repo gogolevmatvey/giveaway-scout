@@ -82,6 +82,7 @@ pub fn parse_free_steam_keys(json: &str) -> Result<Vec<GiveawayItem>, SourcePars
 
         items.push(GiveawayItem {
             source: GiveawaySource::FreeSteamKeys,
+            mobile_platforms: Default::default(),
             source_id: row.id.to_string(),
             title,
             url: url.to_string(),

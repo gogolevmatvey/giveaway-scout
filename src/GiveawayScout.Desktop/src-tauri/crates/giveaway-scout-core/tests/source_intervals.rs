@@ -13,7 +13,7 @@ fn defaults_and_older_settings_payloads_use_one_hour_per_source() {
         assert_eq!(defaults.check_interval_for(source), 60);
     }
     let mut old_payload = serde_json::to_value(&defaults).unwrap();
-    assert_eq!(old_payload["fanaticalEnabled"], false);
+    assert_eq!(old_payload["fanaticalEnabled"], cfg!(windows));
     old_payload
         .as_object_mut()
         .unwrap()
@@ -24,7 +24,7 @@ fn defaults_and_older_settings_payloads_use_one_hour_per_source() {
         .remove("sourceCheckIntervals");
     old_payload["checkIntervalMinutes"] = 15.into();
     let restored: AppSettings = serde_json::from_value(old_payload).unwrap();
-    assert!(!restored.fanatical_enabled);
+    assert_eq!(restored.fanatical_enabled, cfg!(windows));
     assert_eq!(restored.check_interval_minutes, 15);
     assert_eq!(
         restored.source_check_intervals,
@@ -165,7 +165,7 @@ fn v13_profile(path: &Path) -> AppSettings {
     settings.start_in_tray = true;
     settings.keep_running_in_tray = true;
     settings.language_code = Some("en".to_owned());
-    settings.verbose_logging = true;
+    settings.log_levels.warn = false;
     settings.log_max_file_size_mb = 7;
     settings.log_file_count = 3;
     settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
@@ -446,7 +446,8 @@ fn published_v110_profile(path: &Path, interval: u32) -> AppSettings {
         start_in_tray: true,
         keep_running_in_tray: true,
         language_code: Some("en".to_owned()),
-        verbose_logging: true,
+        date_format: giveaway_scout_core::DateFormat::Mdy,
+        time_format: giveaway_scout_core::TimeFormat::H12,
         initial_sync_mode: Some(InitialSyncMode::NotifyCurrent),
         ..AppSettings::default()
     }
@@ -519,7 +520,7 @@ fn published_v110_schema9_migrates_intervals_without_losing_or_repeating_history
                         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                     )
                     .unwrap(),
-                (25, 26)
+                (28, 29)
             );
         }
     }

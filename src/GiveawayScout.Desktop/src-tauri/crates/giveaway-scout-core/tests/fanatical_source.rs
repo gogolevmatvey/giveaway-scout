@@ -59,7 +59,7 @@ fn an_inconsistent_offer_cannot_establish_a_silent_baseline() {
 }
 
 #[test]
-fn v24_upgrade_is_opt_in_and_keeps_intervals_and_history() {
+fn v24_upgrade_enables_fanatical_only_on_windows_and_keeps_intervals_and_history() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("profile.db");
     let mut db = Database::open(&path).unwrap();
@@ -74,6 +74,7 @@ fn v24_upgrade_is_opt_in_and_keeps_intervals_and_history() {
         title: "Another game".into(),
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
+        mobile_platforms: Default::default(),
         details: None,
     };
     db.process_discovered_items(&[old], &[GiveawaySource::FreeSteamKeys])
@@ -95,7 +96,8 @@ fn v24_upgrade_is_opt_in_and_keeps_intervals_and_history() {
     assert_eq!(db.settings().unwrap(), settings);
     assert_eq!(db.notifications().unwrap(), history);
     assert!(!db.source_tracking_initialized(SOURCE).unwrap());
-    assert!(!settings.fanatical_enabled);
+    assert_eq!(settings.fanatical_enabled, cfg!(windows));
+    assert_eq!(settings.allows_source(SOURCE), cfg!(windows));
     assert_eq!(settings.check_interval_for(SOURCE), 60);
     for interval in [5, 1440] {
         settings.fanatical_enabled = true;
@@ -116,6 +118,70 @@ fn v24_upgrade_is_opt_in_and_keeps_intervals_and_history() {
         .unwrap();
     assert_eq!(status.phase == SourcePhase::Disabled, !cfg!(windows));
     assert_eq!(db.notifications().unwrap(), history);
+
+    #[cfg(windows)]
+    {
+        let mut db = db;
+        // An invalid batch cannot consume the silent baseline on upgrade.
+        let mut invalid = offer("invalid");
+        invalid.source_id = format!("other:{END}");
+        assert!(db.process_discovered_items(&[invalid], &[SOURCE]).is_err());
+        assert!(!db.source_tracking_initialized(SOURCE).unwrap());
+        let first = offer("already-active");
+        let baseline = db
+            .process_discovered_items(std::slice::from_ref(&first), &[SOURCE])
+            .unwrap();
+        assert!(baseline.new_items.is_empty());
+        assert!(db.source_tracking_initialized(SOURCE).unwrap());
+        assert_eq!(db.notifications().unwrap(), history);
+        let next = offer("letter-quest");
+        let result = db
+            .process_discovered_items(&[first, next.clone()], &[SOURCE])
+            .unwrap();
+        assert_eq!(result.new_items, [next]);
+    }
+}
+
+#[test]
+fn fresh_profile_uses_the_platform_default_and_initial_sync_choice() {
+    let mut db = Database::open_in_memory().unwrap();
+    let mut settings = db.settings().unwrap();
+    assert_eq!(settings.fanatical_enabled, cfg!(windows));
+    settings.fanatical_enabled = false;
+    db.update_settings(&settings).unwrap();
+    settings.fanatical_enabled = cfg!(windows);
+    db.update_settings(&settings).unwrap();
+    settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    db.update_settings(&settings).unwrap();
+    let result = db
+        .process_discovered_items(&[offer("letter-quest")], &[SOURCE])
+        .unwrap();
+    assert_eq!(result.new_items.len(), usize::from(cfg!(windows)));
+}
+
+#[cfg(windows)]
+#[test]
+fn v24_upgrade_before_initial_setup_keeps_the_first_fanatical_check_silent() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profile.db");
+    drop(Database::open(&path).unwrap());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE settings DROP COLUMN fanatical_enabled;
+             DELETE FROM schema_migrations WHERE version=25;",
+        )
+        .unwrap();
+    let mut db = Database::open(&path).unwrap();
+    let mut settings = db.settings().unwrap();
+    assert!(settings.fanatical_enabled);
+    settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    db.update_settings(&settings).unwrap();
+    let result = db
+        .process_discovered_items(&[offer("letter-quest")], &[SOURCE])
+        .unwrap();
+    assert!(result.new_items.is_empty());
+    assert!(db.source_tracking_initialized(SOURCE).unwrap());
 }
 
 #[cfg(windows)]
@@ -123,6 +189,7 @@ fn v24_upgrade_is_opt_in_and_keeps_intervals_and_history() {
 fn enabling_later_is_silent_and_delivery_obeys_both_switches() {
     let mut db = Database::open_in_memory().unwrap();
     let mut settings = db.settings().unwrap();
+    settings.fanatical_enabled = false;
     settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
     db.update_settings(&settings).unwrap();
     db.process_discovered_items(&[], &[GiveawaySource::FreeSteamKeys])

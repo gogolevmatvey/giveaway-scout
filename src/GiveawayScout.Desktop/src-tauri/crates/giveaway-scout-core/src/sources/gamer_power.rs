@@ -4,7 +4,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::campaign_identity::gamer_power_giveaway_slug;
-use crate::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource};
+use crate::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource, MobilePlatforms};
 
 use super::{SourceParseError, normalize_text};
 
@@ -86,10 +86,15 @@ fn parse_item(row: &FeedItem) -> Result<Option<GiveawayItem>, SourceParseError> 
     }
 
     let platforms = text(row.platforms.as_deref()).ok_or_else(|| incomplete("platforms"))?;
-    let Some(store) = supported_store(&platforms) else {
+    let Some((store, mut mobile_platforms)) = supported_platforms(&platforms) else {
         return Ok(None);
     };
     let title = text(row.title.as_deref()).ok_or_else(|| incomplete("title"))?;
+    // Some Epic listings only name the store. Never let a label override
+    // an explicit PC edition or a contradictory list of devices.
+    if platforms.eq_ignore_ascii_case("Epic Games Store") && mobile_title(&title).is_some() {
+        mobile_platforms = MobilePlatforms::Mobile;
+    }
     let description = text(row.description.as_deref());
     if excluded_offer(&title, description.as_deref().unwrap_or_default()) {
         return Ok(None);
@@ -131,6 +136,7 @@ fn parse_item(row: &FeedItem) -> Result<Option<GiveawayItem>, SourceParseError> 
         url: url.into(),
         kind: GiveawayKind::Giveaway,
         store,
+        mobile_platforms,
         details: description,
     }))
 }
@@ -139,10 +145,33 @@ fn text(value: Option<&str>) -> Option<String> {
     value.and_then(|value| normalize_text(std::iter::once(value)))
 }
 
-fn supported_store(platforms: &str) -> Option<GameStore> {
+pub(crate) fn mobile_title(title: &str) -> Option<&str> {
+    const SUFFIX: &str = " (Mobile) Giveaway";
+    let trimmed = title.trim_end();
+    let split = trimmed.len().checked_sub(SUFFIX.len())?;
+    let name = trimmed.get(..split)?.trim_end();
+    (!name.is_empty() && trimmed[split..].eq_ignore_ascii_case(SUFFIX)).then_some(name)
+}
+
+// A storefront is not a device. In particular Epic Games Store publishes
+// phone-only offers and offers that include both PC and phone editions.
+fn supported_platforms(platforms: &str) -> Option<(GameStore, MobilePlatforms)> {
     let mut store = None;
+    let (mut pc, mut android, mut ios) = (false, false, false);
     for platform in platforms.split(',').map(str::trim) {
         let recognized = match platform.to_ascii_lowercase().as_str() {
+            "pc" => {
+                pc = true;
+                continue;
+            }
+            "android" => {
+                android = true;
+                continue;
+            }
+            "ios" => {
+                ios = true;
+                continue;
+            }
             "steam" => GameStore::Steam,
             "epic games store" => GameStore::EpicGames,
             "gog" | "gog.com" => GameStore::Gog,
@@ -153,7 +182,16 @@ fn supported_store(platforms: &str) -> Option<GameStore> {
         }
         store = Some(recognized);
     }
-    store
+    let mobile = match (pc, android, ios) {
+        (false, true, true) => MobilePlatforms::Both,
+        (false, true, false) => MobilePlatforms::Android,
+        (false, false, true) => MobilePlatforms::Ios,
+        (false, false, false) if !platforms.contains(',') => {
+            return store.map(|store| (store, MobilePlatforms::StoreOnly));
+        }
+        _ => return store.map(|store| (store, MobilePlatforms::None)),
+    };
+    Some((store.unwrap_or(GameStore::Unknown), mobile))
 }
 
 fn excluded_offer(title: &str, description: &str) -> bool {

@@ -38,6 +38,7 @@ fn discover(db: &mut Database, url: &str) -> Vec<GiveawayItem> {
         title,
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
+        mobile_platforms: Default::default(),
         details: None,
     };
     db.process_discovered_items(&[item], &[source])
@@ -259,10 +260,7 @@ fn second_message_waits_once_across_restart_then_merges_or_becomes_deliverable()
         assert_eq!(discover(&mut db, FSK).len(), 1);
         let first = db.pending_notifications().unwrap().remove(0);
         db.record_notification_delivered(&first.id).unwrap();
-        // Exercise both an unavailable redirect and an unavailable page deadline.
-        if !confirmed {
-            db.cache_redirect(GP, Some(PRODUCT), None).unwrap();
-        }
+        // A matching title cannot replace an unresolved destination.
         assert!(discover(&mut db, GP).is_empty());
         let due = db.next_fanatical_retry().unwrap().unwrap();
         drop(db);
@@ -347,7 +345,7 @@ fn v23_self_redirect_is_rechecked_and_both_activations_survive_late_confirmation
         .execute_batch(
             "DROP TABLE fanatical_waits;
              DROP TABLE fanatical_pages;
-             DELETE FROM schema_migrations WHERE version=24;
+             DELETE FROM schema_migrations WHERE version>=24;
              UPDATE campaigns SET origin_name=NULL WHERE origin_name='Fanatical';",
         )
         .unwrap();
@@ -371,7 +369,11 @@ fn v23_self_redirect_is_rechecked_and_both_activations_survive_late_confirmation
     assert_eq!(db.fanatical_slug(FSK).unwrap().as_deref(), Some(SLUG));
     assert_eq!(db.notification(&second.id).unwrap().unwrap().title, TITLE);
     db.apply_resolved_url(GP, PRODUCT).unwrap();
-    assert_eq!(db.notifications().unwrap().len(), 2);
+    let cards = db.notifications().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id, first.id);
+    assert_eq!(cards[0].expires_at_utc, None);
+    assert!(db.pending_notifications().unwrap().is_empty());
     let end = confirm(&mut db, 1);
     drop(db);
 

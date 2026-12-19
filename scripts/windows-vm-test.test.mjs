@@ -117,6 +117,8 @@ foreach ($case in @(
     @{ Arguments = @{ Suite = 'InstallerUi' }; Message = 'InstallerUi requires -Setup' }
     @{ Arguments = @{ Setup = 'unused.exe' }; Message = 'apply only to InstallerUi' }
     @{ Arguments = @{ Language = 'ru' }; Message = 'apply only to InstallerUi' }
+    @{ Arguments = @{ Suite = 'InstallerUi'; LogLevelsOnly = $true }; Message = '-LogLevelsOnly applies only to NativeUi' }
+    @{ Arguments = @{ DisplayPreferencesOnly = $true; LogLevelsOnly = $true }; Message = 'Select only one NativeUi scenario' }
 )) {
     $arguments = $case.Arguments
     $failure = $null

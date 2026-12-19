@@ -97,6 +97,7 @@ pub(in crate::storage) fn is_listing(item: &GiveawayItem) -> bool {
         item.source,
         GiveawaySource::GiveeClub | GiveawaySource::GamerPower
     ) && item.store == GameStore::EpicGames
+        && !item.mobile_platforms.is_mobile()
         && item.kind == GiveawayKind::Giveaway
 }
 
@@ -447,6 +448,7 @@ pub(in crate::storage) fn reconcile_existing(
              LEFT JOIN tracked_giveaways t ON t.tracking_key=m.tracking_key
              LEFT JOIN redirect_cache r ON r.original_url=m.url
              WHERE m.source IN ('giveeClub','gamerPower') AND m.kind='giveaway'
+                   AND m.mobile_platforms='none'
                    AND m.store='epicGames' AND c.origin_source IS NOT 'epicGamesStore'",
         )?;
         statement

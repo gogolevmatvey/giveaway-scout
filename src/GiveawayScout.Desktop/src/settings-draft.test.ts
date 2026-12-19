@@ -10,15 +10,18 @@ const baseline: AppSettings = {
   httpTimeoutSeconds: 30, httpRetryCount: 2,
   giveeClubEnabled: true, gamesForFarmEnabled: true, zerosEnabled: false, freeSteamKeysEnabled: true,
   gamerPowerEnabled: false,
-  epicGamesStoreEnabled: false, epicGamesCountry: null, steamDbEnabled: false, fanaticalEnabled: false,
+  epicGamesStoreEnabled: false, epicGamesCountry: null, steamDbEnabled: false, fanaticalEnabled: true,
   gamesForFarmAdultNotificationsEnabled: false,
+  mobileGamesNotificationsEnabled: false,
+  dateFormat: "mdy", timeFormat: "h12",
   steamNotificationsEnabled: true, epicGamesNotificationsEnabled: true, gogNotificationsEnabled: true,
   notificationSoundEnabled: true, startAtLogin: false, autostartTarget: "gui", startInTray: true, keepRunningInTray: false,
   automaticUpdateChecks: true,
-  languageCode: "en", verboseLogging: false, initialSyncMode: "silent",
-  logMaxFileSizeMb: 2, logFileCount: 1, logDirectory: null,
+  languageCode: "en", initialSyncMode: "silent",
+  logLevels: { error: true, warn: true, info: true, debug: true },
+  logMaxFileSizeMb: 5, logFileCount: 3, logDirectory: null,
 };
-const numbers = {intervals: intervalDraft(baseline.sourceCheckIntervals), timeout: "30", retries: "2", logSize: "2", logFiles: "1"};
+const numbers = {intervals: intervalDraft(baseline.sourceCheckIntervals), timeout: "30", retries: "2", logSize: "5", logFiles: "3"};
 
 it("an unopened or unchanged draft has no changes; numeric formatting is not a change", () => {
   expect(settingsHaveChanges(null, baseline, numbers)).toBe(false);
@@ -62,14 +65,29 @@ it("defaults all source interval fields to one hour and preserves distinct saved
 it.each([
   "giveeClubEnabled", "gamesForFarmEnabled", "zerosEnabled", "freeSteamKeysEnabled", "steamNotificationsEnabled",
   "gamerPowerEnabled", "epicGamesStoreEnabled", "steamDbEnabled", "fanaticalEnabled",
-  "gamesForFarmAdultNotificationsEnabled",
+  "gamesForFarmAdultNotificationsEnabled", "mobileGamesNotificationsEnabled",
   "epicGamesNotificationsEnabled", "gogNotificationsEnabled", "notificationSoundEnabled", "startAtLogin",
-  "keepRunningInTray", "startInTray", "verboseLogging", "automaticUpdateChecks",
+  "keepRunningInTray", "startInTray", "automaticUpdateChecks",
 ] as const)("detects and reverses changes to %s", key => {
   const draft = {...baseline, [key]: !baseline[key]};
   expect(settingsHaveChanges(baseline, draft, numbers)).toBe(true);
   draft[key] = baseline[key];
   expect(settingsHaveChanges(baseline, draft, numbers)).toBe(false);
+});
+
+it("compares all 16 log level selections by value and tracks each independent change", () => {
+  for (let mask = 0; mask < 16; mask++) {
+    const logLevels = { error: !!(mask & 1), warn: !!(mask & 2), info: !!(mask & 4), debug: !!(mask & 8) };
+    const saved = { ...baseline, logLevels };
+    const draft = { ...saved, logLevels: { ...logLevels } };
+    expect(settingsHaveChanges(saved, draft, numbers)).toBe(false);
+    for (const level of ["error", "warn", "info", "debug"] as const) {
+      draft.logLevels[level] = !logLevels[level];
+      expect(settingsHaveChanges(saved, draft, numbers)).toBe(true);
+      draft.logLevels[level] = logLevels[level];
+      expect(settingsHaveChanges(saved, draft, numbers)).toBe(false);
+    }
+  }
 });
 
 it("keeps the Epic country explicit and localizes its ISO options", () => {
@@ -85,6 +103,17 @@ it("detects language changes and does not modify the baseline", () => {
   const frozen = Object.freeze({...baseline});
   expect(settingsHaveChanges(frozen, {...baseline, languageCode: "ru"}, numbers)).toBe(true);
   expect(frozen.languageCode).toBe("en");
+});
+
+it("detects date and time changes independently of language", () => {
+  const draft = { ...baseline };
+  draft.dateFormat = "ymd";
+  expect(settingsHaveChanges(baseline, draft, numbers)).toBe(true);
+  draft.dateFormat = baseline.dateFormat;
+  draft.timeFormat = "h24";
+  expect(settingsHaveChanges(baseline, draft, numbers)).toBe(true);
+  draft.timeFormat = baseline.timeFormat;
+  expect(settingsHaveChanges(baseline, draft, numbers)).toBe(false);
 });
 
 it("tracks changing the autostart target without changing the enabled setting", () => {

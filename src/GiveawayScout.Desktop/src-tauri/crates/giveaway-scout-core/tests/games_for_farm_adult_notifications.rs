@@ -15,6 +15,7 @@ fn hidden_card(app_id: u32, kind: GiveawayKind) -> GiveawayItem {
         url: LIST_URL.to_owned(),
         kind,
         store: GameStore::Steam,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }
@@ -27,6 +28,7 @@ fn normal_card() -> GiveawayItem {
         url: format!("{LIST_URL}game?n=1"),
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }

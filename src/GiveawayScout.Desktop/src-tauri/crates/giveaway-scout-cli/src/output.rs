@@ -1,10 +1,47 @@
-use giveaway_scout_core::{AppSettings, NotificationRecord};
+use chrono::{DateTime, Local, TimeZone};
+use giveaway_scout_core::{AppSettings, DateFormat, NotificationRecord, TimeFormat};
 use serde::Serialize;
 use std::{
     borrow::Cow,
     fmt,
     io::{self, Write},
 };
+
+#[derive(Clone, Copy)]
+pub struct DisplayFormat {
+    pub ru: bool,
+    date: DateFormat,
+    time: TimeFormat,
+}
+
+impl DisplayFormat {
+    pub fn new(settings: &AppSettings) -> Self {
+        Self {
+            ru: russian(settings),
+            date: settings.date_format,
+            time: settings.time_format,
+        }
+    }
+
+    fn date_time(self, value: &str, zone: &impl TimeZone) -> String {
+        let Ok(instant) = DateTime::parse_from_rfc3339(value) else {
+            return one_line(value);
+        };
+        // Resolve the offset at each event separately, including DST changes
+        // between receipt and expiry of the same offer.
+        let local = instant.with_timezone(zone).naive_local();
+        let date = match self.date {
+            DateFormat::Dmy => "%d.%m.%Y",
+            DateFormat::Mdy => "%-m/%-d/%Y",
+            DateFormat::Ymd => "%Y-%m-%d",
+        };
+        let time = match self.time {
+            TimeFormat::H24 => "%H:%M",
+            TimeFormat::H12 => "%-I:%M %p",
+        };
+        format!("{}, {}", local.format(date), local.format(time))
+    }
+}
 
 pub fn localized_record(record: &NotificationRecord, ru: bool) -> Cow<'_, NotificationRecord> {
     match record.hidden_games_for_farm_title(ru) {
@@ -22,6 +59,7 @@ pub fn localized_record(record: &NotificationRecord, ru: bool) -> Cow<'_, Notifi
 pub fn notification(
     writer: &mut impl Write,
     record: &NotificationRecord,
+    format: DisplayFormat,
     json: bool,
 ) -> Result<(), String> {
     if json {
@@ -39,17 +77,29 @@ pub fn notification(
         } else {
             record.origin_name.as_deref().unwrap_or(&record.source)
         };
+        let platform = record
+            .platform_display_name(format.ru)
+            .unwrap_or_else(|| "Unknown".to_owned());
         writeln!(
             writer,
-            "ID: {}\n[{}] {} ({}, {})\n{}",
+            "ID: {}\n[{}] {} ({}, {})",
             one_line(&record.id),
-            record.received_at_utc,
+            format.date_time(&record.received_at_utc, &Local),
             one_line(&record.title),
-            record.store.display_name().unwrap_or("Unknown"),
+            platform,
             one_line(source),
-            one_line(&record.url)
         )
         .map_err(|error| error.to_string())?;
+        if let Some(expiry) = &record.expires_at_utc {
+            writeln!(
+                writer,
+                "{} {}",
+                text(format.ru, "До", "Until"),
+                format.date_time(expiry, &Local)
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        writeln!(writer, "{}", one_line(&record.url)).map_err(|error| error.to_string())?;
     }
     writer.flush().map_err(|error| error.to_string())
 }
@@ -57,24 +107,25 @@ pub fn notification(
 pub fn history_record(
     writer: &mut impl Write,
     record: &NotificationRecord,
-    ru: bool,
+    format: DisplayFormat,
 ) -> Result<(), String> {
     let status = if record.read_at_utc.is_some() {
-        text(ru, "прочитано", "read")
+        text(format.ru, "прочитано", "read")
     } else {
-        text(ru, "не прочитано", "unread")
+        text(format.ru, "не прочитано", "unread")
     };
     write!(writer, "[{status}] ").map_err(|error| error.to_string())?;
-    notification(writer, record, false)
+    notification(writer, record, format, false)
 }
 
 pub fn read_record(
     writer: &mut impl Write,
     record: &NotificationRecord,
+    format: DisplayFormat,
     json: bool,
 ) -> Result<(), String> {
     if !json {
-        return notification(writer, record, false);
+        return notification(writer, record, format, false);
     }
     let mut contents = serde_json::to_value(record).map_err(|error| error.to_string())?;
     // The read receipt is committed only after this document is flushed. Do not
@@ -140,11 +191,56 @@ pub fn text(ru: bool, russian: &'static str, english: &'static str) -> &'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::FixedOffset;
     use giveaway_scout_core::{
         Database, GameStore, GiveawayItem, GiveawayKind, GiveawaySource, InitialSyncMode,
         dispatch_pending_notifications,
     };
     use std::sync::Mutex;
+
+    #[test]
+    fn date_and_time_preferences_are_independent_of_language() {
+        let zone = FixedOffset::east_opt(3 * 3600).unwrap();
+        for ru in [true, false] {
+            for (date, expected_date) in [
+                (DateFormat::Dmy, "09.01.2026"),
+                (DateFormat::Mdy, "1/9/2026"),
+                (DateFormat::Ymd, "2026-01-09"),
+            ] {
+                for (time, expected_time) in
+                    [(TimeFormat::H24, "18:05"), (TimeFormat::H12, "6:05 PM")]
+                {
+                    let format = DisplayFormat { ru, date, time };
+                    assert_eq!(
+                        format.date_time("2026-01-09T15:05:45.123Z", &zone),
+                        format!("{expected_date}, {expected_time}")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn event_offsets_can_change_the_day_and_hour() {
+        let format = DisplayFormat {
+            ru: false,
+            date: DateFormat::Ymd,
+            time: TimeFormat::H12,
+        };
+        let winter = FixedOffset::west_opt(5 * 3600).unwrap();
+        let summer = FixedOffset::west_opt(4 * 3600).unwrap();
+        for (timestamp, offset, expected) in [
+            ("2026-01-01T04:05:00Z", winter, "2025-12-31, 11:05 PM"),
+            ("2026-01-01T05:05:00Z", winter, "2026-01-01, 12:05 AM"),
+            ("2026-01-01T17:05:00Z", winter, "2026-01-01, 12:05 PM"),
+            ("2026-03-08T06:59:00Z", winter, "2026-03-08, 1:59 AM"),
+            ("2026-03-08T07:00:00Z", summer, "2026-03-08, 3:00 AM"),
+        ] {
+            assert_eq!(format.date_time(timestamp, &offset), expected);
+        }
+        assert_eq!(format.date_time("invalid\nvalue", &summer), "invalid value");
+    }
+
     #[test]
     fn terminal_text_does_not_inject_control_sequences() {
         assert_eq!(one_line("Game\n\u{1b}[31m"), "Game  [31m");
@@ -193,6 +289,7 @@ mod tests {
                     url: "https://example.invalid/game".into(),
                     kind: GiveawayKind::Giveaway,
                     store: GameStore::Steam,
+                    mobile_platforms: Default::default(),
                     details: None,
                 }],
                 &[GiveawaySource::GiveeClub],
@@ -200,8 +297,8 @@ mod tests {
             .unwrap();
         let database = Mutex::new(database);
         let mut broken = BrokenFlush(Vec::new());
-        let report = dispatch_pending_notifications(&database, |record, _| {
-            notification(&mut broken, record, true)
+        let report = dispatch_pending_notifications(&database, |record, settings| {
+            notification(&mut broken, record, DisplayFormat::new(settings), true)
         })
         .unwrap();
         assert_eq!(report.failed, 1);
@@ -209,8 +306,8 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert!(pending[0].read_at_utc.is_none());
         let mut output = Vec::new();
-        let report = dispatch_pending_notifications(&database, |record, _| {
-            notification(&mut output, record, true)
+        let report = dispatch_pending_notifications(&database, |record, settings| {
+            notification(&mut output, record, DisplayFormat::new(settings), true)
         })
         .unwrap();
         assert_eq!(report.delivered, 1);
@@ -230,5 +327,6 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(value["type"], "notification");
         assert_eq!(value["record"]["title"], "Игра");
+        assert_eq!(value["record"]["receivedAtUtc"], pending[0].received_at_utc);
     }
 }

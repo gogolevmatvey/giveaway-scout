@@ -1,7 +1,11 @@
 import { useTranslation } from "react-i18next";
 import type { AppSettings } from "../../api";
+import { formatDateTime } from "../../format-date-time";
 import { Select } from "../Select";
 import { SettingCard } from "../SettingCard";
+
+// A day above 12 makes the month and day unambiguous in every option.
+const exampleDateTime = new Date(2026, 11, 18, 18, 5);
 
 interface ApplicationSettingsProps {
   hidden: boolean;
@@ -31,7 +35,45 @@ export function ApplicationSettings({ hidden, isDevelopment, settingsDraft, onDr
             </button>
           ))}
         </div>
-        <small className="setting-hint">{t("languageHint")}</small>
+      </div>
+
+      <div className="settings-group setting-card-block" role="group" aria-labelledby="date-time-heading">
+        <h3 id="date-time-heading" className="setting-card-heading">{t("dateTime")}</h3>
+        <div className="date-time-formats">
+          <div>
+            <label htmlFor="date-format">{t("dateFormat")}</label>
+            <Select<AppSettings["dateFormat"]>
+              id="date-format"
+              label={t("dateFormat")}
+              value={settingsDraft.dateFormat}
+              onValueChange={dateFormat => onDraftChange({ dateFormat })}
+              options={[
+                { value: "dmy", label: "18.12.2026" },
+                { value: "mdy", label: "12/18/2026" },
+                { value: "ymd", label: "2026-12-18" },
+              ]}
+            />
+          </div>
+          <div>
+            <label htmlFor="time-format">{t("timeFormat")}</label>
+            <Select<AppSettings["timeFormat"]>
+              id="time-format"
+              label={t("timeFormat")}
+              value={settingsDraft.timeFormat}
+              onValueChange={timeFormat => onDraftChange({ timeFormat })}
+              options={[
+                { value: "h24", label: "18:05" },
+                { value: "h12", label: "6:05 PM" },
+              ]}
+            />
+          </div>
+        </div>
+        <div className="date-time-example setting-hint">
+          <label htmlFor="date-time-preview">{t("dateTimeExample")}</label>
+          <output id="date-time-preview" htmlFor="date-format time-format">
+            {formatDateTime(exampleDateTime, settingsDraft)}
+          </output>
+        </div>
       </div>
 
       <fieldset className="settings-group">

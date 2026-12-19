@@ -20,6 +20,7 @@ fn items() -> Vec<GiveawayItem> {
                 url: "https://example.com/game".to_owned(),
                 kind: GiveawayKind::Giveaway,
                 store,
+                mobile_platforms: Default::default(),
                 details: None,
             })
         })

@@ -18,6 +18,31 @@ beforeAll(async () => {
 afterAll(() => vi.unstubAllGlobals());
 
 it.each([
+  ["ru", "Мобильные игры", "Мобильные устройства", "Дата и время", "Формат даты", "Формат времени", "Пример"],
+  ["en", "Mobile games", "Mobile", "Date and time", "Date format", "Time format", "Example"],
+] as const)("labels mobile notifications and date and time options in %s", (lng, games, mobile, title, date, time, example) => {
+  const t = instance.getFixedT(lng);
+  expect(t("mobileGamesNotifications")).toBe(games);
+  expect(t("mobilePlatform")).toBe(mobile);
+  expect(t("mobileGamesNotificationsHint")).toMatch(/Android.*iOS/);
+  expect(t("dateTime")).toBe(title);
+  expect(t("dateFormat")).toBe(date);
+  expect(t("timeFormat")).toBe(time);
+  expect(t("dateTimeExample")).toBe(example);
+});
+
+it.each([
+  ["ru", "Уровни журналирования", ["Ошибки", "Предупреждения", "События приложения", "Данные для отладки"], /после сохранения/i],
+  ["en", "Log levels", ["Errors", "Warnings", "App events", "Debug details"], /you save/i],
+] as const)("labels all log levels and explains when changes take effect in %s", (lng, title, labels, save) => {
+  const t = instance.getFixedT(lng);
+  expect(t("logLevels")).toBe(title);
+  expect(["error", "warn", "info", "debug"].map(level => t(`logLevelLabels.${level}`))).toEqual(labels);
+  expect(t("logLevelsHint")).toMatch(save);
+  expect(t("logLevelsOffHint")).toMatch(save);
+});
+
+it.each([
   ["ru", { code: "zerosConnectionLimit" }, "Zeros отклонил подключение"],
   ["en", { code: "zerosConnectionLimit" }, "Zeros rejected the connection"],
   ["ru", { code: "timeout" }, "не ответил вовремя"],

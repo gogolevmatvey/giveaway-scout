@@ -16,13 +16,10 @@ pub fn read(
     json: bool,
 ) -> Result<(), String> {
     let record = find(database, id)?;
-    if record.is_hidden_games_for_farm_adult() {
-        let settings = database.settings().map_err(|error| error.to_string())?;
-        let record = crate::output::localized_record(&record, crate::output::russian(&settings));
-        crate::output::read_record(writer, &record, json)?;
-    } else {
-        crate::output::read_record(writer, &record, json)?;
-    }
+    let settings = database.settings().map_err(|error| error.to_string())?;
+    let format = crate::output::DisplayFormat::new(&settings);
+    let record = crate::output::localized_record(&record, format.ru);
+    crate::output::read_record(writer, &record, format, json)?;
     database
         .mark_notification_read(id)
         .map_err(|error| error.to_string())?;
@@ -69,6 +66,7 @@ mod tests {
                     url: url.into(),
                     kind: GiveawayKind::Giveaway,
                     store: GameStore::Steam,
+                    mobile_platforms: Default::default(),
                     details: None,
                 }],
                 &[GiveawaySource::GiveeClub],
@@ -91,6 +89,33 @@ mod tests {
         }
         fn flush(&mut self) -> io::Result<()> {
             Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn text_notifications_format_expiry_and_omit_unknown_store_for_mobile_offers() {
+        let (database, mut record) = seed("https://example.invalid/game");
+        let mut settings = database.settings().unwrap();
+        record.received_at_utc = "2026-01-09T14:00:00Z".into();
+        record.expires_at_utc = Some("2026-04-04T03:00:00Z".into());
+        record.store = GameStore::Unknown;
+        record.mobile_platforms = giveaway_scout_core::MobilePlatforms::Ios;
+        for (language, prefix) in [("en", "Until "), ("ru", "До ")] {
+            settings.language_code = Some(language.into());
+            let format = crate::output::DisplayFormat::new(&settings);
+            let mut output = Vec::new();
+            crate::output::notification(&mut output, &record, format, false).unwrap();
+            let text = String::from_utf8(output).unwrap();
+            assert!(text.contains("(iOS, "));
+            assert!(!text.contains("Unknown"));
+            assert!(!text.contains(&record.received_at_utc));
+            assert!(!text.contains(record.expires_at_utc.as_deref().unwrap()));
+            assert!(text.lines().any(|line| line.starts_with(prefix)));
+            let mut output = Vec::new();
+            crate::output::notification(&mut output, &record, format, true).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(json["record"]["receivedAtUtc"], record.received_at_utc);
+            assert_eq!(json["record"]["expiresAtUtc"], "2026-04-04T03:00:00Z");
         }
     }
 

@@ -23,6 +23,7 @@ fn givee(id: u32, title: &str, store: GameStore, kind: GiveawayKind) -> Giveaway
         url: format!("https://givee.club/event/{id}"),
         store,
         kind,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }
@@ -35,6 +36,7 @@ fn gamer_power(id: u32, title: &str) -> GiveawayItem {
         url: format!("https://www.gamerpower.com/open/game-{id}"),
         store: GameStore::Steam,
         kind: GiveawayKind::Giveaway,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }
@@ -200,6 +202,7 @@ fn cleanup_requires_an_eligible_suffix_and_keeps_real_title_text() {
         url: "https://www.gamerpower.com/open/sample-epic-giveaway".into(),
         kind: Giveaway,
         store: EpicGames,
+        mobile_platforms: Default::default(),
         details: None,
     };
     assert_eq!(
@@ -234,9 +237,25 @@ fn gamer_power_steam_key_suffix_is_removed_only_from_steam_giveaway_titles() {
         (4, "MySteam Key Giveaway", "MySteam Key Giveaway"),
         (5, "Game (Steam) Giveaway", "Game"),
         (6, "Game Steam Key", "Game Steam Key"),
+        (10, "Breathedge (Steam) Key Giveaway", "Breathedge"),
+        (11, "遊戲\t(sTeAm)   KEY\tgiveAway ", "遊戲"),
+        (12, "Vampire Party  (steam)  GIVEAWAY ", "Vampire Party"),
+        (13, "(Steam) Key Giveaway", "(Steam) Key Giveaway"),
+        (14, "Game(Steam) Key Giveaway", "Game(Steam) Key Giveaway"),
+        (15, "(Steam) Key Giveaway II", "(Steam) Key Giveaway II"),
     ] {
         let item = gamer_power(id, title);
         assert_eq!(discover(&mut database, &item)[0].title, expected, "{title}");
+        let record = record_for(&database, &item);
+        assert_eq!(record.title, expected);
+        assert_eq!(
+            database
+                .notification_for_delivery(&record.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            expected
+        );
     }
     let unchanged = "Game Steam Key Giveaway";
     for item in [
@@ -249,20 +268,37 @@ fn gamer_power_steam_key_suffix_is_removed_only_from_steam_giveaway_titles() {
             ..gamer_power(8, unchanged)
         },
         givee(9, unchanged, GameStore::Steam, GiveawayKind::Giveaway),
+        GiveawayItem {
+            store: GameStore::Gog,
+            ..gamer_power(16, "Game (Steam) Key Giveaway")
+        },
+        GiveawayItem {
+            kind: GiveawayKind::Raffle,
+            ..gamer_power(17, "Game (Steam) Key Giveaway")
+        },
     ] {
-        assert_eq!(discover(&mut database, &item)[0].title, unchanged);
+        assert_eq!(discover(&mut database, &item)[0].title, item.title);
     }
 }
 
 #[test]
 fn migrating_v23_cleans_gamer_power_history_without_losing_delivery_or_raw_titles() {
+    check_gamer_power_title_migration(24, "Steam Key Giveaway", "steamDb");
+}
+
+#[test]
+fn migrating_v28_cleans_parenthesized_steam_keys_and_preserves_fanatical_titles() {
+    check_gamer_power_title_migration(29, "(Steam) Key Giveaway", "fanatical");
+}
+
+fn check_gamer_power_title_migration(version: i64, suffix: &str, origin: &str) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("profile.db");
     let mut database = Database::open(&path).unwrap();
     configure(&database);
-    let read = gamer_power(1, "Letter Quest Steam Key Giveaway");
-    let pending = gamer_power(2, "Vertical Drop Heroes HD Steam Key Giveaway");
-    let official = gamer_power(3, "Official Game Steam Key Giveaway");
+    let read = gamer_power(1, &format!("Letter Quest {suffix}"));
+    let pending = gamer_power(2, &format!("Breathedge {suffix}"));
+    let official = gamer_power(3, &format!("Official Game {suffix}"));
     for item in [&read, &pending, &official] {
         assert_eq!(discover(&mut database, item).len(), 1);
     }
@@ -272,6 +308,8 @@ fn migrating_v23_cleans_gamer_power_history_without_losing_delivery_or_raw_title
     let counts = database.counts().unwrap();
     let read_record = record_for(&database, &read);
     let pending_record = record_for(&database, &pending);
+    assert_eq!(read_record.title, "Letter Quest");
+    assert_eq!(pending_record.title, "Breathedge");
     let official_id = record_for(&database, &official).id;
     drop(database);
 
@@ -280,14 +318,16 @@ fn migrating_v23_cleans_gamer_power_history_without_losing_delivery_or_raw_title
     sqlite
         .execute_batch(
             "UPDATE campaigns SET title=(SELECT title FROM campaign_members WHERE campaign_id=campaigns.id);
-             UPDATE notification_history SET title=(SELECT title FROM campaigns WHERE anchor_history_id=notification_history.id);
-             DELETE FROM schema_migrations WHERE version=24;",
+             UPDATE notification_history SET title=(SELECT title FROM campaigns WHERE anchor_history_id=notification_history.id);",
         )
         .unwrap();
     sqlite
+        .execute("DELETE FROM schema_migrations WHERE version=?1", [version])
+        .unwrap();
+    sqlite
         .execute(
-            "UPDATE campaigns SET origin_source='steamDb' WHERE anchor_history_id=?1",
-            [&official_id],
+            "UPDATE campaigns SET origin_source=?1 WHERE anchor_history_id=?2",
+            params![origin, official_id],
         )
         .unwrap();
     drop(sqlite);
@@ -360,6 +400,7 @@ fn migrating_a_v22_profile_updates_titles_without_recreating_notifications() {
         url: OFFICIAL_URL.into(),
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
+        mobile_platforms: Default::default(),
         details: Some((now + Duration::days(1)).format(&Rfc3339).unwrap()),
     };
     assert_eq!(discover(&mut database, &official)[0].title, OFFICIAL_TITLE);

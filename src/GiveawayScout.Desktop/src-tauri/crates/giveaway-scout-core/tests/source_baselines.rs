@@ -52,6 +52,7 @@ fn item(source: GiveawaySource, id: u32) -> GiveawayItem {
         title: format!("Game {id}"),
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }

@@ -9,6 +9,7 @@ description = "Shared profiles, installation identity and autostart for Giveaway
 [dependencies]
 giveaway-scout-core = { path = "../giveaway-scout-core" }
 serde_json = "1.0.157"
+sys-locale = "0.3.2"
 thiserror = "2"
 
 [target.'cfg(windows)'.dependencies]

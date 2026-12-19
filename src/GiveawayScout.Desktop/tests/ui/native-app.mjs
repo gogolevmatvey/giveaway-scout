@@ -36,7 +36,7 @@ export async function createProfile() {
 }
 
 export async function setScenario(root, scenario) {
-  if(!['baseline','newGiveaway','sourceFailure','gamesForFarmFailure','gamesForFarmEmpty','gamesForFarmInvalidFeed','gamesForFarmHiddenAdult','gamesForFarmTurtle','gamesForFarmTurtleArchived','zerosGiveaway','zerosConnectionLimit','orderFirst','orderSecond','freeSteamKeysGiveaway','freeSteamKeysFailure','crossSourceGiveaway','gamerPowerGiveaways','epicGamesStoreGiveaways','epicStoreOverlap','steamDbGiveaways','slowGivee','notificationTitles','fanaticalGamerPower','fanaticalOverlap','fanaticalDirect','fanaticalAll','fanaticalFailure','largeHistory','largeHistoryNew'].includes(scenario)) throw new Error('Unknown scenario');
+  if(!['baseline','newGiveaway','sourceFailure','gamesForFarmFailure','gamesForFarmEmpty','gamesForFarmInvalidFeed','gamesForFarmHiddenAdult','gamesForFarmTurtle','gamesForFarmTurtleArchived','zerosGiveaway','zerosConnectionLimit','orderFirst','orderSecond','freeSteamKeysGiveaway','freeSteamKeysFailure','crossSourceGiveaway','gamerPowerGiveaways','mobileSkipped','mobileEnabled','epicGamesStoreGiveaways','epicStoreOverlap','steamDbGiveaways','slowGivee','notificationTitles','steamPairs','fanaticalGamerPower','fanaticalOverlap','fanaticalDirect','fanaticalAll','fanaticalFailure','largeHistory','largeHistoryNew'].includes(scenario)) throw new Error('Unknown scenario');
   const pending = path.join(root,'scenario.next.json');
   await fs.writeFile(pending,JSON.stringify(scenario));
   await fs.rename(pending,path.join(root,'scenario.json'));

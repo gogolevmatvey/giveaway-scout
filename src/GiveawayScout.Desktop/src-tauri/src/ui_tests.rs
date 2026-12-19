@@ -89,6 +89,9 @@ enum Scenario {
     SteamDbGiveaways,
     SlowGivee,
     NotificationTitles,
+    SteamPairs,
+    MobileSkipped,
+    MobileEnabled,
     FanaticalGamerPower,
     FanaticalOverlap,
     FanaticalDirect,
@@ -104,6 +107,11 @@ const LETTER_QUEST_FREE_STEAM_KEYS: &str =
     "https://www.freesteamkeys.com/open/letter-quest-grimm-s-journey-remastered";
 const LETTER_QUEST_SLUG: &str = "letter-quest-grimms-journey-remastered";
 const LETTER_QUEST_END: &str = "2099-12-15T14:00:00Z";
+const VAMPIRE_GAMER_POWER: &str = "https://www.gamerpower.com/open/vampire-party-steam-giveaway";
+const VAMPIRE_FREE_STEAM_KEYS: &str = "https://www.freesteamkeys.com/open/vampire-party";
+const BREATHEDGE_GAMER_POWER: &str =
+    "https://www.gamerpower.com/open/breathedge-steam-key-giveaway";
+const BREATHEDGE_FREE_STEAM_KEYS: &str = "https://www.freesteamkeys.com/open/breathedge-steam-keys";
 
 fn read_scenario(root: &Path) -> Result<Scenario, String> {
     let bytes = fs::read(root.join("scenario.json")).map_err(|error| error.to_string())?;
@@ -111,7 +119,11 @@ fn read_scenario(root: &Path) -> Result<Scenario, String> {
 }
 
 pub(crate) fn fanatical_deadline(slug: &str) -> Option<String> {
-    (slug == LETTER_QUEST_SLUG).then(|| LETTER_QUEST_END.to_owned())
+    match slug {
+        LETTER_QUEST_SLUG => Some(LETTER_QUEST_END.to_owned()),
+        "breathedge" => Some("2099-12-20T14:00:00Z".into()),
+        _ => None,
+    }
 }
 
 pub(crate) fn fanatical_items() -> Result<Vec<GiveawayItem>, String> {
@@ -123,6 +135,7 @@ pub(crate) fn fanatical_items() -> Result<Vec<GiveawayItem>, String> {
             url: format!("https://www.fanatical.com/en/game/{LETTER_QUEST_SLUG}"),
             store: GameStore::Steam,
             kind: GiveawayKind::Giveaway,
+            mobile_platforms: Default::default(),
             details: Some(LETTER_QUEST_END.into()),
         }]),
         Scenario::FanaticalFailure => Err("UI_TEST_FANATICAL_UNAVAILABLE".into()),
@@ -727,7 +740,7 @@ impl PageFetcher for UiPageFetcher {
             url if url.starts_with(EPIC_GAMES_STORE_FEED_ENDPOINT) => {
                 let product = if url == epic_games_store_feed_url("US") {
                     match scenario {
-                        Scenario::EpicGamesStoreGiveaways => {
+                        Scenario::EpicGamesStoreGiveaways | Scenario::MobileEnabled => {
                             Some(("bread-and-fred", "Bread and Fred", "bread-and-fred-1db362"))
                         }
                         Scenario::EpicStoreOverlap => {
@@ -815,6 +828,32 @@ impl PageFetcher for UiPageFetcher {
                     "open_giveaway_url": LETTER_QUEST_GAMER_POWER
                 }])
                 .to_string())
+            }
+            GAMER_POWER_FEED_URL if matches!(scenario, Scenario::SteamPairs) => Ok(
+                serde_json::json!([{
+                    "id": 3896, "title": "Vampire Party (Steam) Giveaway",
+                    "type": "Game", "platforms": "PC, Steam", "status": "Active",
+                    "open_giveaway_url": VAMPIRE_GAMER_POWER
+                }, {
+                    "id": 2994, "title": "Breathedge (Steam) Key Giveaway",
+                    "type": "Game", "platforms": "PC, Steam", "status": "Active",
+                    "open_giveaway_url": BREATHEDGE_GAMER_POWER
+                }]).to_string(),
+            ),
+            GAMER_POWER_FEED_URL if matches!(scenario, Scenario::MobileSkipped | Scenario::MobileEnabled) => {
+                let mut offers = vec![serde_json::json!({
+                    "id": 3887, "title": "Horn (Mobile) Giveaway", "type": "Game",
+                    "platforms": "Android, iOS", "status": "Active",
+                    "open_giveaway_url": "https://www.gamerpower.com/open/horn-mobile-giveaway"
+                })];
+                if matches!(scenario, Scenario::MobileEnabled) {
+                    offers.push(serde_json::json!({
+                        "id": 3889, "title": "The Dark Meadow (Mobile) Giveaway", "type": "Game",
+                        "platforms": "Epic Games Store, Android, iOS", "status": "Active",
+                        "open_giveaway_url": "https://www.gamerpower.com/open/the-dark-meadow-mobile-giveaway"
+                    }));
+                }
+                Ok(serde_json::Value::Array(offers).to_string())
             }
             GAMER_POWER_FEED_URL if matches!(scenario, Scenario::EpicStoreOverlap) => Ok(
                 serde_json::json!([{
@@ -967,6 +1006,15 @@ impl PageFetcher for UiPageFetcher {
                         "giveaway_url": LETTER_QUEST_FREE_STEAM_KEYS
                     }])
                     .to_string()
+                } else if matches!(scenario, Scenario::SteamPairs) {
+                    serde_json::json!([{
+                        "id": 299, "title": "Vampire Party", "type": "Game",
+                        "status": "Active", "giveaway_url": VAMPIRE_FREE_STEAM_KEYS
+                    }, {
+                        "id": 298, "title": "Breathedge", "type": "Game",
+                        "status": "Active", "giveaway_url": BREATHEDGE_FREE_STEAM_KEYS
+                    }])
+                    .to_string()
                 } else if matches!(scenario, Scenario::CrossSourceGiveaway) {
                     include_str!("../ui-fixtures/free-steam-keys-givee.json").into()
                 } else if matches!(
@@ -992,6 +1040,12 @@ pub(crate) async fn resolve_redirect(url: &str) -> Result<String, String> {
         LETTER_QUEST_GAMER_POWER | LETTER_QUEST_FREE_STEAM_KEYS => Ok(format!(
             "https://www.fanatical.com/en/game/{LETTER_QUEST_SLUG}"
         )),
+        VAMPIRE_GAMER_POWER | VAMPIRE_FREE_STEAM_KEYS => {
+            Ok("https://store.steampowered.com/app/5711280/Vampire_Party/".into())
+        }
+        BREATHEDGE_GAMER_POWER | BREATHEDGE_FREE_STEAM_KEYS => {
+            Ok("https://www.fanatical.com/en/game/breathedge".into())
+        }
         "https://www.freesteamkeys.com/open/e2e-givee-900003" => {
             Ok("https://givee.club/en/event/900003".into())
         }

@@ -42,7 +42,7 @@ import { detectedLanguage } from "./settings-draft";
 import { orderedSources } from "./source-display-order";
 import { isEpicGamesCountry } from "./epic-games-country";
 import { formatBytes } from "./format-bytes";
-import { formatDateTime as formatCheckTime } from "./format-date-time";
+import { formatDateTime } from "./format-date-time";
 import { previewDiagnostic, previewDiagnosticsActive } from "./preview-diagnostics";
 import { useWindowsTaskbarPreview } from "./windows-taskbar-preview";
 
@@ -156,6 +156,7 @@ function App() {
     },
   });
   const sourceStates = storageState.data?.monitor.sourceStates ?? [];
+  const formats = storageState.data?.settings;
   const sourceFailures = sourceStates.length
     ? sourceStates.filter(state => state.phase !== "disabled" && state.lastError).flatMap(state => state.lastError ? [state.lastError] : [])
     : storageState.data?.monitor.sourceFailures ?? [];
@@ -344,10 +345,7 @@ function App() {
           </strong>
           {storageState.data?.monitor.lastSuccessfulCheckUtc && (
             <span>
-              {t("lastSuccessfulCheck")}: {formatCheckTime(
-                storageState.data.monitor.lastSuccessfulCheckUtc,
-                i18n.language,
-              )}
+              {t("lastSuccessfulCheck")}: {formatDateTime(storageState.data.monitor.lastSuccessfulCheckUtc, formats)}
             </span>
           )}
           {sourceFailures.length > 0 && <span className="status-error">{t("sourceProblemCount", { count: sourceFailures.length })}</span>}
@@ -412,7 +410,6 @@ function App() {
                     className="source-row"
                     disabled={unavailable || !storageReady || sourceSettingsMutation.isPending}
                     onClick={() => toggleSource(source.settingKey)}
-                    title={source.settingKey === "zerosEnabled" ? t("zerosWarning") : undefined}
                     type="button"
                   >
                     <span className={`source-check ${enabled ? "" : "disabled"}`} aria-hidden="true">
@@ -504,13 +501,17 @@ function App() {
             <div className="empty-state"><History size={28} aria-hidden="true" /><p>{t("emptyHistory")}</p></div>
           ) : (
             <VirtualHistoryList records={history} totalCount={storageState.data?.counts.notificationHistory ?? history.length}
-              label={t("history")} layoutKey={i18n.language} hasMore={Boolean(notificationHistory.hasNextPage)}
+              label={t("history")} layoutKey={`${i18n.language}:${formats?.dateFormat}:${formats?.timeFormat}`}
+              hasMore={Boolean(notificationHistory.hasNextPage)}
               fetching={notificationHistory.isFetching} loadingMore={notificationHistory.isFetchingNextPage}
               error={notificationHistory.isFetchNextPageError || notificationHistory.isRefetchError}
               loadingText={t("historyLoadingMore")} errorText={t("historyPageUnavailable")} retryText={t("historyRetry")}
               onLoadMore={loadMoreHistory} onRetry={retryHistory}
               renderRow={(notification, rowProps) => {
                 const detectors = notificationDetectorNames(notification);
+                const storeAndOrigin = notificationStoreAndOrigin(
+                  notification, t("unknownPlatform"), t("unknownSource"), t("mobilePlatform"),
+                );
                 const hiddenAdult = notification.trackingKey?.startsWith("GamesForFarm:hidden18:");
                 const title = hiddenAdult
                   ? t(notification.kind === "raffle" ? "hiddenAdultRaffle" : "hiddenAdultGiveaway")
@@ -532,15 +533,15 @@ function App() {
                           <strong>{title}</strong>
                         </span>
                         <small>
-                          {notificationStoreAndOrigin(notification, t("unknownPlatform"), t("unknownSource"))}{detectors ? ` · ${t("foundVia", { sources: detectors })}` : ""} · {hiddenAdult ? openLabel : t(`kind.${notification.kind}`)}
+                          {storeAndOrigin}{detectors ? ` · ${t("foundVia", { sources: detectors })}` : ""} · {hiddenAdult ? openLabel : t(`kind.${notification.kind}`)}
                         </small>
                         {notification.expiresAtUtc && <time className="history-expiry" dateTime={notification.expiresAtUtc}>
-                          {t("giveawayExpiresAt", { date: formatCheckTime(notification.expiresAtUtc, i18n.language) })}
+                          {t("giveawayExpiresAt", { date: formatDateTime(notification.expiresAtUtc, formats) })}
                         </time>}
                       </span>
                     </button>
                     <div className="history-item-actions">
-                      <time dateTime={notification.receivedAtUtc}>{formatCheckTime(notification.receivedAtUtc, i18n.language)}</time>
+                      <time dateTime={notification.receivedAtUtc}>{formatDateTime(notification.receivedAtUtc, formats)}</time>
                       {!notification.readAtUtc && <button className="mark-read-button secondary-button" type="button" disabled={markReadMutation.isPending && markReadMutation.variables === notification.id} onClick={() => markReadMutation.mutate(notification.id)}>{t("markRead")}</button>}
                     </div>
                     </div>

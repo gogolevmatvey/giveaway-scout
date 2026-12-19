@@ -7,10 +7,52 @@ fn reset_defaults_prioritize_the_saved_epic_country() {
     assert!(settings.epic_games_store_enabled);
     assert!(settings.gamer_power_enabled);
     assert!(settings.steam_db_enabled);
-    assert!(!settings.fanatical_enabled);
+    assert_eq!(settings.fanatical_enabled, cfg!(windows));
     assert_eq!(settings.source_check_intervals.fanatical, 60);
+    assert_eq!(
+        settings.log_levels,
+        giveaway_scout_core::LogLevels::default()
+    );
+    assert_eq!(settings.log_max_file_size_mb, 5);
+    assert_eq!(settings.log_file_count, 3);
     assert!(settings.zeros_enabled);
+    assert!(!settings.mobile_games_notifications_enabled);
     assert_eq!(settings.source_display_order, Some(Vec::new()));
+}
+
+#[test]
+fn regional_defaults_are_shared_by_reset_and_new_profiles_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profile.db");
+    let (database, _) = open_profile_database(&path).unwrap();
+    let defaults = default_settings_for_profile(Some("US"));
+    let mut settings = database.settings().unwrap();
+    assert_eq!(settings.date_format, defaults.date_format);
+    assert_eq!(settings.time_format, defaults.time_format);
+    settings.date_format = match settings.date_format {
+        DateFormat::Dmy => DateFormat::Mdy,
+        _ => DateFormat::Dmy,
+    };
+    settings.time_format = match settings.time_format {
+        TimeFormat::H12 => TimeFormat::H24,
+        TimeFormat::H24 => TimeFormat::H12,
+    };
+    settings.mobile_games_notifications_enabled = true;
+    database.update_settings(&settings).unwrap();
+    drop(database);
+    let (database, _) = open_profile_database(&path).unwrap();
+    assert_eq!(database.settings().unwrap(), settings);
+}
+
+#[test]
+fn regional_fallbacks_follow_the_locale_region() {
+    assert_eq!(locale_formats("ru-RU"), (DateFormat::Dmy, TimeFormat::H24));
+    assert_eq!(locale_formats("en-GB"), (DateFormat::Dmy, TimeFormat::H24));
+    assert_eq!(locale_formats("en-US"), (DateFormat::Mdy, TimeFormat::H12));
+    assert_eq!(
+        locale_formats("zh-Hans-CN"),
+        (DateFormat::Ymd, TimeFormat::H24)
+    );
 }
 
 #[test]
@@ -35,6 +77,17 @@ fn settings_accept_all_existing_fields_and_reject_unknown_or_invalid_changes() {
         ("startAtLogin", "true"),
         ("initialSyncMode", "notifyCurrent"),
         ("languageCode", "ru"),
+        ("dateFormat", "dmy"),
+        ("dateFormat", "mdy"),
+        ("dateFormat", "ymd"),
+        ("timeFormat", "h12"),
+        ("timeFormat", "h24"),
+        ("mobileGamesNotificationsEnabled", "true"),
+        ("logLevels.error", "false"),
+        ("logLevels.warn", "false"),
+        ("logLevels.info", "false"),
+        ("logLevels.debug", "false"),
+        ("verboseLogging", "false"),
         ("sourceCheckIntervals.giveeClub", "15"),
         ("sourceCheckIntervals.fanatical", "5"),
         ("sourceCheckIntervals.fanatical", "1440"),
@@ -49,6 +102,14 @@ fn settings_accept_all_existing_fields_and_reject_unknown_or_invalid_changes() {
     }
     for (key, input) in [
         ("unknown", "true"),
+        ("dateFormat", "yyyy"),
+        ("timeFormat", "24"),
+        ("mobileGamesNotificationsEnabled", "1"),
+        ("logLevels", "{}"),
+        ("logLevels.trace", "true"),
+        ("logLevels.info.enabled", "true"),
+        ("logLevels.warn", "1"),
+        ("verboseLogging", "yes"),
         ("sourceCheckIntervals.other", "15"),
         ("sourceCheckIntervals.giveeClub.other", "15"),
         ("sourceCheckIntervals.fanatical", "4"),

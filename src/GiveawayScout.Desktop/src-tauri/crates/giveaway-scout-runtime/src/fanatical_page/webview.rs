@@ -33,16 +33,17 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 static BROWSER: Semaphore = Semaphore::const_new(1);
 
 pub(super) async fn read(url: String, script: String) -> Option<String> {
-    let permit = tokio::time::timeout(TIMEOUT, BROWSER.acquire())
-        .await
-        .ok()?
-        .ok()?;
-    let deadline = Instant::now()
-        + if url.ends_with("/all-games") {
-            Duration::from_secs(22)
-        } else {
-            TIMEOUT
-        };
+    let (page, timeout) = if url.ends_with("/all-games") {
+        ("catalogue", Duration::from_secs(22))
+    } else {
+        ("product", TIMEOUT)
+    };
+    let Ok(Ok(permit)) = tokio::time::timeout(TIMEOUT, BROWSER.acquire()).await else {
+        log::debug!("Fanatical page unavailable: page={page} stage=browser-queue");
+        return None;
+    };
+    let started = Instant::now();
+    let deadline = started + timeout;
     let (tx, rx) = oneshot::channel();
     std::thread::Builder::new()
         .name("fanatical-webview".into())
@@ -50,12 +51,20 @@ pub(super) async fn read(url: String, script: String) -> Option<String> {
             // Keep the permit until the worker has closed the browser even if
             // the caller cancels an in-flight check or clears its profile.
             let _permit = permit;
-            let result = run(&url, &script, deadline, &tx);
+            // E_ABORT covers several unrelated failures. Identify the operation
+            // without logging the requested URL, profile path or page contents.
+            let mut stage = "preflight";
+            let result = run(&url, &script, deadline, &tx, &mut stage);
             if let Err(error) = &result {
-                log::debug!("Fanatical page unavailable: {}", error.code());
+                log::debug!(
+                    "Fanatical page unavailable: {} page={page} stage={stage} elapsed_ms={}",
+                    error.code(),
+                    started.elapsed().as_millis()
+                );
             }
             let _ = tx.send(result.ok());
         })
+        .inspect_err(|_| log::debug!("Fanatical page unavailable: page={page} stage=worker-start"))
         .ok()?;
     tokio::time::timeout_at((deadline + CLOSE_TIMEOUT).into(), rx)
         .await
@@ -84,11 +93,13 @@ fn run(
     script: &str,
     deadline: Instant,
     tx: &oneshot::Sender<Option<String>>,
+    stage: &mut &'static str,
 ) -> Result<String> {
-    if tx.is_closed()
-        || Instant::now() >= deadline
-        || std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some()
-    {
+    if tx.is_closed() || Instant::now() >= deadline {
+        return Err(E_ABORT.into());
+    }
+    *stage = "profile-isolation";
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some() {
         return Err(E_ABORT.into());
     }
     let folder = tempfile::Builder::new()
@@ -98,6 +109,7 @@ fn run(
     // SAFETY: a dedicated thread owns every COM object, HWND and callback.
     // The STATIC parent has no WS_VISIBLE flag and is never shown or focused.
     unsafe {
+        *stage = "host-window";
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _apartment = Apartment;
         let parent = HiddenParent(CreateWindowExW(
@@ -114,7 +126,9 @@ fn run(
             None,
             None,
         )?);
-        let env = environment(folder.path(), deadline)?;
+        *stage = "environment";
+        let env = environment(folder.path(), deadline, stage)?;
+        *stage = "controller";
         let (exited, exit) = mpsc::channel();
         let mut token = 0;
         env.add_BrowserProcessExited(
@@ -137,7 +151,7 @@ fn run(
             })),
         )?;
         let controller = receive(controller, deadline)??;
-        let result = inspect(&controller, url, script, deadline, tx);
+        let result = inspect(&controller, url, script, deadline, tx, stage);
         let _ = controller.Close();
         drop(controller);
         // Wait for WebView2 to release its files before TempDir is dropped.
@@ -146,7 +160,11 @@ fn run(
     }
 }
 
-fn environment(folder: &Path, deadline: Instant) -> Result<ICoreWebView2Environment10> {
+fn environment(
+    folder: &Path,
+    deadline: Instant,
+    stage: &mut &'static str,
+) -> Result<ICoreWebView2Environment10> {
     let (ready, rx) = mpsc::channel();
     let options: ICoreWebView2EnvironmentOptions = CoreWebView2EnvironmentOptions::default().into();
     // SAFETY: strings live through the synchronous call and the COM callback
@@ -170,6 +188,7 @@ fn environment(folder: &Path, deadline: Instant) -> Result<ICoreWebView2Environm
         let env: ICoreWebView2Environment10 = receive(rx, deadline)??.cast()?;
         // System policies can override the requested folder. Reject such a
         // profile before creating a controller or loading the remote page.
+        *stage = "verify-profile-folder";
         let mut actual = PWSTR::null();
         env.UserDataFolder(&mut actual)?;
         let actual = take_pwstr(actual);
@@ -284,10 +303,12 @@ fn inspect(
     script: &str,
     deadline: Instant,
     tx: &oneshot::Sender<Option<String>>,
+    stage: &mut &'static str,
 ) -> Result<String> {
     // SAFETY: the controller is alive on its STA, with no pending callbacks
     // accessing the view by reference.
     unsafe {
+        *stage = "configure-view";
         controller.SetIsVisible(false)?;
         controller.SetBounds(RECT {
             left: 0,
@@ -297,8 +318,10 @@ fn inspect(
         })?;
         let view = controller.CoreWebView2()?;
         restrict(&view, url)?;
+        *stage = "navigation";
         view.Navigate(&HSTRING::from(url))?;
         let script = HSTRING::from(script);
+        *stage = "await-page";
         while Instant::now() < deadline && !tx.is_closed() {
             let next_read = deadline.min(Instant::now() + Duration::from_millis(250));
             while Instant::now() < next_read {
@@ -307,8 +330,10 @@ fn inspect(
             let mut source = PWSTR::null();
             view.Source(&mut source)?;
             if !same_page(&take_pwstr(source), url) {
+                *stage = "await-page";
                 continue;
             }
+            *stage = "execute-script";
             let (done, rx) = mpsc::channel();
             view.ExecuteScript(
                 &script,
@@ -319,6 +344,7 @@ fn inspect(
             )?;
             let result = receive(rx, deadline)??;
             if result != "null" && !result.is_empty() {
+                *stage = "validate-result";
                 let mut source = PWSTR::null();
                 view.Source(&mut source)?;
                 if same_page(&take_pwstr(source), url) && result.len() <= 65536 {
@@ -326,6 +352,10 @@ fn inspect(
                 }
                 break;
             }
+            *stage = "await-content";
+        }
+        if tx.is_closed() {
+            *stage = "caller-cancelled";
         }
         Err(E_ABORT.into())
     }

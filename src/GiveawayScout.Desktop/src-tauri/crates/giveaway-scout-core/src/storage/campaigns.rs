@@ -2,6 +2,7 @@
 //! and delivery expose one card for each confirmed giveaway.
 pub(super) mod epic;
 pub(super) mod fanatical;
+pub(super) mod pairs;
 pub(super) mod steam;
 pub(super) mod titles;
 
@@ -11,7 +12,9 @@ use url::Url;
 use super::{StorageError, now_utc};
 use crate::{
     campaign_identity::{canonical_legacy_games_for_farm_url, identify_campaign},
-    models::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource, NotificationRecord},
+    models::{
+        GameStore, GiveawayItem, GiveawayKind, GiveawaySource, MobilePlatforms, NotificationRecord,
+    },
     sources::ZEROS_FEED_URL,
 };
 
@@ -38,7 +41,8 @@ CREATE TABLE IF NOT EXISTS campaign_members (
     url TEXT NOT NULL,
     title TEXT NOT NULL,
     kind TEXT NOT NULL,
-    store TEXT NOT NULL
+    store TEXT NOT NULL,
+    mobile_platforms TEXT NOT NULL DEFAULT 'none' CHECK (mobile_platforms IN ('none','android','ios','both','mobile'))
 );
 CREATE INDEX IF NOT EXISTS idx_campaign_members_campaign ON campaign_members(campaign_id);
 CREATE TABLE IF NOT EXISTS notification_campaigns (
@@ -111,6 +115,7 @@ pub(super) fn migrate(transaction: &Transaction<'_>) -> Result<(), StorageError>
         };
         let item = GiveawayItem {
             source: source_enum,
+            mobile_platforms: MobilePlatforms::None,
             source_id: source_id(tracking.as_deref(), source_enum, &id),
             title,
             url,
@@ -174,6 +179,7 @@ pub(super) fn migrate(transaction: &Transaction<'_>) -> Result<(), StorageError>
         };
         let inferred = GiveawayItem {
             source,
+            mobile_platforms: MobilePlatforms::None,
             source_id,
             title,
             url,
@@ -259,7 +265,7 @@ pub(super) fn upsert_member(
             .as_deref()
             .and_then(crate::steam_store_app_id)
             .is_some();
-    let effective_url = if epic_product || steam_product {
+    let effective_url = if epic_product || steam_product || item.mobile_platforms.is_mobile() {
         // A product link corroborates a listing while its opening link stays
         // with the aggregator until the store confirms the giveaway.
         &item.url
@@ -270,6 +276,13 @@ pub(super) fn upsert_member(
         .or_else(|| steam::identity(item))
         .or_else(|| epic::identity(item))
         .or_else(|| identify_campaign(item.source, &item.source_id, effective_url));
+    // The same wrapper can also advertise a PC license. Keep phone editions
+    // independent even when an Epic link resolves to the same product page.
+    if item.mobile_platforms.is_mobile()
+        && let Some(offer) = &mut identity
+    {
+        offer.key.insert_str(0, "mobile:");
+    }
     if steam::is_listing(item) {
         // A FreeSteamKeys post can link to the GamerPower article itself.
         // Keep that exact wrapper identity across either order of arrival.
@@ -288,6 +301,20 @@ pub(super) fn upsert_member(
     let mut existing = previous.as_ref().map(|row| row.campaign_id.clone());
     let mut previous_identity = previous.as_ref().and_then(|row| row.identity.clone());
     if let Some(previous) = &previous {
+        // A provisional pair belongs to these two posts only. Refreshing a
+        // wrapper must not replace the canonical product URL or offer ID.
+        let paired = previous
+            .identity
+            .as_deref()
+            .is_some_and(|key| key.starts_with("pair:"));
+        if paired
+            && steam::is_listing(item)
+            && (pairs::same_product(&item.url, resolved.as_deref(), &previous.canonical_url)
+                || (previous.url == item.url && resolved.is_none()))
+        {
+            write_member(transaction, item, &previous.campaign_id)?;
+            return Ok((previous.campaign_id.clone(), false));
+        }
         let attached_to_fanatical = previous
             .identity
             .as_deref()
@@ -348,7 +375,7 @@ pub(super) fn upsert_member(
                     && !previous.starts_with("local:")
                     && previous != &next.key
             });
-        if attached_to_epic || attached_to_steam || attached_to_fanatical || retargeted {
+        if paired || attached_to_epic || attached_to_steam || attached_to_fanatical || retargeted {
             // A publisher may edit an old post to point at another campaign. This
             // is evidence of reassignment, never evidence that two confirmed IDs
             // are equal. Keep historical attribution/activation UUIDs on the old
@@ -412,13 +439,14 @@ pub(super) fn upsert_member(
         "UPDATE campaigns SET identity=?1 WHERE id=?2",
         params![key, campaign_id],
     )?;
-    // A failed Games for Farm detail lookup must not erase the existing
-    // label. This fallback is for display only, never for the verified cache.
+    // Missing Games for Farm details or a missing mobile storefront on a
+    // later poll must not erase an existing label or bypass its store filter.
     let retained;
     let item = if !newly_created
-        && item.source == GiveawaySource::GamesForFarm
         && item.store == GameStore::Unknown
-        && !item.is_hidden_games_for_farm_adult()
+        && (item.mobile_platforms.is_mobile()
+            || (item.source == GiveawaySource::GamesForFarm
+                && !item.is_hidden_games_for_farm_adult()))
     {
         let store = transaction.query_row(
             "SELECT store FROM campaigns WHERE id=?1",
@@ -489,8 +517,8 @@ fn archive_member(
     let archived_source_id = format!("archived:{}:{previous_campaign}", item.source_id);
     let archived_tracking = format!("{}:{archived_source_id}", item.source.tracking_prefix());
     transaction.execute(
-        "INSERT OR IGNORE INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store)
-         SELECT ?1,m.campaign_id,m.source,?2,c.url,m.title,m.kind,m.store
+        "INSERT OR IGNORE INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store,mobile_platforms)
+         SELECT ?1,m.campaign_id,m.source,?2,c.url,m.title,m.kind,m.store,m.mobile_platforms
          FROM campaign_members m JOIN campaigns c ON c.id=m.campaign_id WHERE m.tracking_key=?3",
         params![archived_tracking, archived_source_id, item.tracking_key()],
     )?;
@@ -501,15 +529,21 @@ fn archive_member(
     Ok((archived_tracking, archived_source_id))
 }
 
-fn write_member(
+pub(super) fn write_member(
     transaction: &Transaction<'_>,
     item: &GiveawayItem,
     campaign_id: &str,
 ) -> Result<(), StorageError> {
     transaction.execute(
-        "INSERT INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-         ON CONFLICT(tracking_key) DO UPDATE SET campaign_id=excluded.campaign_id,url=excluded.url,title=excluded.title,kind=excluded.kind,store=excluded.store",
-        params![item.tracking_key(),campaign_id,item.source.storage_name(),item.source_id,item.url,item.title,item.kind.storage_name(),item.store.storage_name()],
+        "INSERT INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store,mobile_platforms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+         ON CONFLICT(tracking_key) DO UPDATE SET campaign_id=excluded.campaign_id,url=excluded.url,
+            title=excluded.title,kind=excluded.kind,store=excluded.store,
+            mobile_platforms=CASE
+                WHEN excluded.mobile_platforms='mobile' AND campaign_members.mobile_platforms!='none'
+                    THEN campaign_members.mobile_platforms
+                ELSE excluded.mobile_platforms END",
+        params![item.tracking_key(),campaign_id,item.source.storage_name(),item.source_id,item.url,item.title,item.kind.storage_name(),item.store.storage_name(),item.mobile_platforms.storage_name()],
     )?;
     Ok(())
 }
@@ -595,10 +629,21 @@ pub(super) fn enrich(
         record.origin_source = source.as_deref().and_then(parse_source);
         record.origin_name = name;
         record.expires_at_utc = expires_at;
-        let mut statement = connection
-            .prepare("SELECT DISTINCT source FROM campaign_members WHERE campaign_id=?1")?;
+        let mut statement = connection.prepare(
+            "SELECT DISTINCT source,mobile_platforms FROM campaign_members WHERE campaign_id=?1",
+        )?;
         let sources = statement
-            .query_map([&id], |row| row.get::<_, String>(0))?
+            .query_map([&id], |row| {
+                let mobile = MobilePlatforms::from_storage_name(&row.get::<_, String>(1)?);
+                record.mobile_platforms = match (record.mobile_platforms, mobile) {
+                    (MobilePlatforms::None | MobilePlatforms::Mobile, value) => value,
+                    (_, MobilePlatforms::Both) => MobilePlatforms::Both,
+                    (MobilePlatforms::Ios, MobilePlatforms::Android)
+                    | (MobilePlatforms::Android, MobilePlatforms::Ios) => MobilePlatforms::Both,
+                    (known, _) => known,
+                };
+                row.get::<_, String>(0)
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         record.detected_sources = GiveawaySource::ALL
             .into_iter()
@@ -678,7 +723,7 @@ impl super::Database {
     pub fn pending_redirects(&self, limit: usize) -> Result<Vec<String>, StorageError> {
         let mut statement=self.connection.prepare("SELECT DISTINCT m.url FROM campaign_members m LEFT JOIN redirect_cache r ON r.original_url=m.url
             WHERE ((m.source='freeSteamKeys' AND m.url LIKE '%freesteamkeys.com/open/%')
-                OR (m.source='gamerPower' AND m.store='steam' AND m.kind='giveaway' AND m.url LIKE '%gamerpower.com/open/%'
+                OR (m.source='gamerPower' AND m.store='steam' AND m.kind='giveaway' AND m.mobile_platforms='none' AND m.url LIKE '%gamerpower.com/open/%'
                     AND EXISTS(SELECT 1 FROM settings WHERE id=1 AND gamer_power_enabled)))
               AND r.resolved_url IS NULL AND (r.retry_after_utc IS NULL OR r.retry_after_utc<=?1)
             ORDER BY m.rowid DESC LIMIT ?2")?;
@@ -702,7 +747,7 @@ impl super::Database {
         transaction.execute("INSERT INTO redirect_cache(original_url,resolved_url,retry_after_utc,updated_at_utc) VALUES(?1,?2,NULL,?3) ON CONFLICT(original_url) DO UPDATE SET resolved_url=COALESCE(redirect_cache.resolved_url,excluded.resolved_url),retry_after_utc=NULL,updated_at_utc=excluded.updated_at_utc",params![original_url,resolved_url,now_utc()?])?;
         let members = {
             let mut statement = transaction.prepare(
-                "SELECT source,source_id,title,kind,store FROM campaign_members WHERE url=?1",
+                "SELECT source,source_id,title,kind,store,mobile_platforms FROM campaign_members WHERE url=?1",
             )?;
             statement
                 .query_map([original_url], |row| {
@@ -712,11 +757,12 @@ impl super::Database {
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?
         };
-        for (source, source_id, title, kind, store) in members {
+        for (source, source_id, title, kind, store, mobile) in members {
             if let Some(source) = parse_source(&source) {
                 let item = GiveawayItem {
                     source,
@@ -729,6 +775,7 @@ impl super::Database {
                         GiveawayKind::Giveaway
                     },
                     store: GameStore::from_storage_name(&store),
+                    mobile_platforms: MobilePlatforms::from_storage_name(&mobile),
                     details: None,
                 };
                 upsert_member(&transaction, &item)?;
@@ -737,6 +784,7 @@ impl super::Database {
                         steam::reconcile_listing(&transaction, &item.tracking_key(), &observed_at)?;
                     }
                     fanatical::reconcile(&transaction, &item.tracking_key(), &observed_at)?;
+                    pairs::reconcile(&transaction, &item.tracking_key(), pairs::Check::History)?;
                 }
             }
         }

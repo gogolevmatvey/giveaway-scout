@@ -32,6 +32,7 @@ pub fn fanatical_giveaway(
         normalize_text(std::iter::once(title)).ok_or_else(|| invalid("missing game title"))?;
     Ok(Some(GiveawayItem {
         source: GiveawaySource::Fanatical,
+        mobile_platforms: Default::default(),
         source_id: format!("{slug}:{deadline}"),
         title,
         url,

@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import type { AppSettings, LoggingSnapshot } from "../../api";
+import { logLevelKeys, type AppSettings, type LoggingSnapshot } from "../../api";
 import { SettingCard } from "../SettingCard";
 
 export interface SettingsLoggingState {
@@ -45,17 +45,26 @@ export function DiagnosticsSettings({
       aria-labelledby="settings-tab-diagnostics" hidden={hidden}>
       <fieldset className="settings-group logging-settings">
         <legend>{t("diagnostics")}</legend>
-        <label className="setting-card check-setting check-setting-details">
-          <input
-            checked={settingsDraft.verboseLogging}
-            onChange={event => onDraftChange({ verboseLogging: event.target.checked })}
-            type="checkbox"
-          />
-          <span>
-            <strong>{t("verboseLogging")}</strong>
-            <small>{t("verboseLoggingDescription")}</small>
-          </span>
-        </label>
+        <div className="setting-card-block" role="group" aria-labelledby="log-levels-title" aria-describedby="log-levels-hint">
+          <h3 className="setting-card-heading" id="log-levels-title">{t("logLevels")}</h3>
+          <div className="log-level-options">
+            {logLevelKeys.map(level => (
+              <label className="check-setting" key={level}>
+                <input
+                  id={`log-level-${level}`}
+                  type="checkbox"
+                  checked={settingsDraft.logLevels[level]}
+                  onChange={event => onDraftChange({ logLevels: { ...settingsDraft.logLevels, [level]: event.target.checked } })}
+                />
+                <strong>{level.toUpperCase()}</strong>
+                <span className="setting-hint">{t(`logLevelLabels.${level}`)}</span>
+              </label>
+            ))}
+          </div>
+          <small className="setting-hint" id="log-levels-hint" role="status">
+            {t(logLevelKeys.some(level => settingsDraft.logLevels[level]) ? "logLevelsHint" : "logLevelsOffHint")}
+          </small>
+        </div>
         <SettingCard controlId="log-file-size" title={t("logFileSize")}
           description={<small id="log-file-size-hint" className={logSizeIsValid ? "setting-hint" : "setting-error"}>
             {t(logSizeIsValid ? "logFileSizeHint" : "logFileSizeError")}

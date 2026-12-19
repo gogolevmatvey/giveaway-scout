@@ -6,8 +6,8 @@ use std::{
 };
 
 use giveaway_scout_core::{
-    AppSettings, AutostartTarget, Database, DatabaseRecoveryReport, StorageError,
-    models::valid_epic_games_country,
+    AppSettings, AutostartTarget, Database, DatabaseRecoveryReport, DateFormat, StorageError,
+    TimeFormat, models::valid_epic_games_country,
 };
 use thiserror::Error;
 
@@ -87,16 +87,59 @@ pub fn default_data_directory(development: bool) -> Result<PathBuf, PlatformErro
 pub fn open_profile_database(
     path: impl AsRef<Path>,
 ) -> Result<(Database, Option<DatabaseRecoveryReport>), StorageError> {
-    let country = user_geographical_country();
-    Database::open_with_recovery_and_epic_country(path, country.as_deref())
+    let locale = sys_locale::get_locale().unwrap_or_default();
+    let defaults = profile_defaults(None, &locale);
+    // Only profiles without a saved language need this hint during migration.
+    let legacy_russian = locale.to_lowercase().starts_with("ru");
+    Database::open_with_profile_defaults(path, &defaults, legacy_russian)
 }
 
 pub fn default_settings_for_profile(saved_epic_country: Option<&str>) -> AppSettings {
+    let locale = sys_locale::get_locale().unwrap_or_default();
+    profile_defaults(saved_epic_country, &locale)
+}
+
+fn profile_defaults(saved_epic_country: Option<&str>, locale: &str) -> AppSettings {
     let country = saved_epic_country
         .filter(|country| valid_epic_games_country(country))
         .map(str::to_owned)
         .or_else(user_geographical_country);
-    AppSettings::defaults_for_epic_country(country.as_deref())
+    let (date_format, time_format) = locale_formats(locale);
+    #[cfg(windows)]
+    let (date_format, time_format) = windows::regional_formats(date_format, time_format);
+    AppSettings {
+        date_format,
+        time_format,
+        ..AppSettings::defaults_for_epic_country(country.as_deref())
+    }
+}
+
+// Fallback for platforms without native short date/time preferences, or when
+// Windows cannot return one of them. The Epic store region is unrelated.
+fn locale_formats(locale: &str) -> (DateFormat, TimeFormat) {
+    let mut parts = locale.split(['-', '_']);
+    let language = parts.next().unwrap_or_default();
+    let region = parts
+        .find(|part| part.len() == 2)
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let region = match region.as_str() {
+        "" if language.eq_ignore_ascii_case("en") => "US",
+        "" if language.eq_ignore_ascii_case("ja") => "JP",
+        "" if language.eq_ignore_ascii_case("ko") => "KR",
+        "" if language.eq_ignore_ascii_case("zh") => "CN",
+        region => region,
+    };
+    let date = match region {
+        "US" | "PH" => DateFormat::Mdy,
+        "CA" | "CN" | "HU" | "JP" | "KR" | "LT" | "SE" | "TW" => DateFormat::Ymd,
+        _ => DateFormat::Dmy,
+    };
+    let time = match region {
+        "AU" | "CA" | "EG" | "IN" | "KR" | "NZ" | "PH" | "US" => TimeFormat::H12,
+        _ => TimeFormat::H24,
+    };
+    (date, time)
 }
 
 fn user_geographical_country() -> Option<String> {
@@ -274,7 +317,7 @@ fn settings_for_components(previous: &AppSettings, components: u32, removing: bo
 }
 
 /// Change an existing camelCase setting, accepting JSON values and unquoted
-/// strings. Only per-source intervals accept dotted keys.
+/// strings. Per-source intervals and individual log levels accept dotted keys.
 pub fn settings_with_value(
     previous: &AppSettings,
     key: &str,
@@ -282,10 +325,17 @@ pub fn settings_with_value(
 ) -> Result<AppSettings, PlatformError> {
     let mut value = serde_json::to_value(previous)
         .map_err(|error| PlatformError::InvalidSettings(error.to_string()))?;
+    let key = match key {
+        "verboseLogging" => "logLevels.debug",
+        _ => key,
+    };
     let mut keys = key.split('.');
     let first = keys.next().unwrap_or_default();
     let second = keys.next();
-    if keys.next().is_some() || (second.is_some() && first != "sourceCheckIntervals") {
+    if keys.next().is_some()
+        || (second.is_some() && !matches!(first, "sourceCheckIntervals" | "logLevels"))
+        || key == "logLevels"
+    {
         return Err(PlatformError::InvalidSettings(format!(
             "unknown setting: {key}"
         )));

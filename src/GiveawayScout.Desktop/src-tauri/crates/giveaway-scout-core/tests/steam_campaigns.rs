@@ -28,6 +28,7 @@ fn listing(source: GiveawaySource, id: &str, url: &str) -> GiveawayItem {
         url: url.to_owned(),
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }
@@ -110,6 +111,36 @@ fn gunslinger_uses_steamdb_link_and_deadline_in_both_arrival_orders() {
 }
 
 #[test]
+fn matching_aggregators_can_gain_a_steamdb_deadline_without_another_delivery() {
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db);
+    let fsk = GiveawayItem {
+        title: TITLE.into(),
+        ..listing(GiveawaySource::FreeSteamKeys, "288", FSK)
+    };
+    let gp = listing(GiveawaySource::GamerPower, "1302", GP);
+    let official = offer(1_929_633);
+    for url in [FSK, GP] {
+        db.cache_redirect(url, Some(DESTINATION), None).unwrap();
+    }
+
+    assert_eq!(discover(&mut db, 1, &gp).len(), 1);
+    let first = db.pending_notifications().unwrap().remove(0);
+    db.record_notification_delivered(&first.id).unwrap();
+    assert!(discover(&mut db, 1, &fsk).is_empty());
+    assert_eq!(db.notifications().unwrap()[0].expires_at_utc, None);
+    assert!(discover(&mut db, 1, &official).is_empty());
+    assert!(discover(&mut db, 2, &gp).is_empty());
+    let cards = db.notifications().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id, first.id);
+    assert_eq!(cards[0].detected_sources.len(), 3);
+    assert_eq!(cards[0].origin_source, Some(GiveawaySource::SteamDb));
+    assert_eq!(cards[0].expires_at_utc, official.details);
+    assert!(db.pending_notifications().unwrap().is_empty());
+}
+
+#[test]
 fn a_late_proven_link_reuses_both_activation_ids_and_delivered_state() {
     let mut database = Database::open_in_memory().unwrap();
     configure(&database);
@@ -170,6 +201,10 @@ fn same_app_distinct_packages_and_unproven_destinations_stay_separate() {
     let first = offer(1_929_633);
     let second = offer(999_999);
     let gp = listing(GiveawaySource::GamerPower, "1302", GP);
+    let fsk = GiveawayItem {
+        title: TITLE.into(),
+        ..listing(GiveawaySource::FreeSteamKeys, "288", FSK)
+    };
     let other = listing(
         GiveawaySource::FreeSteamKeys,
         "other",
@@ -177,6 +212,9 @@ fn same_app_distinct_packages_and_unproven_destinations_stay_separate() {
     );
     database
         .cache_redirect(GP, Some(DESTINATION), None)
+        .unwrap();
+    database
+        .cache_redirect(FSK, Some(DESTINATION), None)
         .unwrap();
     database
         .cache_redirect(
@@ -189,9 +227,11 @@ fn same_app_distinct_packages_and_unproven_destinations_stay_separate() {
         .process_discovered_items(&[first, second], &[GiveawaySource::SteamDb])
         .unwrap();
     assert_eq!(discover(&mut database, 1, &gp)[0].url, GP);
+    // Both links resolve to the same Steam AppID, but two packages are live.
+    assert_eq!(discover(&mut database, 1, &fsk).len(), 1);
     assert_eq!(discover(&mut database, 1, &other).len(), 1);
     let records = database.notifications().unwrap();
-    assert_eq!(records.len(), 4);
+    assert_eq!(records.len(), 5);
     assert_eq!(
         records
             .iter()

@@ -48,6 +48,7 @@ pub fn parse_givee_club(html: &str) -> Result<Vec<GiveawayItem>, SourceParseErro
 
         items.push(GiveawayItem {
             source: GiveawaySource::GiveeClub,
+            mobile_platforms: Default::default(),
             source_id: relative_url.trim_matches('/').to_owned(),
             store: if card.select(&epic_selector).next().is_some() {
                 GameStore::EpicGames

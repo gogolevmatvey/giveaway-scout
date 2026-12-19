@@ -2,6 +2,7 @@ mod campaigns;
 mod games_for_farm;
 mod games_for_farm_adult;
 mod history;
+mod mobile;
 mod source_status;
 mod update_announcements;
 mod usage_statistics;
@@ -26,8 +27,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::models::{
-    AppSettings, AutostartTarget, DataCounts, DiscoveryResult, GameStore, GiveawayItem,
-    GiveawaySource, InitialSyncMode, NotificationRecord, valid_epic_games_country,
+    AppSettings, AutostartTarget, DataCounts, DateFormat, DiscoveryResult, GameStore, GiveawayItem,
+    GiveawaySource, InitialSyncMode, LogLevels, NotificationRecord, TimeFormat,
+    valid_epic_games_country,
 };
 
 const TRACKING_INITIALIZED_KEY: &str = "tracking_initialized";
@@ -46,7 +48,7 @@ FROM notification_history AS history
 JOIN notification_campaigns aliases ON aliases.notification_id=history.id
 JOIN campaigns campaign ON campaign.id=aliases.campaign_id AND campaign.anchor_history_id=history.id
 CROSS JOIN settings AS prefs
-WHERE prefs.id = 1 AND history.delivery_state != 'delivered'
+WHERE prefs.id = 1 AND history.delivery_state NOT IN ('delivered', 'suppressed')
     AND history.read_at_utc IS NULL
     AND (campaign.expires_at_utc IS NULL OR julianday(campaign.expires_at_utc) > julianday('now'))
     AND EXISTS (SELECT 1 FROM campaign_members member WHERE member.campaign_id=campaign.id
@@ -61,6 +63,12 @@ WHERE prefs.id = 1 AND history.delivery_state != 'delivered'
     AND (history.store != 'steam' OR prefs.steam_notifications_enabled)
     AND (history.store != 'epicGames' OR prefs.epic_games_notifications_enabled)
     AND (history.store != 'gog' OR prefs.gog_notifications_enabled)
+    AND (prefs.mobile_games_notifications_enabled OR NOT EXISTS (
+        SELECT 1 FROM campaign_members m WHERE m.campaign_id=campaign.id AND m.mobile_platforms!='none'))
+    AND (prefs.mobile_games_notifications_enabled OR history.source!='gamerPower'
+        OR NOT EXISTS (SELECT 1 FROM legacy_gamer_power_devices d WHERE d.tracking_key=history.tracking_key)
+        OR EXISTS (SELECT 1 FROM campaign_members other
+                   WHERE other.campaign_id=campaign.id AND other.tracking_key!=history.tracking_key))
     AND (COALESCE(history.tracking_key, '') NOT GLOB 'GamesForFarm:hidden18:*'
          OR prefs.games_for_farm_adult_notifications_enabled)
 "#;
@@ -97,6 +105,7 @@ CREATE TABLE IF NOT EXISTS settings (
     steam_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (steam_notifications_enabled IN (0, 1)),
     epic_games_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (epic_games_notifications_enabled IN (0, 1)),
     gog_notifications_enabled INTEGER NOT NULL DEFAULT 1 CHECK (gog_notifications_enabled IN (0, 1)),
+    mobile_games_notifications_enabled INTEGER NOT NULL DEFAULT 0 CHECK (mobile_games_notifications_enabled IN (0, 1)),
     notification_sound_enabled INTEGER NOT NULL CHECK (notification_sound_enabled IN (0, 1)),
     automatic_update_checks INTEGER NOT NULL DEFAULT 1 CHECK (automatic_update_checks IN (0, 1)),
     start_at_login INTEGER NOT NULL CHECK (start_at_login IN (0, 1)),
@@ -104,9 +113,14 @@ CREATE TABLE IF NOT EXISTS settings (
     start_in_tray INTEGER NOT NULL DEFAULT 0 CHECK (start_in_tray IN (0, 1)),
     keep_running_in_tray INTEGER NOT NULL CHECK (keep_running_in_tray IN (0, 1)),
     language_code TEXT CHECK (language_code IS NULL OR language_code IN ('ru', 'en')),
+    date_format TEXT NOT NULL DEFAULT 'dmy' CHECK (date_format IN ('dmy', 'mdy', 'ymd')),
+    time_format TEXT NOT NULL DEFAULT 'h24' CHECK (time_format IN ('h24', 'h12')),
     verbose_logging INTEGER NOT NULL CHECK (verbose_logging IN (0, 1)),
-    log_max_file_size_mb INTEGER NOT NULL DEFAULT 2 CHECK (log_max_file_size_mb BETWEEN 1 AND 100),
-    log_file_count INTEGER NOT NULL DEFAULT 1 CHECK (log_file_count BETWEEN 1 AND 10),
+    log_error_enabled INTEGER NOT NULL DEFAULT 1 CHECK (log_error_enabled IN (0, 1)),
+    log_warn_enabled INTEGER NOT NULL DEFAULT 1 CHECK (log_warn_enabled IN (0, 1)),
+    log_info_enabled INTEGER NOT NULL DEFAULT 1 CHECK (log_info_enabled IN (0, 1)),
+    log_max_file_size_mb INTEGER NOT NULL DEFAULT 5 CHECK (log_max_file_size_mb BETWEEN 1 AND 100),
+    log_file_count INTEGER NOT NULL DEFAULT 3 CHECK (log_file_count BETWEEN 1 AND 10),
     log_directory TEXT,
     initial_sync_mode TEXT CHECK (initial_sync_mode IS NULL OR initial_sync_mode IN ('silent', 'notifyCurrent')),
     updated_at_utc TEXT NOT NULL
@@ -220,13 +234,14 @@ impl Database {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Self::open_path(path.as_ref(), true, None)
+        Self::open_path(path.as_ref(), true, &AppSettings::default(), false)
     }
 
     fn open_path(
         path: &Path,
         allow_startup_setup: bool,
-        epic_country: Option<&str>,
+        defaults: &AppSettings,
+        legacy_russian: bool,
     ) -> Result<Self, StorageError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| StorageError::CreateDataDirectory {
@@ -236,7 +251,7 @@ impl Database {
         }
 
         let connection = Connection::open(path)?;
-        Self::prepare(connection, allow_startup_setup, epic_country)
+        Self::prepare(connection, allow_startup_setup, defaults, legacy_russian)
     }
 
     pub fn open_with_recovery(
@@ -250,12 +265,31 @@ impl Database {
         path: impl AsRef<Path>,
         epic_country: Option<&str>,
     ) -> Result<(Self, Option<DatabaseRecoveryReport>), StorageError> {
+        Self::open_with_profile_defaults(
+            path,
+            &AppSettings::defaults_for_epic_country(epic_country),
+            false,
+        )
+    }
+
+    /// Use regional defaults for new profiles. Existing profiles only need
+    /// the former UI language once, when splitting off date and time options.
+    pub fn open_with_profile_defaults(
+        path: impl AsRef<Path>,
+        defaults: &AppSettings,
+        legacy_russian: bool,
+    ) -> Result<(Self, Option<DatabaseRecoveryReport>), StorageError> {
         let path = path.as_ref();
-        match Self::open_path(path, true, epic_country) {
+        match Self::open_path(path, true, defaults, legacy_russian) {
             Ok(database) => Ok((database, None)),
             Err(error) if path.is_file() && error.is_database_corruption() => {
                 let report = back_up_and_remove_damaged_database(path, &error)?;
-                let database = Self::open_path(path, false, None)?;
+                let recovery = AppSettings {
+                    date_format: defaults.date_format,
+                    time_format: defaults.time_format,
+                    ..AppSettings::default()
+                };
+                let database = Self::open_path(path, false, &recovery, legacy_russian)?;
                 Ok((database, Some(report)))
             }
             Err(error) => Err(error),
@@ -263,13 +297,19 @@ impl Database {
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        Self::prepare(Connection::open_in_memory()?, true, None)
+        Self::prepare(
+            Connection::open_in_memory()?,
+            true,
+            &AppSettings::default(),
+            false,
+        )
     }
 
     fn prepare(
         mut connection: Connection,
         allow_startup_setup: bool,
-        epic_country: Option<&str>,
+        defaults: &AppSettings,
+        legacy_russian: bool,
     ) -> Result<Self, StorageError> {
         connection.busy_timeout(Duration::from_secs(5))?;
         let integrity: String =
@@ -287,8 +327,7 @@ impl Database {
         )?;
         transaction.execute_batch(SCHEMA)?;
         if new_profile {
-            let defaults = AppSettings::defaults_for_epic_country(epic_country);
-            Self::ensure_default_settings(&transaction, &defaults)?;
+            Self::ensure_default_settings(&transaction, defaults)?;
         }
         if allow_startup_setup && new_profile {
             set_metadata(&transaction, STARTUP_SETUP_PENDING_KEY, "true")?;
@@ -299,7 +338,7 @@ impl Database {
             connection,
             observation_session: Uuid::new_v4(),
         };
-        database.ensure_schema_version()?;
+        database.ensure_schema_version(legacy_russian, new_profile)?;
         history::ensure_indexes(&database.connection)?;
         if !new_profile {
             Self::ensure_default_settings(&database.connection, &AppSettings::default())?;
@@ -307,7 +346,11 @@ impl Database {
         Ok(database)
     }
 
-    fn ensure_schema_version(&self) -> Result<(), StorageError> {
+    fn ensure_schema_version(
+        &self,
+        legacy_russian: bool,
+        new_profile: bool,
+    ) -> Result<(), StorageError> {
         let applied_at_utc = now_utc()?;
         self.connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (1, ?1)",
@@ -320,9 +363,13 @@ impl Database {
         let add_steam = !self.settings_column_exists("steam_notifications_enabled")?;
         let add_epic = !self.settings_column_exists("epic_games_notifications_enabled")?;
         let add_gog = !self.settings_column_exists("gog_notifications_enabled")?;
+        let add_mobile = !self.settings_column_exists("mobile_games_notifications_enabled")?;
+        let add_date_format = !self.settings_column_exists("date_format")?;
+        let add_time_format = !self.settings_column_exists("time_format")?;
         let add_zeros = !self.settings_column_exists("zeros_enabled")?;
         let add_free_steam_keys = !self.settings_column_exists("free_steam_keys_enabled")?;
         let add_gamer_power = !self.settings_column_exists("gamer_power_enabled")?;
+        let add_fanatical = !self.settings_column_exists("fanatical_enabled")?;
         let add_start_in_tray = !self.settings_column_exists("start_in_tray")?;
         let add_autostart_target = !self.settings_column_exists("autostart_target")?;
         let add_automatic_update_checks =
@@ -413,12 +460,12 @@ impl Database {
         }
         if add_log_max_file_size {
             transaction.execute(
-                "ALTER TABLE settings ADD COLUMN log_max_file_size_mb INTEGER NOT NULL DEFAULT 2 CHECK (log_max_file_size_mb BETWEEN 1 AND 100)", [],
+                "ALTER TABLE settings ADD COLUMN log_max_file_size_mb INTEGER NOT NULL DEFAULT 5 CHECK (log_max_file_size_mb BETWEEN 1 AND 100)", [],
             )?;
         }
         if add_log_file_count {
             transaction.execute(
-                "ALTER TABLE settings ADD COLUMN log_file_count INTEGER NOT NULL DEFAULT 1 CHECK (log_file_count BETWEEN 1 AND 10)", [],
+                "ALTER TABLE settings ADD COLUMN log_file_count INTEGER NOT NULL DEFAULT 3 CHECK (log_file_count BETWEEN 1 AND 10)", [],
             )?;
         }
         if add_log_directory {
@@ -587,11 +634,6 @@ impl Database {
                 "ALTER TABLE settings ADD COLUMN steam_db_enabled INTEGER NOT NULL DEFAULT 0 CHECK (steam_db_enabled IN (0, 1))",
             ),
             (
-                "settings",
-                "fanatical_enabled",
-                "ALTER TABLE settings ADD COLUMN fanatical_enabled INTEGER NOT NULL DEFAULT 0 CHECK (fanatical_enabled IN (0, 1))",
-            ),
-            (
                 "campaigns",
                 "expires_at_utc",
                 "ALTER TABLE campaigns ADD COLUMN expires_at_utc TEXT",
@@ -615,6 +657,35 @@ impl Database {
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (20, ?1)",
             [&applied_at_utc],
         )?;
+        // Old Epic reconciliation may visit members during the same migration.
+        // Provide the device information before it can match a PC campaign.
+        if add_mobile {
+            transaction.execute(
+                "ALTER TABLE settings ADD COLUMN mobile_games_notifications_enabled INTEGER NOT NULL DEFAULT 0 CHECK (mobile_games_notifications_enabled IN (0, 1))",
+                [],
+            )?;
+        }
+        if add_date_format {
+            transaction.execute(
+                "ALTER TABLE settings ADD COLUMN date_format TEXT NOT NULL DEFAULT 'dmy' CHECK (date_format IN ('dmy','mdy','ymd'))",
+                [],
+            )?;
+            transaction.execute(
+                "UPDATE settings SET date_format='mdy' WHERE NOT COALESCE(language_code='ru',?1)",
+                [legacy_russian],
+            )?;
+        }
+        if add_time_format {
+            transaction.execute(
+                "ALTER TABLE settings ADD COLUMN time_format TEXT NOT NULL DEFAULT 'h24' CHECK (time_format IN ('h24','h12'))",
+                [],
+            )?;
+            transaction.execute(
+                "UPDATE settings SET time_format='h12' WHERE NOT COALESCE(language_code='ru',?1)",
+                [legacy_russian],
+            )?;
+        }
+        mobile::migrate(&transaction)?;
         let migrated = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=21)",
             [],
@@ -660,6 +731,21 @@ impl Database {
                 [],
             )?;
         }
+        if add_fanatical {
+            transaction.execute(
+                "ALTER TABLE settings ADD COLUMN fanatical_enabled INTEGER NOT NULL DEFAULT 0 CHECK (fanatical_enabled IN (0, 1))",
+                [],
+            )?;
+            if cfg!(windows) {
+                transaction.execute("UPDATE settings SET fanatical_enabled = 1", [])?;
+                // A newly introduced source must not announce already active offers.
+                transaction.execute(
+                    "INSERT INTO source_initial_policy(source, mode) VALUES(?1, 'silent')
+                     ON CONFLICT(source) DO UPDATE SET mode = 'silent'",
+                    [GiveawaySource::Fanatical.storage_name()],
+                )?;
+            }
+        }
         transaction.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (25, ?1)",
             [&applied_at_utc],
@@ -670,6 +756,41 @@ impl Database {
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (26, ?1)",
             [&applied_at_utc],
         )?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (27, ?1)",
+            [&applied_at_utc],
+        )?;
+        if transaction.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (28, ?1)",
+            [&applied_at_utc],
+        )? != 0
+            && !new_profile
+        {
+            for column in ["log_error_enabled", "log_warn_enabled", "log_info_enabled"] {
+                if !self.settings_column_exists(column)? {
+                    transaction.execute(
+                        &format!(
+                            "ALTER TABLE settings ADD COLUMN {column} INTEGER NOT NULL DEFAULT 1 CHECK ({column} IN (0, 1))"
+                        ),
+                        [],
+                    )?;
+                }
+            }
+            // Reuse the old verbose flag for DEBUG. Reset it only on upgrade.
+            transaction.execute(
+                "UPDATE settings SET verbose_logging = 1, log_error_enabled = 1,
+                    log_warn_enabled = 1, log_info_enabled = 1",
+                [],
+            )?;
+        }
+        if transaction.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (29, ?1)",
+            [&applied_at_utc],
+        )? != 0
+        {
+            campaigns::titles::migrate_gamer_power_titles(&transaction)?;
+            campaigns::pairs::migrate(&transaction)?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -698,9 +819,10 @@ impl Database {
                 log_max_file_size_mb, log_file_count, log_directory, automatic_update_checks,
                 games_for_farm_adult_notifications_enabled, zeros_enabled, free_steam_keys_enabled,
                 gamer_power_enabled, steam_db_enabled, epic_games_store_enabled, epic_games_country,
-                fanatical_enabled
+                fanatical_enabled, mobile_games_notifications_enabled, date_format, time_format,
+                log_error_enabled, log_warn_enabled, log_info_enabled
             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22, ?23, ?24, ?25)"#,
+                ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)"#,
             params![
                 defaults.check_interval_minutes,
                 defaults.http_timeout_seconds,
@@ -711,7 +833,7 @@ impl Database {
                 defaults.start_at_login,
                 defaults.keep_running_in_tray,
                 defaults.language_code,
-                defaults.verbose_logging,
+                defaults.log_levels.debug,
                 defaults
                     .initial_sync_mode
                     .map(InitialSyncMode::storage_name),
@@ -729,6 +851,12 @@ impl Database {
                 defaults.epic_games_store_enabled,
                 defaults.epic_games_country,
                 defaults.fanatical_enabled,
+                defaults.mobile_games_notifications_enabled,
+                defaults.date_format.storage_name(),
+                defaults.time_format.storage_name(),
+                defaults.log_levels.error,
+                defaults.log_levels.warn,
+                defaults.log_levels.info,
             ],
         )?;
         Ok(())
@@ -746,7 +874,9 @@ impl Database {
                     source_check_intervals_json, autostart_target, automatic_update_checks,
                     games_for_farm_adult_notifications_enabled, gamer_power_enabled,
                     epic_games_store_enabled, epic_games_country, steam_db_enabled,
-                    (SELECT value FROM app_metadata WHERE key = ?1), fanatical_enabled
+                    (SELECT value FROM app_metadata WHERE key = ?1), fanatical_enabled,
+                    mobile_games_notifications_enabled, date_format, time_format,
+                    log_error_enabled, log_warn_enabled, log_info_enabled
                 FROM settings WHERE id = 1"#,
                 [SOURCE_DISPLAY_ORDER_KEY],
                 |row| {
@@ -781,6 +911,16 @@ impl Database {
                         epic_games_country: row.get(26)?,
                         steam_db_enabled: row.get(27)?,
                         fanatical_enabled: row.get(29)?,
+                        mobile_games_notifications_enabled: row.get(30)?,
+                        date_format: match row.get::<_, String>(31)?.as_str() {
+                            "mdy" => DateFormat::Mdy,
+                            "ymd" => DateFormat::Ymd,
+                            _ => DateFormat::Dmy,
+                        },
+                        time_format: match row.get::<_, String>(32)?.as_str() {
+                            "h12" => TimeFormat::H12,
+                            _ => TimeFormat::H24,
+                        },
                         steam_notifications_enabled: row.get(11)?,
                         epic_games_notifications_enabled: row.get(12)?,
                         gog_notifications_enabled: row.get(15)?,
@@ -794,7 +934,12 @@ impl Database {
                         start_in_tray: row.get(14)?,
                         keep_running_in_tray: row.get(5)?,
                         language_code: row.get(6)?,
-                        verbose_logging: row.get(7)?,
+                        log_levels: LogLevels {
+                            error: row.get(33)?,
+                            warn: row.get(34)?,
+                            info: row.get(35)?,
+                            debug: row.get(7)?,
+                        },
                         log_max_file_size_mb: row.get(16)?,
                         log_file_count: row.get(17)?,
                         log_directory: row.get(18)?,
@@ -911,7 +1056,13 @@ impl Database {
                 epic_games_store_enabled = ?27,
                 epic_games_country = ?28,
                 steam_db_enabled = ?29,
-                fanatical_enabled = ?30
+                fanatical_enabled = ?30,
+                mobile_games_notifications_enabled = ?31,
+                date_format = ?32,
+                time_format = ?33,
+                log_error_enabled = ?34,
+                log_warn_enabled = ?35,
+                log_info_enabled = ?36
             WHERE id = 1"#,
             params![
                 settings.check_interval_minutes,
@@ -923,7 +1074,7 @@ impl Database {
                 settings.start_at_login,
                 settings.keep_running_in_tray,
                 settings.language_code,
-                settings.verbose_logging,
+                settings.log_levels.debug,
                 settings
                     .initial_sync_mode
                     .map(InitialSyncMode::storage_name),
@@ -946,8 +1097,19 @@ impl Database {
                 settings.epic_games_country,
                 settings.steam_db_enabled,
                 settings.fanatical_enabled,
+                settings.mobile_games_notifications_enabled,
+                settings.date_format.storage_name(),
+                settings.time_format.storage_name(),
+                settings.log_levels.error,
+                settings.log_levels.warn,
+                settings.log_levels.info,
             ],
         )?;
+        if previous.mobile_games_notifications_enabled
+            && !settings.mobile_games_notifications_enabled
+        {
+            mobile::suppress_pending(&transaction)?;
+        }
         if let Some(order) = &settings.source_display_order {
             let order = unique_source_display_order(order.iter().copied());
             if order.is_empty() {
@@ -968,26 +1130,33 @@ impl Database {
         {
             games_for_farm_adult::reset(&transaction)?;
         }
-        let choosing_initial_mode = previous.initial_sync_mode.is_none()
-            && settings.initial_sync_mode.is_some()
+        let initial_mode_pending = previous.initial_sync_mode.is_none()
             && !metadata_value(&transaction, TRACKING_INITIALIZED_KEY)?
                 .is_some_and(|value| value == "true")
             && !metadata_value(&transaction, FORCE_SILENT_BASELINE_KEY)?
                 .is_some_and(|value| value == "true");
+        let initial_mode = settings.initial_sync_mode.filter(|_| initial_mode_pending);
         let startup_settings_changed = previous.start_at_login != settings.start_at_login
             || previous.autostart_target != settings.autostart_target
             || previous.start_in_tray != settings.start_in_tray
             || previous.keep_running_in_tray != settings.keep_running_in_tray;
-        if choosing_initial_mode || startup_settings_changed {
+        if initial_mode.is_some() || startup_settings_changed {
             transaction.execute(
                 "DELETE FROM app_metadata WHERE key = ?1",
                 [STARTUP_SETUP_PENDING_KEY],
             )?;
         }
         for source in GiveawaySource::ALL {
-            if choosing_initial_mode && settings.allows_source(source) {
-                transaction.execute("INSERT INTO source_initial_policy(source,mode) VALUES(?1,?2) ON CONFLICT(source) DO UPDATE SET mode=excluded.mode",params![source.storage_name(),settings.initial_sync_mode.unwrap().storage_name()])?;
-            } else if settings.allows_source(source) && !previous.allows_source(source) {
+            if !settings.allows_source(source) {
+                continue;
+            }
+            if let Some(mode) = initial_mode {
+                // Preserve a silent first check assigned by a profile migration.
+                transaction.execute(
+                    "INSERT OR IGNORE INTO source_initial_policy(source, mode) VALUES(?1, ?2)",
+                    params![source.storage_name(), mode.storage_name()],
+                )?;
+            } else if !initial_mode_pending && !previous.allows_source(source) {
                 transaction.execute(
                     "INSERT OR IGNORE INTO source_initial_policy(source,mode) VALUES(?1,'silent')",
                     [source.storage_name()],
@@ -1127,15 +1296,22 @@ impl Database {
         }
         let settings = self.settings()?;
         let observation_batch = batch.map(|batch| format!("{}:{batch}", self.observation_session));
-        let mut seen_keys = HashSet::new();
-        let unique_items = items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| seen_keys.insert(item.tracking_key()))
-            .collect::<Vec<_>>();
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut seen_keys = HashSet::new();
+        let mut unique_items = Vec::new();
+        for (position, item) in items.iter().enumerate() {
+            let item = mobile::resolve(&transaction, item)?;
+            if seen_keys.insert(item.tracking_key()) {
+                unique_items.push((position, item));
+            }
+        }
+        if successful_sources.contains(&GiveawaySource::GamerPower) {
+            // Only hold legacy delivery until this source completes a check.
+            // Absent listings keep their old delivery policy.
+            transaction.execute("DELETE FROM legacy_gamer_power_devices", [])?;
+        }
         let is_initialized = metadata_value(&transaction, TRACKING_INITIALIZED_KEY)?
             .is_some_and(|value| value == "true");
         let force_silent = metadata_value(&transaction, FORCE_SILENT_BASELINE_KEY)?
@@ -1237,6 +1413,7 @@ impl Database {
         };
         let mut new_items = Vec::new();
         for (position, item) in unique_items {
+            let item = item.as_ref();
             let adult_item;
             let item = if item.is_hidden_games_for_farm_adult() {
                 let Some(notify) = adult_baseline else {
@@ -1303,7 +1480,13 @@ impl Database {
                         fanatical,
                         campaigns::fanatical::Decision::Merged
                             | campaigns::fanatical::Decision::Ended
-                    ) {
+                    ) || (new_campaign
+                        && campaigns::pairs::reconcile(
+                            &transaction,
+                            &tracking_key,
+                            campaigns::pairs::Check::Discovery,
+                        )?)
+                    {
                         new_campaign = false;
                     }
                 }
@@ -1333,6 +1516,8 @@ impl Database {
                 && notify
                 && settings.allows_source(item.source)
                 && settings.allows_store(item.store)
+                && (!item.mobile_platforms.is_mobile()
+                    || settings.mobile_games_notifications_enabled)
             {
                 let id = Uuid::new_v4().to_string();
                 transaction.execute(
@@ -1464,7 +1649,7 @@ impl Database {
         // A late failed response must never undo another alias' successful OS
         // delivery recorded while a campaign was being merged.
         Ok(self.connection.execute("UPDATE notification_history SET delivery_state='pending',delivery_attempts=delivery_attempts+1,last_delivery_error=?1
-            WHERE id=?2 AND delivery_state!='delivered'",params![error,id])?>0)
+            WHERE id=?2 AND delivery_state NOT IN ('delivered','suppressed')",params![error,id])?>0)
     }
 
     pub fn mark_notification_read(&self, id: &str) -> Result<bool, StorageError> {
@@ -1634,6 +1819,7 @@ fn notification_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Notificati
         origin_name: None,
         detected_sources: Vec::new(),
         store: GameStore::from_storage_name(&row.get::<_, String>(11)?),
+        mobile_platforms: Default::default(),
         id: row.get(0)?,
         tracking_key: row.get(1)?,
         source: row.get(2)?,

@@ -29,6 +29,7 @@ fn offer(
         url: format!("https://store.epicgames.com/p/{slug}"),
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
+        mobile_platforms: Default::default(),
         details: Some(end.format(&Rfc3339).unwrap()),
     }
 }
@@ -52,6 +53,7 @@ fn gamer_power(id: &str, slug: &str, title: &str) -> GiveawayItem {
         url: format!("https://www.gamerpower.com/open/{slug}-giveaway"),
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }
@@ -64,6 +66,7 @@ fn givee(id: u32) -> GiveawayItem {
         url: format!("https://givee.club/en/event/{id}"),
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }
@@ -284,6 +287,7 @@ fn confirmed_wrapper_aliases_survive_epic_canonicalization_and_retargeting() {
             url: "https://www.freesteamkeys.com/open/42/".into(),
             kind: GiveawayKind::Giveaway,
             store: GameStore::Steam,
+            mobile_platforms: Default::default(),
             details: None,
         };
         database

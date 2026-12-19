@@ -31,6 +31,10 @@ Examples:
   giveaway-scout-cli read 123e4567-e89b-42d3-a456-426614174000
   giveaway-scout-cli open 123e4567-e89b-42d3-a456-426614174000
   giveaway-scout-cli config set sourceCheckIntervals.giveeClub 30
+  giveaway-scout-cli config set mobileGamesNotificationsEnabled true
+  giveaway-scout-cli config set dateFormat dmy
+  giveaway-scout-cli config set timeFormat h24
+  giveaway-scout-cli config set logLevels.debug false
   giveaway-scout-cli config set autostartTarget cli
   giveaway-scout-cli config set startAtLogin true
 
@@ -38,10 +42,16 @@ Copy the full record ID from history or a console notification.
 read marks a record after successful output; open after the browser launcher succeeds.
 read --all affects the entire history and accepts no filters.
 Source names: freeSteamKeys, giveeClub, gamesForFarm, zeros, gamerPower, epicGamesStore, steamDb, fanatical
-Fanatical monitoring requires Windows and WebView2. Enable it with config set fanaticalEnabled true.
+Fanatical is enabled by default on Windows and requires WebView2.
+Use config set fanaticalEnabled false to disable it.
 Set epicGamesCountry to your Epic store country (e.g. US) before enabling epicGamesStoreEnabled.
 GamerPower data provided by https://www.gamerpower.com/
 Stores: steam, epicGames, gog, unknown
+Text output uses local time with dateFormat (dmy, mdy, ymd) and timeFormat (h24, h12).
+JSON timestamps stay in UTC.
+Set logLevels.error, logLevels.warn, logLevels.info and logLevels.debug independently
+to true or false for file and console logs. All four are enabled by default.
+verboseLogging is an alias for logLevels.debug.
 Current items are silently remembered on the first run unless notify-current is selected.
 GUI and CLI use the same profile in turn; quit the other program first.
 ";

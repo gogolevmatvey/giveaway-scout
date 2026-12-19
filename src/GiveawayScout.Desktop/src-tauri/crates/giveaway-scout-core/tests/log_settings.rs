@@ -1,22 +1,104 @@
-use giveaway_scout_core::{AppSettings, Database, GameStore, GiveawaySource, StorageError};
+use giveaway_scout_core::{
+    AppSettings, Database, GameStore, GiveawaySource, LogLevels, StorageError,
+};
 use rusqlite::Connection;
 use std::path::Path;
 
 #[test]
 fn new_profiles_and_older_json_use_log_defaults() {
     let settings = Database::open_in_memory().unwrap().settings().unwrap();
-    assert_eq!(settings.log_max_file_size_mb, 2);
-    assert_eq!(settings.log_file_count, 1);
+    assert_eq!(settings.log_max_file_size_mb, 5);
+    assert_eq!(settings.log_file_count, 3);
     assert_eq!(settings.log_directory, None);
 
     let mut old_json = serde_json::to_value(&settings).unwrap();
-    for key in ["logMaxFileSizeMb", "logFileCount", "logDirectory"] {
+    assert_eq!(
+        old_json["logLevels"],
+        serde_json::json!({"error": true, "warn": true, "info": true, "debug": true})
+    );
+    assert!(old_json.get("verboseLogging").is_none());
+    for key in [
+        "logLevels",
+        "logMaxFileSizeMb",
+        "logFileCount",
+        "logDirectory",
+    ] {
         old_json.as_object_mut().unwrap().remove(key);
     }
+    old_json["verboseLogging"] = false.into();
     assert_eq!(
         serde_json::from_value::<AppSettings>(old_json).unwrap(),
         settings
     );
+}
+
+#[test]
+fn log_levels_are_independent_and_survive_reopening_the_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("profile.db");
+    let mut settings = AppSettings::default();
+    for mask in 0..16 {
+        settings.log_levels = LogLevels {
+            error: mask & 1 != 0,
+            warn: mask & 2 != 0,
+            info: mask & 4 != 0,
+            debug: mask & 8 != 0,
+        };
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(json).unwrap(),
+            settings
+        );
+        Database::open(&path)
+            .unwrap()
+            .update_settings(&settings)
+            .unwrap();
+        assert_eq!(Database::open(&path).unwrap().settings().unwrap(), settings);
+    }
+}
+
+#[test]
+fn v28_enables_all_levels_once_preserving_limits_directory_and_fanatical_preference() {
+    for (verbose, size, count) in [(false, 2, 1), (true, 23, 7)] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("profile.db");
+        let mut settings = AppSettings {
+            log_max_file_size_mb: size,
+            log_file_count: count,
+            log_directory: Some(temp.path().join("logs").to_str().unwrap().to_owned()),
+            fanatical_enabled: verbose,
+            mobile_games_notifications_enabled: true,
+            ..AppSettings::default()
+        };
+        settings.log_levels.debug = verbose;
+        Database::open(&path)
+            .unwrap()
+            .update_settings(&settings)
+            .unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE settings DROP COLUMN log_error_enabled;
+                 ALTER TABLE settings DROP COLUMN log_warn_enabled;
+                 ALTER TABLE settings DROP COLUMN log_info_enabled;
+                 DELETE FROM schema_migrations WHERE version=28;",
+            )
+            .unwrap();
+
+        let db = Database::open(&path).unwrap();
+        settings.log_levels = LogLevels::default();
+        assert_eq!(db.settings().unwrap(), settings);
+        settings.log_levels.debug = false;
+        settings.log_levels.info = false;
+        db.update_settings(&settings).unwrap();
+        drop(db);
+        assert_eq!(Database::open(&path).unwrap().settings().unwrap(), settings);
+        let debug: bool = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT verbose_logging FROM settings", [], |row| row.get(0))
+            .unwrap();
+        assert!(!debug);
+    }
 }
 
 fn v9_profile(path: &Path) -> AppSettings {
@@ -26,7 +108,6 @@ fn v9_profile(path: &Path) -> AppSettings {
     settings.givee_club_enabled = false;
     settings.start_at_login = true;
     settings.start_in_tray = true;
-    settings.verbose_logging = true;
     settings.language_code = Some("en".into());
     database.update_settings(&settings).unwrap();
     drop(database);

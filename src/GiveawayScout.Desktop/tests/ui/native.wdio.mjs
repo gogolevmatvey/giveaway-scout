@@ -59,6 +59,13 @@ async function selectSettingsSection(browser, section) {
   await waitUntil(async()=>await tab.getAttribute('aria-selected')==='true','settings section '+section);
   await browser.$(`#settings-panel-${section}`).waitForDisplayed();
 }
+async function checkCompactSourceCards(browser) {
+  const heights=await browser.execute(()=>['steamDb','freeSteamKeys','zeros','fanatical'].map(source=>
+    document.querySelector('[data-source-setting="'+source+'"]').getBoundingClientRect().height));
+  assert.ok(heights[0]>0 && Math.max(...heights)-Math.min(...heights)<=1,'compact source card heights '+heights);
+  assert.equal(await browser.$('[data-source-setting="zeros"] .source-setting-note, [data-source-setting="fanatical"] .source-setting-note').isExisting(),false);
+  assert.equal(await browser.$('#source-enabled-fanatical').getAttribute('aria-describedby'),null);
+}
 async function openTechnicalDetails(browser) {
   const details=browser.$('.settings-technical-details');
   if(await details.getAttribute('open')===null) {
@@ -375,7 +382,7 @@ test('real Rust and SQLite: baseline, new giveaway, no duplicate, settings and h
   assert.equal(initialSettings.epicGamesStoreEnabled,false);
   assert.equal(initialSettings.epicGamesCountry,null);
   assert.equal(initialSettings.steamDbEnabled,true);
-  assert.equal(initialSettings.fanaticalEnabled,false);
+  assert.equal(initialSettings.fanaticalEnabled,true);
   assert.equal(initialSettings.zerosEnabled,true);
   assert.equal((await snapshot()).counts.trackedGiveaways,3);
   assert.equal((await snapshot()).counts.notificationHistory,0);
@@ -650,26 +657,7 @@ test('native settings footer stays visible; dirty draft is protected and localiz
       await app.browser.saveScreenshot(path.join(controlsReport,language+'-'+width+'x'+height+'-sources-clean.png'));
       const zeros=app.browser.$('#source-enabled-zeros');
       assert.equal(await zeros.isSelected(),true);
-      if(width===960||width===1100) {
-        const scrollTop=await app.browser.execute(()=>document.querySelector('.settings-content').scrollTop);
-        if(height!==600) await setClientSize(app.browser,width,600);
-        const details=app.browser.$('[data-source-setting="zeros"] .settings-explanation');
-        const summary=details.$('summary');
-        await summary.scrollIntoView({block:'center'});
-        assert.equal(await summary.getText(),language==='ru'?'Подробнее о соединении':'Connection details');
-        await summary.click();
-        const explanation=details.$('p');
-        await explanation.waitForDisplayed();
-        assert.equal(await explanation.getText(),language==='ru'
-          ?'Лента загружается через защищённый WebSocket (WSS). Ссылки открываются по HTTPS.'
-          :'The feed uses a secure WebSocket (WSS). Links open over HTTPS.');
-        await explanation.scrollIntoView({block:'nearest'});
-        await app.browser.saveScreenshot(path.join(controlsReport,`${language}-${width}x600-zeros-connection.png`));
-        await summary.scrollIntoView({block:'nearest'});
-        await summary.click();
-        if(height!==600) await setClientSize(app.browser,width,height);
-        await app.browser.execute(offset=>{document.querySelector('.settings-content').scrollTop=offset;},scrollTop);
-      }
+      await checkCompactSourceCards(app.browser);
       await app.browser.$('label[for="source-enabled-zeros"] > span').click();
       await app.browser.$('#check-interval-freeSteamKeys').setValue('1');
       await app.browser.execute(()=>document.querySelector('#source-enabled-freeSteamKeys').focus());
@@ -800,6 +788,127 @@ test('FlaUI invokes Settings and Close settings in this test process only',async
   await app.browser.$('[role="dialog"]').waitForExist({reverse:true});
 },{timeout:30_000});
 
+test('native log levels apply on save and persist with Windows source defaults',async()=>{
+  const profile=await createProfile(),evidence=path.join(report,'log-levels');
+  await fs.mkdir(evidence);
+  const all={error:true,warn:true,info:true,debug:true};
+  const none={error:false,warn:false,info:false,debug:false};
+  const partial={...all,warn:false,debug:false};
+  const layouts=[];
+  let target;
+  try {
+    target=await launchApp(profile,{epicGamesRegion:'US'});
+    const {browser}=target;
+    await waitUntil(async()=>{
+      const {monitor}=await snapshot(target);
+      return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc!==null;
+    },'first check with Fanatical');
+    const {settings}=await snapshot(target);
+    assert.deepEqual(settings.logLevels,all);
+    assert.equal(settings.fanaticalEnabled,true);
+    assert.equal(settings.sourceCheckIntervals.fanatical,60);
+    assert.deepEqual(await browser.execute(()=>[...document.querySelectorAll('.source-entry[data-source]')]
+      .slice(-3).map(row=>row.dataset.source)),['zeros','fanatical','epicGamesStore']);
+    assert.equal(await browser.$('[data-source="fanatical"] .source-row').getAttribute('aria-checked'),'true');
+    const log=path.join(profile,'logs','Giveaway Scout.log');
+    // WebDriver treats a top-level error property as a protocol failure.
+    const levels=async()=>Object.fromEntries(await browser.execute(()=>[...document.querySelectorAll('.log-level-options input')]
+      .map(input=>[input.id.slice('log-level-'.length),input.checked])));
+    const toggle=async key=>{
+      const checkbox=browser.$('#log-level-'+key);
+      await checkbox.scrollIntoView({block:'nearest'});
+      await checkbox.click();
+    };
+    const open=async()=>{
+      await browser.$('.header-button').click();
+      await selectSettingsSection(browser,'diagnostics');
+      await browser.$('#log-level-error').waitForDisplayed();
+    };
+    const capture=async (language,width,height,state)=>{
+      await setClientSize(browser,width,height);
+      const geometry=await browser.execute(()=>{
+        const card=document.querySelector('#log-levels-title').parentElement;
+        const panel=card.closest('.settings-content');
+        panel.scrollTo({top:0,behavior:'instant'});
+        const rect=panel.getBoundingClientRect();
+        const inputs=[...card.querySelectorAll('input')].map(input=>input.getBoundingClientRect());
+        return {
+          count:inputs.length,
+          fits:inputs.every(box=>box.width>0&&box.top>=rect.top-1&&box.bottom<=rect.bottom+1),
+          overflow:panel.scrollWidth>panel.clientWidth||card.scrollWidth>card.clientWidth,
+        };
+      });
+      layouts.push({language,width,height,state,...geometry});
+      await browser.saveScreenshot(path.join(evidence,language+'-'+width+'x'+height+'-'+state+'.png'));
+      assert.deepEqual(geometry,{count:4,fits:true,overflow:false});
+    };
+    await open();
+    assert.deepEqual(await levels(),all);
+    assert.equal(await browser.$('#log-file-size').getValue(),'5');
+    assert.equal(await browser.$('#log-file-count').getValue(),'3');
+    await toggle('warn');
+    await toggle('debug');
+    assert.deepEqual(await levels(),partial);
+    assert.deepEqual((await snapshot(target)).settings.logLevels,all);
+    await browser.keys('Escape');
+    await browser.$('button=Discard changes').click();
+    await browser.$('.settings-dialog').waitForExist({reverse:true});
+    assert.deepEqual((await snapshot(target)).settings.logLevels,all);
+
+    for(const language of ['en','ru']){
+      if(language==='ru'){
+        await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings}),
+          {...settings,languageCode:language});
+        await waitUntil(()=>browser.execute(()=>document.documentElement.lang==='ru'),'Russian diagnostics');
+      }
+      await setClientSize(browser,language==='en'?1100:760,language==='en'?740:600);
+      await browser.$('.header-button').click();
+      await selectSettingsSection(browser,'sources');
+      await browser.execute(()=>document.querySelector('[data-source-setting="fanatical"]').scrollIntoView({block:'center',behavior:'instant'}));
+      assert.equal(await browser.$('#source-enabled-fanatical').isSelected(),true);
+      assert.equal(await browser.$('#check-interval-fanatical').getValue(),'60');
+      await browser.saveScreenshot(path.join(evidence,language+'-sources.png'));
+      await selectSettingsSection(browser,'diagnostics');
+      assert.deepEqual(await levels(),all);
+      const hint=await browser.$('#log-levels-hint').getText();
+      await capture(language,1100,740,'all');
+      await toggle('warn');
+      await toggle('debug');
+      await capture(language,760,600,'partial');
+      await toggle('error');
+      await toggle('info');
+      assert.deepEqual(await levels(),none);
+      assert.notEqual(await browser.$('#log-levels-hint').getText(),hint);
+      await capture(language,760,600,'off');
+      await saveSettings(browser);
+      assert.deepEqual((await snapshot(target)).settings.logLevels,none);
+      assert.equal((await loggingSnapshot(target)).restartRequired,false);
+      const muted=(await fs.stat(log)).size;
+      await check(target);
+      assert.equal((await fs.stat(log)).size,muted);
+      await open();
+      await toggle('error');
+      await toggle('info');
+      await saveSettings(browser);
+      assert.deepEqual((await snapshot(target)).settings.logLevels,partial);
+      assert.equal((await loggingSnapshot(target)).restartRequired,false);
+      await waitUntil(async()=>(await fs.stat(log)).size>muted,'logging resumes without restart');
+    }
+    await target.stop();target=null;
+    target=await launchApp(profile,{epicGamesRegion:'US'});
+    const saved=(await snapshot(target)).settings;
+    assert.deepEqual(saved.logLevels,partial);
+    assert.equal(saved.fanaticalEnabled,true);
+    await fs.writeFile(path.join(evidence,'result.json'),JSON.stringify({layouts,levels:saved.logLevels},null,2)+'\n');
+  } catch(error) {
+    if(target) await captureLoggingFailure(target,evidence);
+    throw error;
+  } finally {
+    try {if(target) await target.stop();}
+    finally {await preserveProfile(profile,evidence);}
+  }
+},{timeout:120_000});
+
 test('native log folder dialog cancels without edits, selects a draft and applies saved policy after restart',async()=>{
   const folderRoot=await createProfile();
   const folderReport=path.join(report,'log-folder');
@@ -815,8 +924,8 @@ test('native log folder dialog cancels without edits, selects a draft and applie
     const before=await snapshot(folderApp);
     const initial=await loggingSnapshot(folderApp);
     samePath(initial.activeFilePath,defaultFile);
-    assert.equal(initial.maxFileSizeMb,2);
-    assert.equal(initial.fileCount,1);
+    assert.equal(initial.maxFileSizeMb,5);
+    assert.equal(initial.fileCount,3);
     assert.equal(initial.restartRequired,false);
 
     await openDiagnostics(folderApp.browser);
@@ -847,8 +956,8 @@ test('native log folder dialog cancels without edits, selects a draft and applie
     assert.deepEqual(saved.counts,before.counts);
     const pending=await loggingSnapshot(folderApp);
     assert.equal(pending.restartRequired,true);
-    assert.equal(pending.maxFileSizeMb,2);
-    assert.equal(pending.fileCount,1);
+    assert.equal(pending.maxFileSizeMb,5);
+    assert.equal(pending.fileCount,3);
     samePath(pending.activeFilePath,defaultFile);
     await folderApp.browser.$('.logging-status').waitForDisplayed();
     await folderApp.stop();folderApp=null;
@@ -1724,6 +1833,137 @@ async function seedCorrectedHistory(target,profile) {
   await waitUntil(()=>browser.execute(()=>document.querySelector('.history-item small')?.textContent.includes('Steam · Games for Farm')),'corrected store in history');
 }
 
+test('native mobile filtering and independent date and time formats',async()=>{
+  const profile=await createProfile(), evidence=path.join(report,'display-preferences');
+  await fs.mkdir(evidence);
+  const results=[];
+  let target;
+  try {
+    target=await launchApp(profile,{epicGamesRegion:'US'});
+    const {browser}=target;
+    const state=()=>snapshot(target);
+    const notifications=async()=> (await readEvents(profile)).filter(event=>event.kind==='notification');
+    const choose=async(id,value)=>{
+      const control=browser.$('#'+id);
+      await control.scrollIntoView({block:'center'});
+      await control.click();
+      const option=browser.$('[role="option"][data-value="'+value+'"]');
+      await option.waitForDisplayed();
+      await option.click();
+    };
+    await waitUntil(async()=>{const {monitor}=await state();return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc;},'empty baseline');
+    assert.equal((await state()).settings.mobileGamesNotificationsEnabled,false);
+    await setScenario(profile,'mobileSkipped');
+    await check(target);
+    assert.equal((await state()).counts.notificationHistory,0);
+    assert.equal((await notifications()).length,0);
+    await browser.$('.header-button').click();
+    await selectSettingsSection(browser,'notifications');
+    const toggle=browser.$('#notifications-mobile-games');
+    await toggle.waitForDisplayed();
+    assert.equal(await toggle.isSelected(),false);
+    await browser.saveScreenshot(path.join(evidence,'default-off.png'));
+    await toggle.click();
+    await selectSettingsSection(browser,'application');
+    await choose('date-format','ymd');
+    await choose('time-format','h12');
+    assert.equal(await browser.$('#date-time-preview').getText(),'2026-12-18, 6:05 PM');
+    await saveSettings(browser);
+    assert.equal((await state()).settings.mobileGamesNotificationsEnabled,true);
+    await check(target);
+    assert.equal((await state()).counts.notificationHistory,0,'no replay after opt-in');
+    await setScenario(profile,'mobileEnabled');
+    await check(target);
+    await waitUntil(async()=> (await notifications()).length>=2,'mobile and PC notifications');
+    await check(target);
+    const titles=(await notifications()).map(n=>n.title).sort();
+    assert.deepEqual(titles,['New giveaway: Bread and Fred','The Dark Meadow']);
+    await waitUntil(()=>browser.execute(()=>document.querySelectorAll('.history-list .history-item-main small').length===2),'two history cards');
+    for (const language of ['ru','en']) {
+      await browser.$('.header-button').click();
+      await selectSettingsSection(browser,'application');
+      const index=language==='ru'?1:2;
+      await browser.$('#settings-panel-application .segmented-control button:nth-child('+index+')').click();
+      await saveSettings(browser);
+      await waitUntil(()=>browser.execute(lang=>document.documentElement.lang===lang,language),'interface language');
+      const {settings}=await state();
+      assert.deepEqual([settings.dateFormat,settings.timeFormat],['ymd','h12']);
+      for (const [width,height] of [[760,600],[1100,740]]) {
+        await setClientSize(browser,width,height);
+        await settledHistoryViewport(browser);
+        const prefix=path.join(evidence,language+'-'+width);
+        const data=await browser.execute(()=>{
+          const times=[...document.querySelectorAll('.history-item time')];
+          return {
+            caption:[...document.querySelectorAll('.history-item-main')].find(card=>card.querySelector('strong').textContent==='The Dark Meadow')?.querySelector('small').textContent,
+            lastCheck:document.querySelector('.status-panel span').textContent,
+            times:times.map(t=>t.textContent),
+            overflow:times.some(t=>t.scrollWidth>t.clientWidth+1&&t.clientWidth>0),
+          };
+        });
+        assert.equal(data.caption,'Epic Games · Android, iOS · GamerPower · '+(language==='ru'?'Раздача':'Giveaway'));
+        const stamp=/\d{4}-\d{2}-\d{2}, \d{1,2}:\d{2} [AP]M$/;
+        assert.match(data.lastCheck,stamp);
+        assert.equal(data.times.length,3);
+        for(const entry of data.times) assert.match(entry,stamp);
+        assert.equal(data.overflow,false);
+        await browser.saveScreenshot(prefix+'-history.png');
+        await browser.$('.header-button').click();
+        assert.equal(await browser.$('[data-source="zeros"] .source-row').getAttribute('title'),null);
+        for (const section of ['sources','notifications','application']) {
+          await selectSettingsSection(browser,section);
+          if(section==='sources') {
+            await checkCompactSourceCards(browser);
+            await browser.execute(()=>document.querySelector('[data-source-setting="fanatical"]').scrollIntoView({block:'center',behavior:'instant'}));
+          } else {
+            await browser.execute(()=>document.querySelector('.settings-content').scrollTo(0,0));
+            const removed=section==='notifications'?'.store-notification-options ~ details':'[aria-labelledby="language-heading"] .setting-hint';
+            assert.equal(await browser.$(removed).isExisting(),false);
+          }
+          const fits=await browser.execute(()=>[...document.querySelectorAll('.settings-panel:not([hidden]) .setting-card-block, .settings-content')].every(el=>el.scrollWidth<=el.clientWidth+1));
+          assert.ok(fits,'settings fit '+prefix+' '+section);
+          await browser.saveScreenshot(prefix+'-'+section+'.png');
+        }
+        assert.equal(await browser.$('#date-time-preview').getText(),'2026-12-18, 6:05 PM');
+        await saveSettings(browser);
+        results.push({language,width,...data});
+      }
+    }
+    await browser.$('.header-button').click();
+    await selectSettingsSection(browser,'sources');
+    for (const source of ['zeros','fanatical']) {
+      const checkbox=browser.$('#source-enabled-'+source);
+      await checkbox.scrollIntoView({block:'center'});
+      await checkbox.click();
+    }
+    await selectSettingsSection(browser,'notifications');
+    await browser.$('#notifications-steam').click();
+    await saveSettings(browser);
+    const saved=(await state()).settings;
+    assert.deepEqual([saved.zerosEnabled,saved.fanaticalEnabled,saved.steamNotificationsEnabled],[false,false,false]);
+    await browser.$('.header-button').click();
+    await selectSettingsSection(browser,'application');
+    await browser.$('[data-testid="restore-default-settings"]').click();
+    await waitUntil(()=>browser.execute(()=>!document.querySelector('#notifications-mobile-games').checked),'mobile default in draft');
+    await browser.$('.settings-footer .dialog-actions .secondary-button').click();
+    await browser.$('button=Discard changes').click();
+    assert.equal((await state()).settings.mobileGamesNotificationsEnabled,true);
+    await target.stop();
+    target=undefined;
+    target=await launchApp(profile,{epicGamesRegion:'US'});
+    const reopened=await state();
+    assert.deepEqual([reopened.settings.dateFormat,reopened.settings.timeFormat,reopened.settings.mobileGamesNotificationsEnabled],['ymd','h12',true]);
+    assert.equal(reopened.counts.notificationHistory,2);
+    await fs.writeFile(path.join(evidence,'result.json'),JSON.stringify({results,titles},null,2)+'\n');
+  } catch(error) {
+    if(target) await target.browser.saveScreenshot(path.join(evidence,'failure.png')).catch(()=>{});
+    throw error;
+  } finally {
+    try {if(target) await target.stop();}
+    finally {await preserveProfile(profile,evidence);}
+  }
+},{timeout:150_000});
+
 test('native saved data and download progress use decimal sizes in both languages',async()=>{
   const profile=await createProfile(),evidence=path.join(report,'data-sizes');
   await fs.mkdir(evidence);
@@ -2139,9 +2379,9 @@ async function captureSettingsHeadings(browser,language,prefix) {
   const toggle=browser.$('#source-enabled-fanatical');
   await browser.execute(()=>document.querySelector('[data-source-setting="fanatical"]').scrollIntoView({block:'center',behavior:'instant'}));
   assert.equal(await toggle.isEnabled(),true);
-  assert.equal(await toggle.isSelected(),false);
+  assert.equal(await toggle.isSelected(),true);
   assert.equal(await browser.$('#check-interval-fanatical').getValue(),'60');
-  assert.match(await browser.$('#fanatical-hint').getText(),language==='ru'?/без входа/:/without signing in/);
+  await checkCompactSourceCards(browser);
   const sourceFits=await browser.execute(()=>{
     const card=document.querySelector('[data-source-setting="fanatical"]');
     const area=card.closest('.settings-content').getBoundingClientRect(),box=card.getBoundingClientRect();
@@ -2208,7 +2448,7 @@ async function captureSettingsHeadings(browser,language,prefix) {
 async function captureFanaticalHistory(browser,record,language,prefix) {
   const source=browser.$('[data-source="fanatical"] .source-row');
   await browser.execute(()=>document.querySelector('[data-source="epicGamesStore"]').scrollIntoView({block:'end',behavior:'instant'}));
-  assert.equal(await source.getAttribute('aria-checked'),'false');
+  assert.equal(await source.getAttribute('aria-checked'),'true');
   assert.equal(await source.$('div > span').getText(),'Steam');
   const viewport=await settledHistoryViewport(browser);
   const row=viewport.visible.find(item=>item.id===record.id);
@@ -2242,15 +2482,15 @@ async function checkDirectFanatical(evidence) {
     await waitUntil(async()=>{
       const {monitor}=await snapshot(target);
       return !monitor.isChecking&&monitor.lastSuccessfulCheckUtc!==null;
-    },'baseline before enabling Fanatical');
+    },'baseline with Fanatical enabled');
     const history=()=>browser.execute(()=>window.__TAURI_INTERNALS__.invoke('get_notification_history'));
     const toasts=async()=>(await readEvents(profile)).filter(event=>event.kind==='notification');
     const row=browser.$('[data-source="fanatical"] .source-row');
     const initial=(await snapshot(target)).settings;
-    assert.equal(initial.fanaticalEnabled,false);
+    assert.equal(initial.fanaticalEnabled,true);
     assert.equal(initial.sourceCheckIntervals.fanatical,60);
     await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings}),
-      {...initial,languageCode:'ru',gamerPowerEnabled:true,freeSteamKeysEnabled:true});
+      {...initial,languageCode:'ru',gamerPowerEnabled:true,freeSteamKeysEnabled:true,fanaticalEnabled:false});
     await waitUntil(()=>browser.execute(()=>document.documentElement.lang==='ru'),'Russian language');
     await setClientSize(browser,760,600);
     await browser.$('.header-button').click();
@@ -2304,6 +2544,53 @@ async function checkDirectFanatical(evidence) {
     try {if(target) await target.stop();}
     finally {await preserveProfile(profile,evidence);}
   }
+}
+
+async function checkSteamPairs(target,profile,evidence) {
+  const {browser}=target;
+  const settings=(await snapshot(target)).settings;
+  assert.equal(settings.steamDbEnabled,false);
+  assert.equal(settings.languageCode,'en');
+  const history=()=>browser.execute(()=>window.__TAURI_INTERNALS__.invoke('get_notification_history'));
+  const notifications=async()=>(await readEvents(profile)).filter(event=>event.kind==='notification');
+  const before=(await history()).length,previousToasts=(await notifications()).length;
+  await setScenario(profile,'steamPairs');
+  await check(target);
+  await check(target);
+  await waitUntil(async()=>(await notifications()).length>=previousToasts+2,'Two new giveaways from four listings');
+  const records=await history();
+  assert.equal(records.length,before+2);
+  const titles=['Breathedge','Vampire Party'];
+  const cards=records.filter(record=>titles.includes(record.title));
+  assert.deepEqual(cards.map(card=>card.title).sort(),titles);
+  for(const card of cards) {
+    assert.deepEqual(card.detectedSources,['freeSteamKeys','gamerPower']);
+    assert.equal(card.url,card.title==='Breathedge'
+      ? 'https://www.fanatical.com/en/game/breathedge'
+      : 'https://store.steampowered.com/app/5711280/');
+  }
+  await browser.execute(()=>document.querySelector('.history-list').scrollTo(0,0));
+  await waitUntil(()=>browser.execute(ids=>ids.every(id=>document.querySelector('[data-notification-id="'+id+'"]')),
+    cards.map(card=>card.id)),'Both Steam cards displayed');
+  for(const language of ['en','ru']) {
+    if(language!==settings.languageCode) {
+      await browser.execute(settings=>window.__TAURI_INTERNALS__.invoke('update_settings',{settings}),{...settings,languageCode:language});
+    }
+    await waitUntil(()=>browser.execute(lang=>document.documentElement.lang===lang,language),'Steam pairs language '+language);
+    for(const [width,height] of [[1100,740],[760,600]]) {
+      await setClientSize(browser,width,height);
+      const viewport=await settledHistoryViewport(browser);
+      await browser.saveScreenshot(path.join(evidence,language+'-'+width+'x'+height+'-pairs.png'));
+      for(const card of cards) {
+        const row=viewport.visible.find(item=>item.id===card.id);
+        assert.ok(row&&row.top>=-1&&row.bottom<=viewport.height+1,'Merged card fits inside history: '+card.title);
+        assert.equal(row.title,card.title);
+      }
+    }
+  }
+  const toasts=(await notifications()).slice(previousToasts).map(event=>event.title).sort();
+  assert.deepEqual(toasts,titles.map(title=>'New giveaway: '+title));
+  return {cards,toasts};
 }
 
 test('native notification titles keep store and type in the history captions',async()=>{
@@ -2389,7 +2676,8 @@ test('native notification titles keep store and type in the history captions',as
     }
     await browser.$('[data-notification-id="'+merged.id+'"] .history-open').click();
     await waitUntil(async()=>(await readEvents(titleRoot)).some(event=>event.kind==='openUrl'&&event.url===merged.url),'Open Fanatical from merged card');
-    await fs.writeFile(path.join(evidence,'result.json'),JSON.stringify({toasts,measurements,fanaticalToasts,layouts},null,2)+'\n');
+    const steamPairs=await checkSteamPairs(target,titleRoot,evidence);
+    await fs.writeFile(path.join(evidence,'result.json'),JSON.stringify({toasts,measurements,fanaticalToasts,layouts,steamPairs},null,2)+'\n');
   } catch(error) {
     if(target) await target.browser.saveScreenshot(path.join(evidence,'failure.png')).catch(()=>{});
     throw error;
@@ -2714,7 +3002,10 @@ test('restore defaults keeps the native profile until saving and persists Rust d
     assert.equal(defaults.logDirectory,null);
     assert.equal(defaults.gamerPowerEnabled,true);
     assert.equal(defaults.steamDbEnabled,true);
-    assert.equal(defaults.fanaticalEnabled,false);
+    assert.equal(defaults.fanaticalEnabled,true);
+    assert.deepEqual(defaults.logLevels,{error:true,warn:true,info:true,debug:true});
+    assert.equal(defaults.logFileCount,3);
+    assert.equal(defaults.logMaxFileSizeMb,5);
     assert.equal(defaults.zerosEnabled,true);
     assert.equal(defaults.epicGamesStoreEnabled,true);
     assert.equal(defaults.epicGamesCountry,'US');
@@ -2733,8 +3024,9 @@ test('restore defaults keeps the native profile until saving and persists Rust d
       ...initial,
       sourceCheckIntervals:{...initial.sourceCheckIntervals,freeSteamKeys:15,giveeClub:45},
       httpTimeoutSeconds:60,httpRetryCount:4,epicGamesCountry:'DE',epicGamesStoreEnabled:false,
-      gamerPowerEnabled:false,steamDbEnabled:false,zerosEnabled:false,
-      automaticUpdateChecks:false,logMaxFileSizeMb:7,logFileCount:3,logDirectory:customLogs,
+      gamerPowerEnabled:false,steamDbEnabled:false,zerosEnabled:false,fanaticalEnabled:false,
+      logLevels:{error:true,warn:false,info:true,debug:false},
+      automaticUpdateChecks:false,logMaxFileSizeMb:7,logFileCount:1,logDirectory:customLogs,
     }});
     await resetApp.stop();resetApp=null;
     resetApp=await launchApp(resetRoot,{epicGamesRegion:'US'});

@@ -10,6 +10,8 @@ const scenarios=[
   ['history-focus','native history shows focus rings for keyboard navigation and none for mouse scrolling'],
   ['notification-titles','native notification titles keep store and type in the history captions'],
   ['data-sizes','native saved data and download progress use decimal sizes in both languages'],
+  ['log-levels','(?:native log levels .*|native Windows log rotation .*|restore defaults keeps the native profile .*)'],
+  ['display-preferences','native mobile filtering and independent date and time formats'],
 ];
 const selected=scenarios.filter(([name])=>args.includes(`--${name}-only`));
 const switches=scenarios.map(([name])=>`--${name}-only`);

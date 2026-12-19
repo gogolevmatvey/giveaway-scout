@@ -381,6 +381,7 @@ mod tests {
             free_steam_keys_enabled: true,
             gamer_power_enabled: false,
             steam_db_enabled: false,
+            fanatical_enabled: false,
             ..AppSettings::default()
         }
     }

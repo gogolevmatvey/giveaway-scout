@@ -9,6 +9,8 @@ param(
     [switch]$HistoryFocusOnly,
     [switch]$NotificationTitlesOnly,
     [switch]$DataSizesOnly,
+    [switch]$DisplayPreferencesOnly,
+    [switch]$LogLevelsOnly,
     [switch]$UninstallConfirmation
 )
 
@@ -19,7 +21,9 @@ if ($env:OS -ne 'Windows_NT') { throw 'Run this script from Windows on the Hyper
 if ($HistoryFocusOnly -and $Suite -ne 'NativeUi') { throw '-HistoryFocusOnly applies only to NativeUi.' }
 if ($NotificationTitlesOnly -and $Suite -ne 'NativeUi') { throw '-NotificationTitlesOnly applies only to NativeUi.' }
 if ($DataSizesOnly -and $Suite -ne 'NativeUi') { throw '-DataSizesOnly applies only to NativeUi.' }
-if (@($HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly).Where({ $_.IsPresent }).Count -gt 1) {
+if ($DisplayPreferencesOnly -and $Suite -ne 'NativeUi') { throw '-DisplayPreferencesOnly applies only to NativeUi.' }
+if ($LogLevelsOnly -and $Suite -ne 'NativeUi') { throw '-LogLevelsOnly applies only to NativeUi.' }
+if (@($HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly, $DisplayPreferencesOnly, $LogLevelsOnly).Where({ $_.IsPresent }).Count -gt 1) {
     throw 'Select only one NativeUi scenario.'
 }
 if ($UninstallConfirmation -and ($Suite -ne 'InstallerUi' -or $Language -eq 'auto')) {
@@ -132,8 +136,8 @@ try {
     $bundleHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
     Copy-Item -LiteralPath $archive -Destination $guestDirectory -ToSession $session
 
-    Invoke-Command -Session $session -ArgumentList $guestDirectory, $bundleHash, $taskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly.IsPresent, $NotificationTitlesOnly.IsPresent, $DataSizesOnly.IsPresent, $UninstallConfirmation.IsPresent -ScriptBlock {
-        param($Directory, $ExpectedHash, $TaskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly, $UninstallConfirmation)
+    Invoke-Command -Session $session -ArgumentList $guestDirectory, $bundleHash, $taskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly.IsPresent, $NotificationTitlesOnly.IsPresent, $DataSizesOnly.IsPresent, $DisplayPreferencesOnly.IsPresent, $LogLevelsOnly.IsPresent, $UninstallConfirmation.IsPresent -ScriptBlock {
+        param($Directory, $ExpectedHash, $TaskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly, $DisplayPreferencesOnly, $LogLevelsOnly, $UninstallConfirmation)
         $ErrorActionPreference = 'Stop'
         $archive = Join-Path $Directory 'bundle.tar'
         if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $ExpectedHash) {
@@ -148,6 +152,8 @@ try {
         if ($HistoryFocusOnly) { $arguments += ' -HistoryFocusOnly' }
         if ($NotificationTitlesOnly) { $arguments += ' -NotificationTitlesOnly' }
         if ($DataSizesOnly) { $arguments += ' -DataSizesOnly' }
+        if ($DisplayPreferencesOnly) { $arguments += ' -DisplayPreferencesOnly' }
+        if ($LogLevelsOnly) { $arguments += ' -LogLevelsOnly' }
         if ($UninstallConfirmation) { $arguments += ' -UninstallConfirmation' }
         $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $Directory
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -282,6 +288,12 @@ if ($NotificationTitlesOnly -and -not (Test-Path -LiteralPath (Join-Path $runDir
 }
 if ($DataSizesOnly -and -not (Test-Path -LiteralPath (Join-Path $runDirectory 'reports\native\data-sizes\result.json') -PathType Leaf)) {
     throw 'The guest reported success without the data size measurements.'
+}
+if ($DisplayPreferencesOnly -and -not (Test-Path -LiteralPath (Join-Path $runDirectory 'reports\native\display-preferences\result.json') -PathType Leaf)) {
+    throw 'The guest reported success without the display preference measurements.'
+}
+if ($LogLevelsOnly -and -not (Test-Path -LiteralPath (Join-Path $runDirectory 'reports\native\log-levels\result.json') -PathType Leaf)) {
+    throw 'The guest reported success without the log level measurements.'
 }
 if ($Suite -eq 'FanaticalProbe') {
     $receipt = Get-Content -LiteralPath (Join-Path $runDirectory $proof) -Raw -Encoding UTF8 | ConvertFrom-Json

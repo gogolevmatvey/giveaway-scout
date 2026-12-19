@@ -13,6 +13,7 @@ pub use epic_games_store::{
 };
 pub use fanatical::fanatical_giveaway;
 pub use free_steam_keys::{FREE_STEAM_KEYS_FEED_URL, parse_free_steam_keys};
+pub(crate) use gamer_power::mobile_title;
 pub use gamer_power::{GAMER_POWER_FEED_URL, parse_gamer_power};
 pub use games_for_farm::{
     GAMES_FOR_FARM_FEED_URL, parse_games_for_farm, parse_games_for_farm_store,

@@ -6,21 +6,26 @@ import path from 'node:path';
 
 const root = fileURLToPath(new URL('../../dist/', import.meta.url));
 const bridge = `
+const params = new URLSearchParams(location.search);
+const platform = params.get('platform')??'windows';
 const settings = {checkIntervalMinutes:60,sourceCheckIntervals:{freeSteamKeys:60,giveeClub:60,gamesForFarm:60,zeros:60,gamerPower:60,epicGamesStore:60,steamDb:60,fanatical:60},sourceDisplayOrder:[],httpTimeoutSeconds:30,httpRetryCount:2,
 giveeClubEnabled:true,gamesForFarmEnabled:true,zerosEnabled:false,freeSteamKeysEnabled:true,steamNotificationsEnabled:true,
-gamesForFarmAdultNotificationsEnabled:false,gamerPowerEnabled:false,epicGamesStoreEnabled:false,epicGamesCountry:null,steamDbEnabled:false,fanaticalEnabled:false,
+gamesForFarmAdultNotificationsEnabled:false,gamerPowerEnabled:false,epicGamesStoreEnabled:false,epicGamesCountry:null,steamDbEnabled:false,fanaticalEnabled:platform==='windows',
 epicGamesNotificationsEnabled:true, gogNotificationsEnabled: true,notificationSoundEnabled:true,startAtLogin:false,autostartTarget:'gui',
-startInTray:false,keepRunningInTray:false,automaticUpdateChecks:true,languageCode:'en',verboseLogging:false,initialSyncMode:'silent',logMaxFileSizeMb:2,logFileCount:1,logDirectory:null};
-const params = new URLSearchParams(location.search);
+mobileGamesNotificationsEnabled:false,dateFormat:'mdy',timeFormat:'h12',
+startInTray:false,keepRunningInTray:false,automaticUpdateChecks:true,languageCode:'en',initialSyncMode:'silent',
+logLevels:{error:true,warn:true,info:true,debug:true},logMaxFileSizeMb:5,logFileCount:3,logDirectory:null};
 const epicRegion = params.get('epicRegion');
 const defaultSettings = {...structuredClone(settings),gamesForFarmAdultNotificationsEnabled:true,gamerPowerEnabled:true,
   steamDbEnabled:true,zerosEnabled:true,languageCode:null,initialSyncMode:null};
 if(params.has('customSettings')) Object.assign(settings,{
   sourceCheckIntervals:{...settings.sourceCheckIntervals,freeSteamKeys:15,giveeClub:45},
   sourceDisplayOrder:['freeSteamKeys','gamerPower','giveeClub','gamesForFarm','epicGamesStore','zeros','steamDb'],
-  httpTimeoutSeconds:60,httpRetryCount:4,zerosEnabled:true,epicGamesCountry:'DE',
+  httpTimeoutSeconds:60,httpRetryCount:4,zerosEnabled:true,fanaticalEnabled:false,epicGamesCountry:'DE',
   startAtLogin:true,startInTray:true,automaticUpdateChecks:false,initialSyncMode:'notifyCurrent',
-  logMaxFileSizeMb:7,logFileCount:3,logDirectory:'C:/Fixture custom logs',
+  mobileGamesNotificationsEnabled:true,dateFormat:'ymd',timeFormat:'h24',
+  logLevels:{error:true,warn:false,info:true,debug:false},
+  logMaxFileSizeMb:7,logFileCount:1,logDirectory:'C:/Fixture custom logs',
 });
 const firstLaunch = params.get('firstLaunch');
 if(firstLaunch==='startup') Object.assign(settings,{
@@ -30,7 +35,9 @@ if(firstLaunch==='startup') Object.assign(settings,{
 if(firstLaunch==='legacy') Object.assign(settings,{
   initialSyncMode:null,startAtLogin:true,autostartTarget:'cli',startInTray:true,keepRunningInTray:true,epicGamesCountry:'DE',
 });
-const logging = {requestedAtStartup:{maxFileSizeMb:2,fileCount:1,directory:null},effectiveDirectory:'C:/Fixture logs',activeFilePath:'C:/Fixture logs/Giveaway Scout.log',maxFileSizeMb:2,fileCount:1,restartRequired:false,lastError:null,usingFallback:false};
+const {logMaxFileSizeMb:maxFileSizeMb,logFileCount:fileCount,logDirectory:directory} = settings;
+const effectiveDirectory = directory??'C:/Fixture logs';
+const logging = {requestedAtStartup:{maxFileSizeMb,fileCount,directory},effectiveDirectory,activeFilePath:effectiveDirectory+'/Giveaway Scout.log',maxFileSizeMb,fileCount,restartRequired:false,lastError:null,usingFallback:false};
 const monitor={isChecking:false,lastStartedAtUtc:null,lastCompletedAtUtc:null,lastSuccessfulCheckUtc:null,lastError:null,lastNewItems:0,lastFailureCount:0,sourceFailures:[],sourceStates:Object.keys(settings.sourceCheckIntervals).map(source=>({source,phase:settings[source+'Enabled']?'waiting':'disabled',lastStartedAtUtc:null,lastCompletedAtUtc:null,lastSuccessfulCheckUtc:null,nextCheckAtUtc:null,lastError:null,lastNewItems:0,unresolvedLinks:0}))};
 const historyCount = params.has('largeHistory') ? 240 : params.has('history') ? 40 : 0;
 const history = Array.from({length:historyCount},(_,i)=>({id:String(i),source:'giveeClub',store:['steam','epicGames','gog','unknown'][i%4],kind:params.has('largeHistory')&&i%3===0?'raffle':'giveaway',
@@ -44,6 +51,12 @@ if (params.has('legacySource')) history.push(
  {id:'legacy-source',source:'retiredFeed',store:'steam',kind:'giveaway',title:'Legacy giveaway',url:'https://example.com/giveaway',receivedAtUtc:'2026-11-07T08:00:00Z',readAtUtc:null});
 if (params.has('gamerPower')) history.push(
  {id:'gamerpower-1',source:'gamerPower',store:'steam',kind:'giveaway',title:'GamerPower fixture game',url:'https://www.gamerpower.com/open/gamerpower-fixture-game',receivedAtUtc:'2026-11-07T08:00:00Z',readAtUtc:null});
+if (params.has('mobile')) {
+  const receivedAtUtc = new Date(2026,0,9,18,5).toISOString();
+  monitor.lastSuccessfulCheckUtc = receivedAtUtc;
+  history.push({id:'mobile-1',source:'gamerPower',store:'epicGames',mobilePlatforms:'both',kind:'giveaway',title:'The Dark Meadow',
+    url:'https://www.gamerpower.com/open/the-dark-meadow-mobile-giveaway',receivedAtUtc,expiresAtUtc:new Date(2026,0,10,0,5).toISOString(),readAtUtc:null});
+}
 if(params.has('hiddenAdult')) history.push(
  {id:'hidden-giveaway',trackingKey:'GamesForFarm:hidden18:a',source:'gamesForFarm',store:'steam',kind:'giveaway',title:'Fixture title ignored by renderer',url:'https://give.gamesforfarm.com/',receivedAtUtc:'2026-11-07T08:00:00Z',readAtUtc:null},
  {id:'hidden-raffle',trackingKey:'GamesForFarm:hidden18:b',source:'gamesForFarm',store:'steam',kind:'raffle',title:'Fixture title ignored by renderer',url:'https://give.gamesforfarm.com/',receivedAtUtc:'2026-11-07T07:00:00Z',readAtUtc:null});
@@ -63,7 +76,7 @@ window.__uiTest = {calls:[],unexpected:[],monitor,logging,history,settings,updat
 window.__TAURI_INTERNALS__ = {transformCallback:callback=>{callbacks.set(++callbackId,callback);return callbackId;},unregisterCallback:id=>callbacks.delete(id),invoke:async(command,args)=>{
   window.__uiTest.calls.push({command,args});
   switch(command) {
-    case 'get_app_state': return {appName:'Giveaway Scout',version:'1.0.0',platform:params.get('platform')??'windows',architecture:'x86_64',isDevelopment:new URLSearchParams(location.search).has('dev')};
+    case 'get_app_state': return {appName:'Giveaway Scout',version:'1.0.0',platform,architecture:'x86_64',isDevelopment:new URLSearchParams(location.search).has('dev')};
     case 'get_update_state': return updateSnapshot();
     case 'check_for_updates':
       if(window.__uiTest.nextUpdateCandidate) Object.assign(update,{phase:'available',candidate:window.__uiTest.nextUpdateCandidate});

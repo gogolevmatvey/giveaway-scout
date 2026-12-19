@@ -63,6 +63,7 @@ fn item(source: GiveawaySource, id: &str) -> GiveawayItem {
         url: format!("https://givee.club/en/event/{id}"),
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }
@@ -77,6 +78,7 @@ fn database(mode: Option<InitialSyncMode>) -> SharedDatabase {
         free_steam_keys_enabled: false,
         gamer_power_enabled: false,
         steam_db_enabled: false,
+        fanatical_enabled: false,
         ..AppSettings::default()
     };
     database.update_settings(&settings).unwrap();
@@ -230,7 +232,9 @@ async fn fanatical_is_shared_once_for_both_feeds_and_never_uses_steamdb() {
 #[tokio::test]
 async fn overdue_fanatical_retry_runs_once_on_restart_even_if_both_feeds_are_empty() {
     static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
-    for confirmed in [true, false] {
+    // Both product links are sufficient for the fallback after a failed retry.
+    // One unresolved link must still release the second notification exactly once.
+    for (both_links, confirmed) in [(true, true), (true, false), (false, false)] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.db");
         let mut db = Database::open(&path).unwrap();
@@ -240,20 +244,22 @@ async fn overdue_fanatical_retry_runs_once_on_restart_even_if_both_feeds_are_emp
         settings.free_steam_keys_enabled = true;
         settings.gamer_power_enabled = true;
         db.update_settings(&settings).unwrap();
-        let mut first = item(GiveawaySource::FreeSteamKeys, "256");
-        first.url = "https://www.freesteamkeys.com/open/letter-quest".into();
-        first.title = "Letter Quest".into();
-        let mut second = item(GiveawaySource::GamerPower, "3843");
-        second.url = "https://www.gamerpower.com/open/letter-quest-steam-key-giveaway".into();
-        second.title = "Letter Quest Steam Key Giveaway".into();
+        let mut first = item(GiveawaySource::FreeSteamKeys, "298");
+        first.url = "https://www.freesteamkeys.com/open/breathedge-steam-keys".into();
+        first.title = "Breathedge".into();
+        let mut second = item(GiveawaySource::GamerPower, "2994");
+        second.url = "https://www.gamerpower.com/open/breathedge-steam-key-giveaway".into();
+        second.title = "Breathedge (Steam) Key Giveaway".into();
         for listing in [first, second] {
-            db.cache_redirect(
-                &listing.url,
-                Some("https://www.fanatical.com/en/game/letter-quest"),
-                None,
-            )
-            .unwrap();
             let source = listing.source;
+            if source == GiveawaySource::FreeSteamKeys || both_links {
+                db.cache_redirect(
+                    &listing.url,
+                    Some("https://www.fanatical.com/en/game/breathedge"),
+                    None,
+                )
+                .unwrap();
+            }
             db.process_discovered_items(&[listing], &[source]).unwrap();
         }
         let original = db.pending_notifications().unwrap().remove(0);
@@ -305,20 +311,24 @@ async fn overdue_fanatical_retry_runs_once_on_restart_even_if_both_feeds_are_emp
                 .unwrap();
             let db = db.lock().unwrap();
             assert!(db.next_fanatical_retry().unwrap().is_none());
-            assert_eq!(
-                db.notifications().unwrap().len(),
-                if confirmed { 1 } else { 2 }
-            );
+            let cards = db.notifications().unwrap();
+            assert_eq!(cards.len(), if both_links { 1 } else { 2 });
+            assert!(cards.iter().all(|card| card.title == "Breathedge"));
+            if both_links {
+                assert_eq!(cards[0].id, original.id);
+                assert_eq!(cards[0].detected_sources.len(), 2);
+                assert_eq!(cards[0].expires_at_utc.is_some(), confirmed);
+            }
             assert!(db.pending_notifications().unwrap().is_empty());
         }
         let messages = sent.lock().unwrap();
-        if confirmed {
+        if both_links {
             assert!(messages.is_empty());
         } else {
-            assert_eq!(*messages, ["Letter Quest"]);
+            assert_eq!(*messages, ["Breathedge"]);
         }
     }
-    assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2);
+    assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 3);
 }
 
 impl SourceFetcher for DelayedFetcher {
@@ -366,8 +376,10 @@ async fn steamdb_waits_only_for_co_launched_gunslinger_aliases() {
     );
     let mut free_steam_keys = item(GiveawaySource::FreeSteamKeys, "288");
     free_steam_keys.url = fsk.to_owned();
+    free_steam_keys.title = steamdb.title.clone();
     let mut gamer_power = item(GiveawaySource::GamerPower, "1302");
     gamer_power.url = gp.to_owned();
+    gamer_power.title = format!("{} (Steam) Key Giveaway", steamdb.title);
     let mut other = item(GiveawaySource::GamerPower, "9999");
     other.url = unrelated.to_owned();
 
@@ -409,6 +421,12 @@ async fn steamdb_waits_only_for_co_launched_gunslinger_aliases() {
     .unwrap();
     assert_eq!(deliveries.try_recv().unwrap().url, unrelated);
     assert!(deliveries.try_recv().is_err());
+    // Both feeds already agree. Their single pending card should later gain the
+    // verified SteamDB deadline without changing the notification ID.
+    let pending = database.lock().unwrap().pending_notifications().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].detected_sources.len(), 2);
+    assert!(pending[0].expires_at_utc.is_none());
     release.notify_one();
     let report = tokio::time::timeout(Duration::from_secs(8), monitor)
         .await
@@ -417,6 +435,7 @@ async fn steamdb_waits_only_for_co_launched_gunslinger_aliases() {
         .unwrap();
     assert_eq!(report.completions.len(), 3);
     let record = deliveries.try_recv().unwrap();
+    assert_eq!(record.id, pending[0].id);
     assert_eq!(record.url, steam);
     assert_eq!(record.origin_source, Some(GiveawaySource::SteamDb));
     assert_eq!(record.detected_sources.len(), 3);
@@ -443,6 +462,7 @@ fn epic_items() -> Vec<GiveawayItem> {
         url: "https://www.gamerpower.com/open/strange-antiquities-epic-games-giveaway".to_owned(),
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
+        mobile_platforms: Default::default(),
         details: None,
     };
     let epic = GiveawayItem {
@@ -455,6 +475,7 @@ fn epic_items() -> Vec<GiveawayItem> {
         url: "https://store.epicgames.com/p/strange-antiquities".to_owned(),
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
+        mobile_platforms: Default::default(),
         details: Some((now + time::Duration::days(1)).format(&Rfc3339).unwrap()),
     };
     vec![

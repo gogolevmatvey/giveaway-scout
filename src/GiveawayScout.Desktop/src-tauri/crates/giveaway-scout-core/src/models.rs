@@ -101,6 +101,94 @@ impl GameStore {
     }
 }
 
+/// A mobile-only offer. A promotion that also includes PC uses `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MobilePlatforms {
+    #[default]
+    None,
+    /// Feed-only hint. A storefront alone does not confirm a new PC edition.
+    #[serde(rename(serialize = "none"), skip_deserializing)]
+    StoreOnly,
+    Android,
+    Ios,
+    Both,
+    /// Older data may identify a mobile offer without naming either OS.
+    Mobile,
+}
+
+impl MobilePlatforms {
+    pub const fn is_mobile(self) -> bool {
+        !matches!(self, Self::None | Self::StoreOnly)
+    }
+
+    pub const fn storage_name(self) -> &'static str {
+        match self {
+            Self::None | Self::StoreOnly => "none",
+            Self::Android => "android",
+            Self::Ios => "ios",
+            Self::Both => "both",
+            Self::Mobile => "mobile",
+        }
+    }
+
+    pub fn from_storage_name(value: &str) -> Self {
+        match value {
+            "android" => Self::Android,
+            "ios" => Self::Ios,
+            "both" => Self::Both,
+            "mobile" => Self::Mobile,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn display_name(self) -> Option<&'static str> {
+        match self {
+            Self::Android => Some("Android"),
+            Self::Ios => Some("iOS"),
+            Self::Both => Some("Android, iOS"),
+            Self::Mobile => Some("Mobile"),
+            Self::None | Self::StoreOnly => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DateFormat {
+    #[default]
+    Dmy,
+    Mdy,
+    Ymd,
+}
+
+impl DateFormat {
+    pub const fn storage_name(self) -> &'static str {
+        match self {
+            Self::Dmy => "dmy",
+            Self::Mdy => "mdy",
+            Self::Ymd => "ymd",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TimeFormat {
+    #[default]
+    H24,
+    H12,
+}
+
+impl TimeFormat {
+    pub const fn storage_name(self) -> &'static str {
+        match self {
+            Self::H24 => "h24",
+            Self::H12 => "h12",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum InitialSyncMode {
@@ -153,11 +241,20 @@ pub struct GiveawayItem {
     pub kind: GiveawayKind,
     #[serde(default)]
     pub store: GameStore,
+    #[serde(default)]
+    pub mobile_platforms: MobilePlatforms,
     pub details: Option<String>,
 }
 
 impl GiveawayItem {
     pub fn tracking_key(&self) -> String {
+        if self.mobile_platforms.is_mobile() {
+            return format!(
+                "{}:mobile:{}",
+                self.source.tracking_prefix(),
+                self.source_id
+            );
+        }
         format!("{}:{}", self.source.tracking_prefix(), self.source_id)
     }
 
@@ -172,6 +269,26 @@ impl GiveawayItem {
 pub struct DiscoveryResult {
     pub is_initial_synchronization: bool,
     pub new_items: Vec<GiveawayItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LogLevels {
+    pub error: bool,
+    pub warn: bool,
+    pub info: bool,
+    pub debug: bool,
+}
+
+impl Default for LogLevels {
+    fn default() -> Self {
+        Self {
+            error: true,
+            warn: true,
+            info: true,
+            debug: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,7 +320,7 @@ pub struct AppSettings {
     pub epic_games_country: Option<String>,
     #[serde(default)]
     pub steam_db_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_fanatical_enabled")]
     pub fanatical_enabled: bool,
     #[serde(default = "enabled_by_default")]
     pub steam_notifications_enabled: bool,
@@ -211,6 +328,8 @@ pub struct AppSettings {
     pub epic_games_notifications_enabled: bool,
     #[serde(default = "enabled_by_default")]
     pub gog_notifications_enabled: bool,
+    #[serde(default)]
+    pub mobile_games_notifications_enabled: bool,
     pub notification_sound_enabled: bool,
     /// Applies only to background application update checks in the GUI.
     #[serde(default = "enabled_by_default")]
@@ -223,7 +342,12 @@ pub struct AppSettings {
     pub start_in_tray: bool,
     pub keep_running_in_tray: bool,
     pub language_code: Option<String>,
-    pub verbose_logging: bool,
+    #[serde(default)]
+    pub date_format: DateFormat,
+    #[serde(default)]
+    pub time_format: TimeFormat,
+    #[serde(default)]
+    pub log_levels: LogLevels,
     #[serde(default = "default_log_max_file_size_mb")]
     pub log_max_file_size_mb: u32,
     /// Total number of log files, including the current file.
@@ -282,12 +406,16 @@ fn enabled_by_default() -> bool {
     true
 }
 
+fn default_fanatical_enabled() -> bool {
+    cfg!(windows)
+}
+
 fn default_log_max_file_size_mb() -> u32 {
-    2
+    5
 }
 
 fn default_log_file_count() -> u32 {
-    1
+    3
 }
 
 impl AppSettings {
@@ -354,10 +482,11 @@ impl Default for AppSettings {
             epic_games_store_enabled: false,
             epic_games_country: None,
             steam_db_enabled: true,
-            fanatical_enabled: false,
+            fanatical_enabled: default_fanatical_enabled(),
             steam_notifications_enabled: true,
             epic_games_notifications_enabled: true,
             gog_notifications_enabled: true,
+            mobile_games_notifications_enabled: false,
             notification_sound_enabled: true,
             automatic_update_checks: true,
             start_at_login: false,
@@ -365,7 +494,9 @@ impl Default for AppSettings {
             start_in_tray: false,
             keep_running_in_tray: false,
             language_code: None,
-            verbose_logging: false,
+            date_format: DateFormat::default(),
+            time_format: TimeFormat::default(),
+            log_levels: LogLevels::default(),
             log_max_file_size_mb: default_log_max_file_size_mb(),
             log_file_count: default_log_file_count(),
             log_directory: None,
@@ -431,6 +562,8 @@ pub struct NotificationRecord {
     pub detected_sources: Vec<GiveawaySource>,
     #[serde(default)]
     pub store: GameStore,
+    #[serde(default)]
+    pub mobile_platforms: MobilePlatforms,
     pub id: String,
     pub tracking_key: Option<String>,
     pub source: String,
@@ -447,6 +580,17 @@ pub struct NotificationRecord {
 }
 
 impl NotificationRecord {
+    pub fn platform_display_name(&self, russian: bool) -> Option<String> {
+        let devices = match self.mobile_platforms {
+            MobilePlatforms::Mobile if russian => Some("Мобильные устройства"),
+            platforms => platforms.display_name(),
+        };
+        match (self.store.display_name(), devices) {
+            (Some(store), Some(devices)) => Some(format!("{store} · {devices}")),
+            (store, devices) => store.or(devices).map(str::to_owned),
+        }
+    }
+
     pub fn is_hidden_games_for_farm_adult(&self) -> bool {
         self.source == GiveawaySource::GamesForFarm.storage_name()
             && self.tracking_key.as_deref().is_some_and(|key| {

@@ -69,6 +69,7 @@ pub(super) fn observe(
         url: GAMES_FOR_FARM_GIVEAWAYS_URL.to_owned(),
         kind: item.kind,
         store: GameStore::Steam,
+        mobile_platforms: Default::default(),
         details: None,
     }))
 }

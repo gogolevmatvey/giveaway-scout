@@ -1,7 +1,10 @@
 use std::path::Path;
 
-use giveaway_scout_core::{AppSettings, AutostartTarget, Database};
-use windows::Win32::Globalization::GetUserDefaultGeoName;
+use giveaway_scout_core::{AppSettings, AutostartTarget, Database, DateFormat, TimeFormat};
+use windows::Win32::Globalization::{
+    GetLocaleInfoEx, GetUserDefaultGeoName, LOCALE_SSHORTDATE, LOCALE_SSHORTTIME,
+};
+use windows::core::PCWSTR;
 use windows_registry::{CURRENT_USER, Key, Transaction, Type, Value};
 
 use crate::{
@@ -23,6 +26,55 @@ pub(super) fn user_geographical_country() -> Option<String> {
         return None;
     }
     String::from_utf16(&name[..2]).ok()
+}
+
+fn regional_pattern(kind: u32) -> Option<String> {
+    let mut buffer = [0; 128];
+    // A null locale means LOCALE_NAME_USER_DEFAULT. Keep user overrides enabled.
+    let length = unsafe { GetLocaleInfoEx(PCWSTR::null(), kind, Some(&mut buffer)) };
+    if length <= 1 {
+        return None;
+    }
+    String::from_utf16(&buffer[..length as usize - 1]).ok()
+}
+
+pub(super) fn regional_formats(date: DateFormat, time: TimeFormat) -> (DateFormat, TimeFormat) {
+    let date = regional_pattern(LOCALE_SSHORTDATE)
+        .as_deref()
+        .and_then(short_date_order)
+        .unwrap_or(date);
+    let time = regional_pattern(LOCALE_SSHORTTIME)
+        .as_deref()
+        .and_then(hour_cycle)
+        .unwrap_or(time);
+    (date, time)
+}
+
+fn short_date_order(pattern: &str) -> Option<DateFormat> {
+    // Ignore quoted literals and weekday names (ddd or dddd).
+    for part in pattern.split('\'').step_by(2) {
+        for token in part.as_bytes().chunk_by(|a, b| a == b) {
+            match token[0] {
+                b'y' => return Some(DateFormat::Ymd),
+                b'M' => return Some(DateFormat::Mdy),
+                b'd' if token.len() <= 2 => return Some(DateFormat::Dmy),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn hour_cycle(pattern: &str) -> Option<TimeFormat> {
+    pattern
+        .split('\'')
+        .step_by(2)
+        .flat_map(str::chars)
+        .find_map(|token| match token {
+            'h' => Some(TimeFormat::H12),
+            'H' => Some(TimeFormat::H24),
+            _ => None,
+        })
 }
 
 fn registry_error(error: impl std::fmt::Display) -> PlatformError {
@@ -207,5 +259,24 @@ fn notify_environment_changed() {
             1_000,
             None,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_short_patterns_preserve_order_and_hour_cycle() {
+        assert_eq!(short_date_order("dd.MM.yyyy"), Some(DateFormat::Dmy));
+        assert_eq!(short_date_order("M/d/yy"), Some(DateFormat::Mdy));
+        assert_eq!(short_date_order("yyyy-MM-dd"), Some(DateFormat::Ymd));
+        assert_eq!(short_date_order("ddd, M/d/yyyy"), Some(DateFormat::Mdy));
+        assert_eq!(short_date_order("'day' yyyy/M/d"), Some(DateFormat::Ymd));
+        assert_eq!(short_date_order("dddd"), None);
+        assert_eq!(hour_cycle("tt h:mm"), Some(TimeFormat::H12));
+        assert_eq!(hour_cycle("'hour' HH:mm"), Some(TimeFormat::H24));
+        assert_eq!(hour_cycle("H:mm"), Some(TimeFormat::H24));
+        assert_eq!(hour_cycle(""), None);
     }
 }

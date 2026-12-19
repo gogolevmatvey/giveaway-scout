@@ -65,8 +65,19 @@ export function NotificationsSettings({
           </span>
         </label>
         </div>
-        <details className="settings-explanation"><summary>{t("notificationFilterDetails")}</summary><p>{t("storeFiltersHint")}</p></details>
         </div>
+        <label className="setting-card check-setting check-setting-details">
+          <input
+            id="notifications-mobile-games"
+            checked={settingsDraft.mobileGamesNotificationsEnabled}
+            onChange={(event) => onDraftChange({ mobileGamesNotificationsEnabled: event.target.checked })}
+            type="checkbox"
+          />
+          <span>
+            <strong>{t("mobileGamesNotifications")}</strong>
+            <small>{t("mobileGamesNotificationsHint")}</small>
+          </span>
+        </label>
         <label className="setting-card check-setting check-setting-details">
           <input
             id="notifications-hidden-adult-gff"

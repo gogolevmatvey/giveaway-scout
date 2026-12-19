@@ -1,5 +1,5 @@
 use giveaway_scout_core::{
-    GameStore, GiveawayKind, GiveawaySource, SourceParseError,
+    GameStore, GiveawayKind, GiveawaySource, MobilePlatforms, SourceParseError,
     sources::{GAMER_POWER_FEED_URL, parse_gamer_power},
 };
 use serde_json::{Value, json};
@@ -79,7 +79,7 @@ fn skips_loot_beta_expired_adult_and_unsupported_platform_offers() {
         expired,
         adult,
         offer(5, "Paid Quest", "Steam, Epic Games Store"),
-        offer(6, "Mobile Game", "Android, iOS"),
+        offer(6, "Mobile Game", "AndroidTV, iOSTest"),
         offer(7, "VR Game", "VR"),
         offer(8, "DRM-Free Game", "PC, DRM-Free"),
         offer(9, "Test Realm Play-Test", "Steam"),
@@ -88,6 +88,62 @@ fn skips_loot_beta_expired_adult_and_unsupported_platform_offers() {
         offer(12, "Not Actually A Store", "Steampunk Network"),
     ]);
     assert!(parse_gamer_power(&rows.to_string()).unwrap().is_empty());
+}
+
+#[test]
+fn distinguishes_phone_only_offers_from_pc_offers_using_device_tokens() {
+    let rows = json!([
+        offer(
+            3889,
+            "The Dark Meadow (Mobile) Giveaway",
+            "Epic Games Store, Android, iOS"
+        ),
+        offer(2, "Android game", "android"),
+        offer(3, "iOS game", "IOS"),
+        offer(4, "Both devices", "iOS, Android, android"),
+        offer(
+            5,
+            "The Darkside Detective (Epic Games) Giveaway",
+            "PC, Epic Games Store, Android, iOS"
+        ),
+        offer(6, "Mobile Suit Gundam", "Steam"),
+        offer(7, "Mixed", "Android, epic games store, pc"),
+        offer(8, "PC game with no supported store", "Android, iOS, PC"),
+        offer(9, "The Dark Meadow (MOBILE) Giveaway", "Epic Games Store"),
+        offer(
+            10,
+            "The Dark Meadow (Mobile) Giveaway",
+            "Epic Games Store, PC"
+        ),
+        offer(11, "Mobile Suit Gundam", "Epic Games Store"),
+        offer(
+            12,
+            "Unrelated (Mobile) Giveaway",
+            "Epic Games Store, Switch"
+        ),
+    ]);
+    let items = parse_gamer_power(&rows.to_string()).unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| (item.store, item.mobile_platforms))
+            .collect::<Vec<_>>(),
+        [
+            (GameStore::EpicGames, MobilePlatforms::Both),
+            (GameStore::Unknown, MobilePlatforms::Android),
+            (GameStore::Unknown, MobilePlatforms::Ios),
+            (GameStore::Unknown, MobilePlatforms::Both),
+            (GameStore::EpicGames, MobilePlatforms::None),
+            (GameStore::Steam, MobilePlatforms::StoreOnly),
+            (GameStore::EpicGames, MobilePlatforms::None),
+            (GameStore::EpicGames, MobilePlatforms::Mobile),
+            (GameStore::EpicGames, MobilePlatforms::None),
+            (GameStore::EpicGames, MobilePlatforms::StoreOnly),
+            (GameStore::EpicGames, MobilePlatforms::None),
+        ]
+    );
+    assert_eq!(items[0].tracking_key(), "GamerPower:mobile:3889");
+    assert_eq!(items[0].title, "The Dark Meadow (Mobile) Giveaway");
 }
 
 #[test]

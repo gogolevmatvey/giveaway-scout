@@ -14,6 +14,7 @@ fn item(source: GiveawaySource, title: &str) -> GiveawayItem {
         url: format!("https://example.com/{}/{title}", source.storage_name()),
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }

@@ -6,6 +6,8 @@ param(
     [switch]$HistoryFocusOnly,
     [switch]$NotificationTitlesOnly,
     [switch]$DataSizesOnly,
+    [switch]$DisplayPreferencesOnly,
+    [switch]$LogLevelsOnly,
     [switch]$UninstallConfirmation
 )
 
@@ -14,7 +16,9 @@ Set-StrictMode -Version Latest
 if ($HistoryFocusOnly -and $Suite -ne 'NativeUi') { throw '-HistoryFocusOnly applies only to NativeUi.' }
 if ($NotificationTitlesOnly -and $Suite -ne 'NativeUi') { throw '-NotificationTitlesOnly applies only to NativeUi.' }
 if ($DataSizesOnly -and $Suite -ne 'NativeUi') { throw '-DataSizesOnly applies only to NativeUi.' }
-if (@($HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly).Where({ $_.IsPresent }).Count -gt 1) {
+if ($DisplayPreferencesOnly -and $Suite -ne 'NativeUi') { throw '-DisplayPreferencesOnly applies only to NativeUi.' }
+if ($LogLevelsOnly -and $Suite -ne 'NativeUi') { throw '-LogLevelsOnly applies only to NativeUi.' }
+if (@($HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly, $DisplayPreferencesOnly, $LogLevelsOnly).Where({ $_.IsPresent }).Count -gt 1) {
     throw 'Select only one NativeUi scenario.'
 }
 if ($UninstallConfirmation -and ($Suite -ne 'InstallerUi' -or $Language -eq 'auto')) {
@@ -219,6 +223,8 @@ try {
         if ($HistoryFocusOnly) { $arguments += '--history-focus-only' }
         if ($NotificationTitlesOnly) { $arguments += '--notification-titles-only' }
         if ($DataSizesOnly) { $arguments += '--data-sizes-only' }
+        if ($DisplayPreferencesOnly) { $arguments += '--display-preferences-only' }
+        if ($LogLevelsOnly) { $arguments += '--log-levels-only' }
         $env:GIVEAWAY_SCOUT_DOTNET = $dotnet
         $env:GIVEAWAY_SCOUT_UI_REPORT = Join-Path $RunDirectory $reportDirectory
     } elseif ($Suite -eq 'PreviewDiagnostics') {

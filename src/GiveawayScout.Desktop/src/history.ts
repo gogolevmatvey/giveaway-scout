@@ -35,17 +35,28 @@ const storeNames: Partial<Record<NotificationRecord["store"], string>> = {
   gog: "GOG",
 };
 
+const mobileNames = {
+  none: null,
+  android: "Android",
+  ios: "iOS",
+  both: "Android, iOS",
+};
+
 export function notificationStoreAndOrigin(
   notification: NotificationRecord,
   unknownPlatform: string,
   unknownSource: string,
+  mobilePlatform: string,
 ): string {
+  const devices = notification.mobilePlatforms === "mobile"
+    ? mobilePlatform
+    : mobileNames[notification.mobilePlatforms ?? "none"];
   const source = normalizeSource(notification.originSource ?? notification.source);
-  if (source === "epicGamesStore") return sourceName(source);
+  if (source === "epicGamesStore") return [sourceName(source), devices].filter(Boolean).join(" · ");
 
-  const platform = storeNames[notification.store] ?? unknownPlatform;
+  const platform = storeNames[notification.store] ?? (devices ? null : unknownPlatform);
   const origin = notificationOriginName(notification) ?? unknownSource;
-  return `${platform} · ${origin}`;
+  return [platform, devices, origin].filter(Boolean).join(" · ");
 }
 
 export function notificationDetectorNames(notification: NotificationRecord): string | null {

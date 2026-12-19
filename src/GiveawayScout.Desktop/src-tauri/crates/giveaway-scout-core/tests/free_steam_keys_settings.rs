@@ -14,6 +14,7 @@ fn item(id: &str) -> GiveawayItem {
         url: format!("https://www.freesteamkeys.com/game-{id}/"),
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }

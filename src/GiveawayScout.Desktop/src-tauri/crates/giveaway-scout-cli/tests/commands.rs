@@ -2,7 +2,7 @@
 //! the installed profile, Windows autostart or the user's PATH.
 use giveaway_scout_core::{
     Database, GameStore, GiveawayItem, GiveawayKind, GiveawaySource, InitialSyncMode,
-    NotificationRecord,
+    MobilePlatforms, NotificationRecord,
 };
 use giveaway_scout_platform::ProfileGuard;
 use serde_json::Value;
@@ -65,6 +65,7 @@ fn item(source: GiveawaySource, id: &str, store: GameStore, url: &str) -> Giveaw
         title: format!("Игра {id}"),
         url: url.into(),
         kind: GiveawayKind::Giveaway,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }
@@ -135,7 +136,9 @@ fn help_version_and_errors_do_not_open_a_profile() {
     let profile = directory.path().join("не созданный профиль");
     let output = cli(&profile, &["--help"]);
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("config set fanaticalEnabled true"));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("Fanatical is enabled by default on Windows"));
+    assert!(help.contains("config set logLevels.debug false"));
     assert!(!profile.exists());
     let output = cli(&profile, &["--version"]);
     assert_eq!(
@@ -215,15 +218,111 @@ fn settings_round_trip_utf8_nested_intervals_and_validation() {
 }
 
 #[test]
-fn fanatical_monitoring_is_opt_in_and_keeps_its_interval_after_invalid_input() {
+fn mobile_and_local_time_preferences_reach_history_and_read_without_changing_json_dates() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let initial = document(&cli(profile, &["config", "show"]));
+    assert_eq!(initial["mobileGamesNotificationsEnabled"], false);
+    for (name, value) in [
+        ("mobileGamesNotificationsEnabled", "true"),
+        ("dateFormat", "ymd"),
+        ("timeFormat", "h12"),
+        ("languageCode", "ru"),
+    ] {
+        document(&cli(profile, &["config", "set", name, value]));
+    }
+    let saved = document(&cli(profile, &["config", "show"]));
+    assert_eq!(saved["mobileGamesNotificationsEnabled"], true);
+    assert_eq!(saved["dateFormat"], "ymd");
+    assert_eq!(saved["timeFormat"], "h12");
+    let mut database = notifying_database(profile);
+    let offer = GiveawayItem {
+        title: "The Dark Meadow (Mobile) Giveaway".into(),
+        mobile_platforms: MobilePlatforms::Both,
+        ..item(
+            GiveawaySource::GamerPower,
+            "3889",
+            GameStore::EpicGames,
+            "https://www.gamerpower.com/open/the-dark-meadow-mobile-giveaway",
+        )
+    };
+    let record = discover(&mut database, &offer);
+    drop(database);
+    let history = document(&cli(profile, &["history"]));
+    assert_eq!(history["items"][0]["receivedAtUtc"], record.received_at_utc);
+    assert_eq!(history["items"][0]["mobilePlatforms"], "both");
+    let local = chrono::DateTime::parse_from_rfc3339(&record.received_at_utc)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d, %-I:%M %p")
+        .to_string();
+    for args in [&["history"][..], &["read", record.id.as_str()][..]] {
+        let result = Command::new(env!("CARGO_BIN_EXE_giveaway-scout-cli"))
+            .arg("--data-dir")
+            .arg(profile)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            text.contains(&format!(
+                "[{local}] The Dark Meadow (Epic Games · Android, iOS,"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains(&record.received_at_utc));
+        assert!(!text.contains("(Mobile) Giveaway"));
+    }
+}
+
+#[test]
+fn log_levels_are_independent_and_verbose_logging_only_changes_debug() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let initial = document(&cli(profile, &["config", "show"]));
+    let mut expected = serde_json::json!({"error":true,"warn":true,"info":true,"debug":true});
+    assert_eq!(initial["logLevels"], expected);
+    assert!(initial.get("verboseLogging").is_none());
+    assert_eq!(initial["logFileCount"], 3);
+    assert_eq!(initial["logMaxFileSizeMb"], 5);
+    for level in ["error", "info", "warn", "debug"] {
+        let key = format!("logLevels.{level}");
+        let saved = document(&cli(profile, &["config", "set", &key, "false"]));
+        expected[level] = false.into();
+        assert_eq!(saved["logLevels"], expected);
+    }
+    assert_eq!(
+        document(&cli(profile, &["config", "show"]))["logLevels"],
+        expected
+    );
+    for input in ["true", "false"] {
+        let saved = document(&cli(profile, &["config", "set", "verboseLogging", input]));
+        expected["debug"] = (input == "true").into();
+        assert_eq!(saved["logLevels"], expected);
+    }
+    for (key, value) in [("logLevels.trace", "true"), ("logLevels.warn", "1")] {
+        assert_eq!(
+            cli(profile, &["config", "set", key, value]).status.code(),
+            Some(2)
+        );
+    }
+    assert_eq!(
+        document(&cli(profile, &["config", "show"]))["logLevels"],
+        expected
+    );
+}
+
+#[test]
+fn fanatical_uses_platform_defaults_and_keeps_user_choice_after_invalid_input() {
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path();
     let before = document(&cli(profile, &["config", "show"]));
-    assert_eq!(before["fanaticalEnabled"], false);
+    assert_eq!(before["fanaticalEnabled"], cfg!(windows));
     assert_eq!(before["sourceCheckIntervals"]["fanatical"], 60);
     document(&cli(
         profile,
-        &["config", "set", "fanaticalEnabled", "true"],
+        &["config", "set", "fanaticalEnabled", "false"],
     ));
     let interval = "sourceCheckIntervals.fanatical";
     document(&cli(profile, &["config", "set", interval, "5"]));
@@ -234,7 +333,7 @@ fn fanatical_monitoring_is_opt_in_and_keeps_its_interval_after_invalid_input() {
         Some(2)
     );
     let saved = document(&cli(profile, &["config", "show"]));
-    assert_eq!(saved["fanaticalEnabled"], true);
+    assert_eq!(saved["fanaticalEnabled"], false);
     assert_eq!(saved["sourceCheckIntervals"]["fanatical"], 5);
 }
 
@@ -242,6 +341,10 @@ fn fanatical_monitoring_is_opt_in_and_keeps_its_interval_after_invalid_input() {
 fn fanatical_history_filter_includes_confirmed_feed_links_without_direct_monitoring() {
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path();
+    document(&cli(
+        profile,
+        &["config", "set", "fanaticalEnabled", "false"],
+    ));
     let mut database = notifying_database(profile);
     let slug = "letter-quest-grimms-journey-remastered";
     let listing = "https://www.freesteamkeys.com/open/letter-quest-grimm-s-journey-remastered";
@@ -362,6 +465,7 @@ fn history_filters_match_origin_detectors_store_search_and_unread_without_delive
         title: format!("Игра {}", store.storage_name()),
         url: format!("https://example.invalid/{}", store.storage_name()),
         kind: GiveawayKind::Giveaway,
+        mobile_platforms: Default::default(),
         details: None,
     });
     database

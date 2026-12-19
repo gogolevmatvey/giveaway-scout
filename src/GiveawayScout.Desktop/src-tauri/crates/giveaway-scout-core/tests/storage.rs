@@ -48,7 +48,7 @@ fn fresh_profile_source_defaults_require_a_valid_country_for_epic() {
         for source in GiveawaySource::ALL {
             let enabled = match source {
                 GiveawaySource::EpicGamesStore => expected_country.is_some(),
-                GiveawaySource::Fanatical => false,
+                GiveawaySource::Fanatical => cfg!(windows),
                 _ => true,
             };
             assert_eq!(settings.allows_source(source), enabled, "{source:?}");
@@ -64,6 +64,7 @@ fn reopening_with_another_region_keeps_stored_source_choices() {
     let mut settings = database.settings().unwrap();
     settings.gamer_power_enabled = false;
     settings.steam_db_enabled = false;
+    settings.fanatical_enabled = false;
     settings.epic_games_store_enabled = false;
     settings.zeros_enabled = true;
     database.update_settings(&settings).unwrap();
@@ -341,7 +342,11 @@ fn migrates_existing_settings_to_network_policy_defaults() {
     assert!(!settings.epic_games_store_enabled);
     assert_eq!(settings.epic_games_country, None);
     assert!(settings.keep_running_in_tray);
-    assert!(settings.verbose_logging);
+    assert_eq!(
+        settings.log_levels,
+        giveaway_scout_core::LogLevels::default()
+    );
+    assert_eq!(settings.fanatical_enabled, cfg!(windows));
     assert_eq!(settings.initial_sync_mode, None);
     assert!(database.initial_sync_choice_required().unwrap());
     assert!(!database.startup_setup_pending().unwrap());

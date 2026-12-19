@@ -1,4 +1,4 @@
-import type { AppSettings, GiveawaySource, SourceCheckIntervals } from "./api";
+import { logLevelKeys, type AppSettings, type GiveawaySource, type SourceCheckIntervals } from "./api";
 import { sourceCatalog } from "./history";
 import { sourceOrderHasChanges } from "./source-display-order";
 
@@ -28,6 +28,7 @@ export function settingsHaveChanges(
   return (Object.keys(baseline) as (keyof AppSettings)[])
     .some((key) => {
       if (key === "sourceDisplayOrder") return false;
+      if (key === "logLevels") return logLevelKeys.some(level => baseline.logLevels[level] !== candidate.logLevels[level]);
       return key === "sourceCheckIntervals"
         ? sourceCatalog.some(({ source }) => baseline.sourceCheckIntervals[source] !== candidate.sourceCheckIntervals[source])
         : baseline[key] !== candidate[key];

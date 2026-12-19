@@ -71,13 +71,13 @@ try {
     await load();
     if(language==='ru') { await open('application'); await click('.segmented-control button:first-child'); await save(); }
     await open();
-    assert.equal(await evaluate(`document.querySelector('#log-file-size').value`), '2');
-    assert.equal(await evaluate(`document.querySelector('#log-file-count').value`), '1');
+    assert.equal(await evaluate(`document.querySelector('#log-file-size').value`), '5');
+    assert.equal(await evaluate(`document.querySelector('#log-file-count').value`), '3');
     assert.equal(await evaluate(`document.querySelector('[data-testid="default-log-directory"]').disabled`), true);
     assert.match(await evaluate(`document.querySelector('[data-testid="log-active-file"]').textContent`), /Fixture logs\/Giveaway Scout\.log/);
     assert.equal(await evaluate(`document.querySelectorAll('.logging-restart-required').length`), 0);
     for (const [selector, invalid] of [['#log-file-size',['','0','101','1.5']],['#log-file-count',['','0','11','2.5']]]) {
-      const original=selector==='#log-file-size'?'2':'1';
+      const original=selector==='#log-file-size'?'5':'3';
       for(const entry of invalid) {
         await value(selector,entry);
         await waitFor(`document.querySelector(${JSON.stringify(selector)}).getAttribute('aria-invalid')==='true'`, 'invalid '+selector+' '+entry);
@@ -142,15 +142,16 @@ try {
     assert.match(await evaluate(`document.querySelector('.log-error').textContent`),language==='en'?/continues without file logging/:/продолжает работать без файлового журнала/);
     await checkCalls();
   }
-  // Detailed logging is saved immediately and does not require a policy restart.
+  // Only the selected level changes, without a policy restart.
   await load(); await open();
-  await click('.logging-settings .check-setting input'); await save();
-  assert.equal(await evaluate(`window.__uiTest.calls.filter(call=>call.command==='update_settings').at(-1).args.settings.verboseLogging`),true);
+  await click('#log-level-debug'); await save();
+  assert.deepEqual(await evaluate(`window.__uiTest.calls.filter(call=>call.command==='update_settings').at(-1).args.settings.logLevels`),
+    {error:true,warn:true,info:true,debug:false});
   assert.equal(await evaluate(`document.querySelectorAll('.logging-status').length`),0);
   const labels = await evaluate(`Array.from(document.querySelectorAll('.source-row div > span')).map(node=>node.textContent)`);
-  assert.deepEqual(labels,['Steam','Steam · Epic Games · GOG','Steam','Steam']);
+  assert.deepEqual(labels,['Steam','Steam','Steam · Epic Games · GOG','Steam · Epic Games · GOG','Steam','Steam','Steam','Epic Games']);
   await checkCalls();
-  console.log('PASS: logging defaults/validation, folder cancel/select/default/discard, actual folder Open, persistence/restart notice, fallback/disabled file logging, immediate detailed logging and source labels. RU/EN at 760x600 and 960x600. Renderer with fake Tauri only; no native dialog, file writes or production data.');
+  console.log('PASS: logging defaults/validation, folder cancel/select/default/discard, actual folder Open, persistence/restart notice, fallback/disabled file logging, independent log levels and source labels. RU/EN at 760x600 and 960x600. Renderer with fake Tauri only; no native dialog, file writes or production data.');
 
 } finally {
   websocket?.close();

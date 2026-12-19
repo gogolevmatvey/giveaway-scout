@@ -58,15 +58,12 @@ export function SourcesSettings({
                     <div className="setting-card-copy">
                     <label className="check-setting" htmlFor={`source-enabled-${source}`}>
                       <input id={`source-enabled-${source}`} type="checkbox" checked={!unavailable && settingsDraft[settingKey]}
-                        disabled={unavailable} aria-describedby={source === "fanatical" ? "fanatical-hint" : undefined}
+                        disabled={unavailable} aria-describedby={unavailable ? "fanatical-hint" : undefined}
                         onChange={event => onDraftChange({ [settingKey]: event.target.checked })} />
                       <span>{name}</span>
                     </label>
-                    {source === "fanatical" && <div className="source-setting-note">
-                      <span className="setting-hint" id="fanatical-hint">{t(unavailable ? "fanaticalUnavailable" : "fanaticalHint")}</span>
-                    </div>}
-                    {source === "zeros" && <div className="source-setting-note">
-                      <details className="settings-explanation"><summary>{t("connectionDetails")}</summary><p>{t("zerosWarning")}</p></details>
+                    {unavailable && <div className="source-setting-note">
+                      <span className="setting-hint" id="fanatical-hint">{t("fanaticalUnavailable")}</span>
                     </div>}
                     {source === "gamerPower" && <div className="source-setting-note">
                       <a className="setting-hint" href="https://www.gamerpower.com/" target="_blank" rel="noopener noreferrer">

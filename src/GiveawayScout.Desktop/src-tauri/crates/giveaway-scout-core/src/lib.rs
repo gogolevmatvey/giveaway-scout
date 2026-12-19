@@ -19,9 +19,9 @@ pub use delivery::{
 };
 
 pub use models::{
-    AppSettings, AutostartTarget, DataCounts, DiscoveryResult, GameStore, GiveawayItem,
-    GiveawayKind, GiveawaySource, InitialSyncMode, NotificationRecord, SourceCheckIntervals,
-    SourcePhase, SourceStatus,
+    AppSettings, AutostartTarget, DataCounts, DateFormat, DiscoveryResult, GameStore, GiveawayItem,
+    GiveawayKind, GiveawaySource, InitialSyncMode, LogLevels, MobilePlatforms, NotificationRecord,
+    SourceCheckIntervals, SourcePhase, SourceStatus, TimeFormat,
 };
 pub use monitoring::{
     HttpPageFetcher, MonitoringOutcome, PageFetchError, PageFetcher, SourceCheckResult,

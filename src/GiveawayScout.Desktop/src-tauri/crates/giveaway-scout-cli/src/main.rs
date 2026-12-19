@@ -108,13 +108,9 @@ fn print_line(value: &str) -> Result<()> {
 fn initialize_logging(profile: &Profile, settings: &AppSettings) -> Result<()> {
     let (state, dispatch) =
         giveaway_scout_runtime::logging::initialize(settings, profile.directory.join("logs"), None);
-    let level = if settings.verbose_logging {
-        log::LevelFilter::Debug
-    } else {
-        log::LevelFilter::Info
-    };
     fern::Dispatch::new()
-        .level(level)
+        .level(log::LevelFilter::Debug)
+        .filter(state.record_filter())
         .format(|out, message, record| out.finish(format_args!("[{}] {}", record.level(), message)))
         .chain(io::stderr())
         .chain(dispatch)
@@ -178,9 +174,10 @@ async fn monitor(
     let ru = output::russian(&settings);
     let output_failed = Arc::new(AtomicBool::new(false));
     let sink_failed = output_failed.clone();
-    let sink = Arc::new(move |record: &NotificationRecord, _: &AppSettings| {
-        let record = output::localized_record(record, ru);
-        let result = output::notification(&mut io::stdout().lock(), &record, json_output);
+    let sink = Arc::new(move |record: &NotificationRecord, settings: &AppSettings| {
+        let format = output::DisplayFormat::new(settings);
+        let record = output::localized_record(record, format.ru);
+        let result = output::notification(&mut io::stdout().lock(), &record, format, json_output);
         if result.is_err() {
             sink_failed.store(true, Ordering::Release);
         }
@@ -444,7 +441,7 @@ async fn execute(arguments: Arguments) -> Result<u8> {
             .await
         }
         Command::History(filters) => {
-            let ru = output::russian(&profile.settings()?);
+            let format = output::DisplayFormat::new(&profile.settings()?);
             let history = profile
                 .database
                 .lock()
@@ -453,7 +450,7 @@ async fn execute(arguments: Arguments) -> Result<u8> {
                 .map_err(Failure::execution)?;
             let records: Vec<_> = history
                 .iter()
-                .map(|record| output::localized_record(record, ru))
+                .map(|record| output::localized_record(record, format.ru))
                 .filter(|record| matches_history(record, &filters))
                 .collect();
             if arguments.json {
@@ -461,7 +458,8 @@ async fn execute(arguments: Arguments) -> Result<u8> {
             } else {
                 let mut writer = io::stdout().lock();
                 for record in records {
-                    output::history_record(&mut writer, &record, ru).map_err(Failure::execution)?;
+                    output::history_record(&mut writer, &record, format)
+                        .map_err(Failure::execution)?;
                 }
             }
             Ok(0)

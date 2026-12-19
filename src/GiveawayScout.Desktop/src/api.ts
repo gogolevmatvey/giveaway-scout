@@ -46,6 +46,9 @@ export interface AppState {
   isDevelopment: boolean;
 }
 
+export const logLevelKeys = ["error", "warn", "info", "debug"] as const;
+export type LogLevels = Record<typeof logLevelKeys[number], boolean>;
+
 export interface AppSettings {
   checkIntervalMinutes: number;
   sourceCheckIntervals: SourceCheckIntervals;
@@ -65,6 +68,7 @@ export interface AppSettings {
   steamNotificationsEnabled: boolean;
   epicGamesNotificationsEnabled: boolean;
   gogNotificationsEnabled: boolean;
+  mobileGamesNotificationsEnabled: boolean;
   notificationSoundEnabled: boolean;
   startAtLogin: boolean;
   autostartTarget: "gui" | "cli";
@@ -72,7 +76,9 @@ export interface AppSettings {
   keepRunningInTray: boolean;
   automaticUpdateChecks: boolean;
   languageCode: "ru" | "en" | null;
-  verboseLogging: boolean;
+  dateFormat: "dmy" | "mdy" | "ymd";
+  timeFormat: "h24" | "h12";
+  logLevels: LogLevels;
   logMaxFileSizeMb: number;
   logFileCount: number;
   logDirectory: string | null;
@@ -171,6 +177,7 @@ export interface GiveawayItem {
   url: string;
   kind: "giveaway" | "raffle";
   store: "steam" | "epicGames" | "gog" | "unknown";
+  mobilePlatforms?: "none" | "android" | "ios" | "both" | "mobile";
   details: string | null;
 }
 
@@ -192,6 +199,7 @@ export interface MonitoringOutcome {
 
 export interface NotificationRecord {
   store: GiveawayItem["store"];
+  mobilePlatforms?: GiveawayItem["mobilePlatforms"];
   id: string;
   trackingKey: string | null;
   source: string;

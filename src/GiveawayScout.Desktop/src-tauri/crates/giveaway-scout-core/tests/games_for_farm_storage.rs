@@ -17,6 +17,7 @@ fn item(url: &str) -> GiveawayItem {
         title: "Catch the Turtle".into(),
         kind: GiveawayKind::Giveaway,
         store: GameStore::Unknown,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }

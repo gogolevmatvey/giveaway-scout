@@ -912,6 +912,15 @@ h2 {
   line-height: 1.4;
 }
 
+.log-level-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(204px, 100%), 1fr));
+  gap: 12px 16px;
+}
+
+.log-level-options strong { min-width: 4em; }
+.log-level-options .setting-hint { overflow-wrap: anywhere; }
+
 .log-path-setting {
   display: grid;
   gap: 7px;
@@ -1743,6 +1752,18 @@ body:has(.settings-backdrop) { overflow: hidden; }
   font-weight: 750;
 }
 
+.date-time-formats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 12px;
+  font-size: 12px;
+}
+
+.date-time-formats > div { display: grid; min-width: 0; gap: 6px; }
+.date-time-formats label { font-weight: 600; cursor: pointer; }
+.date-time-example { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.date-time-example output { color: #d8deeb; font-variant-numeric: tabular-nums; }
+
 .source-setting-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) max-content;
@@ -1898,7 +1919,6 @@ body:has(.settings-backdrop) { overflow: hidden; }
   gap: 12px 24px;
 }
 
-.settings-explanation,
 .settings-technical-details {
   min-width: 0;
   color: #aeb7ca;
@@ -1906,15 +1926,10 @@ body:has(.settings-backdrop) { overflow: hidden; }
   line-height: 1.5;
 }
 
-.settings-explanation summary,
 .settings-technical-details summary {
   width: fit-content;
   color: #c7d0ff;
   cursor: pointer;
-}
-
-.settings-explanation p {
-  margin: 7px 0 0;
 }
 
 .settings-technical-details > .log-path-setting {

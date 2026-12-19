@@ -300,6 +300,7 @@ pub fn parse_steam_db_store_page(
         .ok_or_else(|| invalid("Steam did not report a game title"))?;
     Ok(Some(GiveawayItem {
         source: GiveawaySource::SteamDb,
+        mobile_platforms: Default::default(),
         source_id: format!("{}:{package_id}", candidate.app_id),
         title,
         url: candidate.store_url(),

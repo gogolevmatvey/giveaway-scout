@@ -12,6 +12,7 @@ fn item(source: GiveawaySource, id: &str, url: &str, title: &str) -> GiveawayIte
         title: title.into(),
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
+        mobile_platforms: Default::default(),
         details: None,
     }
 }

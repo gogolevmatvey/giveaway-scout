@@ -318,17 +318,11 @@ fn update_settings(
         return Err(error);
     }
 
+    app.state::<logging::LoggingState>()
+        .set_levels(settings.log_levels);
     updates::apply_automatic_checks(&app, settings.automatic_update_checks);
     monitor.runtime.reconfigure()?;
-    apply_log_level(settings.verbose_logging);
-    log::info!(
-        "verbose logging {}",
-        if settings.verbose_logging {
-            "enabled"
-        } else {
-            "disabled"
-        }
-    );
+    log::info!("log levels: {:?}", settings.log_levels);
     update_tray_labels(&app, effective_language(&settings));
     emit_monitor_changed(&app);
     Ok(())
@@ -598,18 +592,6 @@ fn effective_language(settings: &AppSettings) -> &'static str {
         }
         _ => "en",
     }
-}
-
-fn configured_log_level(verbose_logging: bool) -> log::LevelFilter {
-    if verbose_logging {
-        log::LevelFilter::Debug
-    } else {
-        log::LevelFilter::Info
-    }
-}
-
-fn apply_log_level(verbose_logging: bool) {
-    log::set_max_level(configured_log_level(verbose_logging));
 }
 
 fn tray_labels(language: &str) -> TrayLabels {
@@ -901,9 +883,8 @@ fn notification_request(
         ("Platform", "unknown")
     };
     let platform = notification
-        .store
-        .display_name()
-        .unwrap_or(unknown_platform);
+        .platform_display_name(language == "ru")
+        .unwrap_or_else(|| unknown_platform.to_owned());
 
     let (title, action_label) = match notification.hidden_games_for_farm_title(language == "ru") {
         Some(title) => (
@@ -914,6 +895,9 @@ fn notification_request(
                 "Open giveaway list"
             },
         ),
+        None if notification.mobile_platforms.is_mobile() => {
+            (notification.title.clone(), action_label)
+        }
         None => (format!("{prefix}: {}", notification.title), action_label),
     };
 
@@ -1219,10 +1203,12 @@ pub fn run() {
             let forced_log_directory = Some(ui_tests::log_directory(&settings));
             let (logging_state, file_dispatch) =
                 logging::initialize(&settings, default_log_directory, forced_log_directory);
+            let record_filter = logging_state.record_filter();
             app.manage(logging_state);
             app.handle().plugin(
                 tauri_plugin_log::Builder::new()
                     .level(log::LevelFilter::Debug)
+                    .filter(record_filter)
                     .targets([
                         tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
                         tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Dispatch(
@@ -1231,7 +1217,6 @@ pub fn run() {
                     ])
                     .build(),
             )?;
-            apply_log_level(settings.verbose_logging);
             #[cfg(windows)]
             if taskbar_preview_enabled() && let Some(window) = app.get_webview_window("main") {
                 let installed = window.hwnd().map_err(|error| error.to_string()).and_then(|hwnd| {
@@ -1443,6 +1428,7 @@ mod tests {
                             url: "https://givee.club/event/test".to_owned(),
                             kind,
                             store,
+                            mobile_platforms: Default::default(),
                             details: None,
                         }],
                         &GiveawaySource::ALL,
@@ -1478,6 +1464,7 @@ mod tests {
             campaign_id: None,
             origin_source: None,
             origin_name: None,
+            mobile_platforms: Default::default(),
             detected_sources: vec![GiveawaySource::FreeSteamKeys],
             source: "freeSteamKeys".into(),
             kind: "giveaway".into(),
@@ -1519,6 +1506,39 @@ mod tests {
     }
 
     #[test]
+    fn mobile_toast_displays_only_confirmed_platforms() {
+        use giveaway_scout_core::{Database, InitialSyncMode, sources::parse_gamer_power};
+        let items = parse_gamer_power(r#"[
+            {"id":3889,"title":"The Dark Meadow (Mobile) Giveaway","platforms":"Epic Games Store, Android, iOS","type":"Game","status":"Active","open_giveaway_url":"https://www.gamerpower.com/open/the-dark-meadow-mobile-giveaway"},
+            {"id":3890,"title":"Island (Mobile) Giveaway","platforms":"iOS","type":"Game","status":"Active","open_giveaway_url":"https://www.gamerpower.com/open/island-mobile-giveaway"}
+        ]"#).unwrap();
+        let mut db = Database::open_in_memory().unwrap();
+        let mut settings = db.settings().unwrap();
+        settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+        settings.mobile_games_notifications_enabled = true;
+        db.update_settings(&settings).unwrap();
+        db.process_discovered_items(&items, &[GiveawaySource::GamerPower])
+            .unwrap();
+        let records = db.pending_notifications().unwrap();
+        assert_eq!(records.len(), 2);
+        for record in records {
+            let platform = match record.title.as_str() {
+                "The Dark Meadow" => "Epic Games · Android, iOS",
+                "Island" => "iOS",
+                title => panic!("Unclean title: {title}"),
+            };
+            for (language, label) in [("ru", "Платформа"), ("en", "Platform")] {
+                let request = super::notification_request(&record, language, true);
+                assert_eq!(
+                    request.body.lines().next().unwrap(),
+                    format!("{label}: {platform}")
+                );
+                assert_eq!(request.title, record.title);
+            }
+        }
+    }
+
+    #[test]
     fn hidden_games_for_farm_toast_has_a_neutral_title_and_list_action() {
         let record = giveaway_scout_core::NotificationRecord {
             store: giveaway_scout_core::GameStore::Steam,
@@ -1527,6 +1547,7 @@ mod tests {
             campaign_id: None,
             origin_source: None,
             origin_name: None,
+            mobile_platforms: Default::default(),
             detected_sources: vec![GiveawaySource::GamesForFarm],
             source: "gamesForFarm".into(),
             kind: "raffle".into(),
@@ -1611,15 +1632,9 @@ mod tests {
 
     use super::{
         AUTOSTART_ARGUMENT, DeepLinkAction, MainWindowCloseAction, MonitorSnapshot,
-        configured_log_level, deep_link_action, is_autostart_launch, is_notification_deep_link,
-        main_window_close_action, tray_labels, validated_giveaway_url,
+        deep_link_action, is_autostart_launch, is_notification_deep_link, main_window_close_action,
+        tray_labels, validated_giveaway_url,
     };
-
-    #[test]
-    fn detailed_logging_switches_between_info_and_debug() {
-        assert_eq!(configured_log_level(false), log::LevelFilter::Info);
-        assert_eq!(configured_log_level(true), log::LevelFilter::Debug);
-    }
 
     #[test]
     fn parses_only_expected_deep_link_shapes() {
