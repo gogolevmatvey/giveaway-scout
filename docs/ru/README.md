@@ -2,11 +2,28 @@
 
 [English](../../README.md) · **Русский**
 
-Приложение для отслеживания раздач игр и розыгрышей для Steam, Epic Games и GOG по данным SteamDB, FreeSteamKeys, GamerPower, Givee Club, Games for Farm, Epic Games Store и Zeros. Работает в графическом окне с системными уведомлениями или в консоли. Оба режима используют общее ядро, настройки и историю.
+Giveaway Scout отслеживает раздачи игр и розыгрыши. Приложение работает в графическом окне с системными уведомлениями или в консоли. Оба режима используют общее ядро, настройки и историю.
 
 [Скачать для Windows](https://github.com/gogolevmatvey/giveaway-scout/releases/latest)
 
 ![Главное окно Giveaway Scout: источники и история уведомлений](../images/giveaway-scout-ru.png)
+
+## Поддерживаемые площадки
+
+- Steam
+- Epic Games Store
+- GOG
+
+## Источники раздач
+
+- SteamDB
+- FreeSteamKeys
+- GamerPower
+- Givee Club
+- Games for Farm
+- Zeros
+- Fanatical (только в Windows)
+- Epic Games Store
 
 ## Возможности
 

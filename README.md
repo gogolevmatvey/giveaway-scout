@@ -2,11 +2,28 @@
 
 **English** · [Русский](docs/ru/README.md)
 
-Giveaway Scout tracks game giveaways and raffles for Steam, Epic Games, and GOG. It checks SteamDB, FreeSteamKeys, GamerPower, Givee Club, Games for Farm, Epic Games Store, and Zeros. The desktop app provides system notifications, and the CLI runs in your terminal. Both use the same core, settings, and history.
+Giveaway Scout tracks game giveaways and raffles. The desktop app provides system notifications, and the CLI runs in your terminal. Both use the same core, settings, and history.
 
 [Download for Windows](https://github.com/gogolevmatvey/giveaway-scout/releases/latest)
 
 ![Giveaway Scout main window showing sources and notification history](docs/images/giveaway-scout.png)
+
+## Supported platforms
+
+- Steam
+- Epic Games Store
+- GOG
+
+## Giveaway sources
+
+- SteamDB
+- FreeSteamKeys
+- GamerPower
+- Givee Club
+- Games for Farm
+- Zeros
+- Fanatical (Windows only)
+- Epic Games Store
 
 ## Features
 
