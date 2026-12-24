@@ -1,0 +1,13 @@
+{
+  pageSlug
+  pageType
+  mappings {
+    offerId
+    offer(locale: "en-US") {
+      id
+      offerMappings { pageSlug pageType }
+      countriesBlacklist
+      countriesWhitelist
+    }
+  }
+}

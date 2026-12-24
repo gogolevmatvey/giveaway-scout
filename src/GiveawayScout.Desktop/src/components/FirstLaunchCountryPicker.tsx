@@ -3,13 +3,14 @@ import { useTranslation } from "react-i18next";
 import type { SelectOption } from "./Select";
 
 interface FirstLaunchCountryPickerProps {
+  label: string;
   countries: readonly SelectOption[];
   country: string | null;
   onChoose: (country: string) => void;
   onBack: () => void;
 }
 
-export function FirstLaunchCountryPicker({ countries, country, onChoose, onBack }: FirstLaunchCountryPickerProps) {
+export function FirstLaunchCountryPicker({ label, countries, country, onChoose, onBack }: FirstLaunchCountryPickerProps) {
   const { t, i18n } = useTranslation();
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -85,8 +86,8 @@ export function FirstLaunchCountryPicker({ countries, country, onChoose, onBack 
         onBack();
       }
     }}>
-      <h2 id="first-launch-title">{t("epicGamesCountry")}</h2>
-      <p id="first-launch-country-hint" className="first-launch-country-hint">{t("firstLaunchEpicCountryHint")}</p>
+      <h2 id="first-launch-title">{label}</h2>
+      <p id="first-launch-country-hint" className="first-launch-country-hint">{t("firstLaunchCountryHint")}</p>
       <label htmlFor="first-launch-country-search">{t("firstLaunchCountrySearch")}</label>
       <input id="first-launch-country-search" ref={searchRef} type="search" role="combobox"
         className="first-launch-country-search"
@@ -98,7 +99,7 @@ export function FirstLaunchCountryPicker({ countries, country, onChoose, onBack 
         }}
         onKeyDown={navigate} />
       <div className="first-launch-country-list-frame">
-        <div id="first-launch-country-list" ref={listRef} role="listbox" aria-label={t("epicGamesCountry")}
+        <div id="first-launch-country-list" ref={listRef} role="listbox" aria-label={label}
           className="first-launch-country-list app-scrollbar">
           {matches.map(({ label, value }) => (
             <button key={value} id={`first-launch-country-option-${value}`}

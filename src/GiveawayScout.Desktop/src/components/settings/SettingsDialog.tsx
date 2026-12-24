@@ -3,7 +3,7 @@ import { useMutation } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { chooseLogDirectory, getDefaultSettings, openLogDirectory, type AppSettings, type SourceCheckIntervals } from "../../api";
-import { isEpicGamesCountry } from "../../epic-games-country";
+import { isStoreCountry } from "../../store-country";
 import { sourceCatalog as sources } from "../../history";
 import { detectedLanguage, intervalDraft, isIntegerInRange, settingsHaveChanges } from "../../settings-draft";
 import { orderedSources, saveSourceOrder } from "../../source-display-order";
@@ -22,6 +22,7 @@ interface SettingsDialogProps {
   focusEpicCountry: boolean;
   storageReady: boolean;
   isDevelopment: boolean;
+  cliAutostartAvailable: boolean;
   fanaticalAvailable: boolean;
   version: string | undefined;
   logging: SettingsLoggingState;
@@ -38,7 +39,7 @@ function normalizedDraft(settings: AppSettings): AppSettings {
 }
 
 export function SettingsDialog({
-  initialSettings, focusEpicCountry, storageReady, isDevelopment, fanaticalAvailable, version, logging, updates,
+  initialSettings, focusEpicCountry, storageReady, isDevelopment, cliAutostartAvailable, fanaticalAvailable, version, logging, updates,
   savedData, testNotification, updateConfirmationOpen, onSave, onClose,
 }: SettingsDialogProps) {
   const { t } = useTranslation();
@@ -86,7 +87,7 @@ export function SettingsDialog({
   const invalidIntervalSource = orderedSources(settingsDraft.sourceDisplayOrder)
     .find(({ source }) => !isIntegerInRange(intervalValues[source], 5, 1_440));
   const intervalsAreValid = !invalidIntervalSource;
-  const epicCountryIsValid = !settingsDraft.epicGamesStoreEnabled || isEpicGamesCountry(settingsDraft.epicGamesCountry);
+  const epicCountryIsValid = !settingsDraft.epicGamesStoreEnabled || isStoreCountry(settingsDraft.epicGamesCountry);
   const httpTimeoutSeconds = Number(httpTimeoutValue);
   const httpTimeoutIsValid =
     Number.isInteger(httpTimeoutSeconds) &&
@@ -259,6 +260,7 @@ export function SettingsDialog({
             <ApplicationSettings
               hidden={settingsSection !== "application"}
               isDevelopment={isDevelopment}
+              cliAutostartAvailable={cliAutostartAvailable}
               settingsDraft={settingsDraft}
               onDraftChange={changeDraft}
             />

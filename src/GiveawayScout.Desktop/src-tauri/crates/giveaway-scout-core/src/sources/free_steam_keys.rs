@@ -5,10 +5,12 @@ use url::Url;
 
 use crate::models::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource};
 
-use super::{SourceParseError, normalize_text};
+use super::{SourceParseError, dlc::library_dlc, normalize_text};
 
 pub const FREE_STEAM_KEYS_FEED_URL: &str =
     "https://www.freesteamkeys.com/api/giveaways?type=game&sort=date";
+pub const FREE_STEAM_KEYS_DLC_FEED_URL: &str =
+    "https://www.freesteamkeys.com/api/giveaways?type=dlc&sort=date";
 
 const FEED: &str = "FreeSteamKeys";
 
@@ -20,12 +22,21 @@ struct FeedItem {
     status: String,
     title: Option<String>,
     description: Option<String>,
+    redemption: Option<String>,
     giveaway_url: Option<String>,
     // The public API documentation uses `url`; current responses use `giveaway_url`.
     url: Option<String>,
 }
 
 pub fn parse_free_steam_keys(json: &str) -> Result<Vec<GiveawayItem>, SourceParseError> {
+    parse_feed(json, false)
+}
+
+pub fn parse_free_steam_keys_dlc(json: &str) -> Result<Vec<GiveawayItem>, SourceParseError> {
+    parse_feed(json, true)
+}
+
+fn parse_feed(json: &str, is_dlc: bool) -> Result<Vec<GiveawayItem>, SourceParseError> {
     let rows: Vec<FeedItem> = serde_json::from_str(json)
         .map_err(|error| invalid(format!("invalid JSON giveaway list: {error}")))?;
     let mut seen = HashMap::new();
@@ -40,9 +51,10 @@ pub fn parse_free_steam_keys(json: &str) -> Result<Vec<GiveawayItem>, SourcePars
             "expired" | "ended" | "inactive" | "closed" => false,
             _ => return Err(invalid(format!("unknown giveaway status: {}", row.status))),
         };
-        let full_game = match row.giveaway_type.trim().to_ascii_lowercase().as_str() {
-            "game" => true,
-            "dlc" | "demo" | "playtest" => false,
+        let matches_feed = match row.giveaway_type.trim().to_ascii_lowercase().as_str() {
+            "game" => !is_dlc,
+            "dlc" => is_dlc,
+            "demo" | "playtest" => false,
             _ => {
                 return Err(invalid(format!(
                     "unknown giveaway type: {}",
@@ -56,7 +68,7 @@ pub fn parse_free_steam_keys(json: &str) -> Result<Vec<GiveawayItem>, SourcePars
             }
             continue;
         }
-        if !active || !full_game {
+        if !active || !matches_feed {
             continue;
         }
 
@@ -79,20 +91,35 @@ pub fn parse_free_steam_keys(json: &str) -> Result<Vec<GiveawayItem>, SourcePars
         if !matches!(url.scheme(), "https" | "http") || url.host_str().is_none() {
             return Err(SourceParseError::NonWebItemUrl { feed: FEED });
         }
+        let details = row
+            .description
+            .as_deref()
+            .and_then(|text| normalize_text(std::iter::once(text)));
+        // "Steam Activation" also occurs on publisher account-linking pages.
+        // Only a Steam key or a direct product link is sufficient on its own.
+        if is_dlc
+            && !library_dlc(
+                GameStore::Steam,
+                &title,
+                details.as_deref(),
+                row.redemption.as_deref(),
+                crate::steam_store_app_id(url.as_str()).is_some(),
+            )
+        {
+            continue;
+        }
 
         items.push(GiveawayItem {
             source: GiveawaySource::FreeSteamKeys,
             mobile_platforms: Default::default(),
+            is_dlc,
             source_id: row.id.to_string(),
             title,
             url: url.to_string(),
             kind: GiveawayKind::Giveaway,
             // The endpoint explicitly returns Steam giveaways; redemption is optional.
             store: GameStore::Steam,
-            details: row
-                .description
-                .as_deref()
-                .and_then(|text| normalize_text(std::iter::once(text))),
+            details,
         });
     }
 

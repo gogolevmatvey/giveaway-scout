@@ -5,7 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use giveaway_scout_core::{AppSettings, GiveawaySource, SourceFailure, SourcePhase, SourceStatus};
+use giveaway_scout_core::{
+    AppSettings, GiveawaySource, SourceFailure, SourceFailureReason, SourcePhase, SourceStatus,
+};
 use serde::Serialize;
 use tokio::sync::{Notify, Semaphore};
 
@@ -53,11 +55,35 @@ struct Entry {
     cancel: Option<Arc<Notify>>,
     due: Option<Instant>,
     completed: Option<Instant>,
+    last_batch: Option<u64>,
     request_slot: Arc<Semaphore>,
+}
+
+impl Entry {
+    fn retrying(&self) -> bool {
+        self.status.source == GiveawaySource::Fanatical
+            && self.status.last_error.as_ref().is_some_and(|failure| {
+                matches!(
+                    failure.reason,
+                    SourceFailureReason::Timeout | SourceFailureReason::Connection
+                )
+            })
+    }
+
+    fn next_interval(&self) -> Duration {
+        if self.retrying() {
+            Duration::from_secs(300)
+        } else {
+            self.interval
+        }
+    }
 }
 
 pub(crate) struct Coordinator {
     entries: Vec<Entry>,
+    steam_country: Option<String>,
+    steam_notifications: bool,
+    dlc_notifications: bool,
     epic_country: Option<String>,
     preferred_checks: [Option<PreferredCheck>; 2],
     http_timeout: Duration,
@@ -67,6 +93,14 @@ pub(crate) struct Coordinator {
 }
 
 pub(crate) fn enabled(settings: &AppSettings, source: GiveawaySource) -> bool {
+    // A neutral locale on Ubuntu supplies no territory. Do not query SteamDB
+    // for the VPN exit or clear the preference while waiting for a choice.
+    if cfg!(target_os = "linux")
+        && source == GiveawaySource::SteamDb
+        && settings.steam_country.is_none()
+    {
+        return false;
+    }
     settings.allows_source(source)
 }
 
@@ -141,6 +175,7 @@ impl Coordinator {
                     cancel: None,
                     due: (source_enabled && ready).then_some(now),
                     completed: None,
+                    last_batch: None,
                     request_slot: Arc::new(Semaphore::new(1)),
                 }
             })
@@ -148,6 +183,9 @@ impl Coordinator {
         let mut result = Self {
             entries,
             epic_country: settings.epic_games_country.clone(),
+            steam_country: settings.steam_country.clone(),
+            steam_notifications: settings.steam_notifications_enabled,
+            dlc_notifications: settings.dlc_notifications_enabled,
             preferred_checks: [None, None],
             http_timeout: Duration::from_secs(u64::from(settings.http_timeout_seconds)),
             ready,
@@ -172,13 +210,18 @@ impl Coordinator {
     ) -> bool {
         let became_ready = ready && !self.ready;
         let epic_region_changed = self.epic_country != settings.epic_games_country;
+        let steam_changed = self.steam_country != settings.steam_country
+            || self.steam_notifications != settings.steam_notifications_enabled
+            || self.dlc_notifications != settings.dlc_notifications_enabled;
         let mut changed = false;
         for entry in &mut self.entries {
             let interval = Self::interval(settings, entry.status.source);
             let interval_changed = interval != entry.interval;
+            entry.interval = interval;
             let source_enabled = enabled(settings, entry.status.source);
-            let region_changed =
-                entry.status.source == GiveawaySource::EpicGamesStore && epic_region_changed;
+            let region_changed = entry.status.source == GiveawaySource::EpicGamesStore
+                && epic_region_changed
+                || super::steam_checks::relevant(entry.status.source) && steam_changed;
             if !source_enabled && entry.enabled {
                 Self::cancel(entry);
                 entry.status.phase = SourcePhase::Disabled;
@@ -204,7 +247,7 @@ impl Coordinator {
                 let due = if became_ready {
                     now
                 } else {
-                    entry.completed.unwrap_or(now) + interval
+                    entry.completed.unwrap_or(now) + entry.next_interval()
                 };
                 entry.due = ready.then_some(due);
                 entry.status.next_check_at_utc =
@@ -212,9 +255,11 @@ impl Coordinator {
                 changed = true;
             }
             entry.enabled = source_enabled;
-            entry.interval = interval;
         }
         self.epic_country.clone_from(&settings.epic_games_country);
+        self.steam_country.clone_from(&settings.steam_country);
+        self.steam_notifications = settings.steam_notifications_enabled;
+        self.dlc_notifications = settings.dlc_notifications_enabled;
         self.http_timeout = Duration::from_secs(u64::from(settings.http_timeout_seconds));
         self.ready = ready;
         changed
@@ -268,6 +313,7 @@ impl Coordinator {
             }
             let cancel = Arc::new(Notify::new());
             entry.running = Some(token);
+            entry.last_batch = Some(batch);
             entry.cancel = Some(cancel.clone());
             entry.due = None;
             entry.status.phase = SourcePhase::Checking;
@@ -294,6 +340,32 @@ impl Coordinator {
             .any(|entry| entry.enabled && entry.running == Some(token) && self.epoch == token.epoch)
     }
 
+    /// Pull only the linked source forward. A check already launched in
+    /// this batch (or since) covers the request, even if it finished first.
+    pub(crate) fn request_confirmation(
+        &mut self,
+        source: GiveawaySource,
+        batch: u64,
+        now: Instant,
+    ) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.status.source == source)
+            && self.ready
+            && entry.enabled
+            && entry.running.is_none()
+            && entry.last_batch.is_none_or(|last| last < batch)
+            && !entry.retrying()
+            && entry.due.is_none_or(|due| due > now)
+        {
+            entry.due = Some(now);
+            entry.completed = None;
+            entry.status.next_check_at_utc = Some(super::now_utc());
+        }
+    }
+
+    pub(crate) fn request_retry_confirmation(&mut self, source: GiveawaySource, now: Instant) {
+        self.request_confirmation(source, self.next_id.wrapping_add(1), now);
+    }
+
     pub(crate) fn active_preferred_checks(&self) -> [Option<PreferredCheck>; 2] {
         self.preferred_checks
             .map(|check| check.filter(|check| self.accepts(check.token)))
@@ -315,7 +387,8 @@ impl Coordinator {
             .iter_mut()
             .find(|entry| entry.status.source == token.source)
             .unwrap();
-        let interval = entry.interval;
+        entry.status.last_error = failure;
+        let interval = entry.next_interval();
         entry.running = None;
         entry.cancel = None;
         entry.completed = Some(now);
@@ -324,7 +397,6 @@ impl Coordinator {
         entry.status.next_check_at_utc = Some(timestamp_after(interval));
         entry.status.last_new_items = new_items;
         entry.status.unresolved_links = unresolved_links;
-        entry.status.last_error = failure;
         if entry.status.last_error.is_some() {
             entry.status.phase = SourcePhase::Error;
         } else {
@@ -339,6 +411,7 @@ impl Coordinator {
         for entry in &mut self.entries {
             Self::cancel(entry);
             entry.status = SourceStatus::new(entry.status.source);
+            entry.last_batch = None;
             entry.status.phase = if entry.enabled {
                 SourcePhase::Waiting
             } else {
@@ -413,6 +486,140 @@ mod tests {
         assert!(launches.is_empty());
         assert_eq!(report.already_running_sources.len(), 4);
     }
+
+    #[test]
+    fn confirmations_advance_only_the_linked_source_and_share_each_batch() {
+        let mut settings = AppSettings {
+            gamer_power_enabled: true,
+            epic_games_store_enabled: true,
+            epic_games_country: Some("US".into()),
+            fanatical_enabled: true,
+            ..settings()
+        };
+        settings.source_check_intervals.free_steam_keys = 5;
+        let start = Instant::now();
+        let later = start + Duration::from_secs(300);
+        for target in [
+            GiveawaySource::GiveeClub,
+            GiveawaySource::GamesForFarm,
+            GiveawaySource::GamerPower,
+            GiveawaySource::EpicGamesStore,
+            GiveawaySource::Fanatical,
+        ] {
+            let mut coordinator = Coordinator::new(&settings, vec![], true, start);
+            let (_, initial) = coordinator.start(false, start);
+            let first_batch = initial[0].token.batch;
+            for launch in initial {
+                assert!(coordinator.finish(launch.token, None, 0, 0, start));
+            }
+            // A destination that finished before its referring feed still counts.
+            coordinator.request_confirmation(target, first_batch, start);
+            assert_eq!(coordinator.next_deadline(), Some(later));
+            let (report, feeds) = coordinator.start(false, later);
+            assert_eq!(report.started_sources, [GiveawaySource::FreeSteamKeys]);
+            let batch = feeds[0].token.batch;
+            coordinator.request_confirmation(target, batch, later);
+            coordinator.request_confirmation(target, batch, later);
+            let (report, extra) = coordinator.start(false, later);
+            if !settings.allows_source(target) {
+                assert!(extra.is_empty());
+                continue;
+            }
+            assert_eq!(report.started_sources, [target]);
+            assert!(coordinator.accepts(feeds[0].token));
+            coordinator.request_confirmation(target, batch, later);
+            assert!(coordinator.start(false, later).1.is_empty());
+            assert!(coordinator.finish(extra[0].token, None, 0, 0, later));
+            coordinator.request_confirmation(target, batch, later);
+            assert_eq!(
+                coordinator.next_deadline(),
+                Some(start + Duration::from_secs(3600))
+            );
+        }
+    }
+
+    #[test]
+    fn confirmations_cannot_start_disabled_or_unconfigured_sources() {
+        let now = Instant::now();
+        let mut coordinator = Coordinator::new(&settings(), vec![], false, now);
+        coordinator.request_confirmation(GiveawaySource::GiveeClub, 1, now);
+        assert_eq!(coordinator.next_deadline(), None);
+        coordinator.reconfigure(&settings(), true, now);
+        coordinator.start(false, now);
+        coordinator.request_confirmation(GiveawaySource::GamerPower, 2, now);
+        assert_eq!(coordinator.next_deadline(), None);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn fanatical_transient_errors_retry_at_five_minutes_then_restore_the_interval() {
+        let source = GiveawaySource::Fanatical;
+        let now = Instant::now();
+        let retry = now + Duration::from_secs(300);
+        for reason in [
+            SourceFailureReason::Timeout,
+            SourceFailureReason::Connection,
+        ] {
+            let mut settings = AppSettings {
+                fanatical_enabled: true,
+                ..settings()
+            };
+            let mut coordinator = Coordinator::new(&settings, vec![], true, now);
+            let (_, initial) = coordinator.start(false, now);
+            for launch in initial {
+                let failure = (launch.token.source == source).then(|| SourceFailure {
+                    source,
+                    reason: reason.clone(),
+                    message: "temporary catalogue failure".into(),
+                });
+                assert!(coordinator.finish(launch.token, failure, 0, 0, now));
+            }
+            settings.source_check_intervals.fanatical = 30;
+            coordinator.reconfigure(&settings, true, now);
+            coordinator.request_confirmation(source, 100, now);
+            assert_eq!(coordinator.next_deadline(), Some(retry));
+            assert!(
+                coordinator
+                    .start(false, retry - Duration::from_secs(1))
+                    .1
+                    .is_empty()
+            );
+            let (report, launches) = coordinator.start(false, retry);
+            assert_eq!(report.started_sources, [source]);
+            assert!(coordinator.finish(launches[0].token, None, 0, 0, retry));
+            assert_eq!(
+                coordinator.next_deadline(),
+                Some(retry + Duration::from_secs(1800))
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_feeds_and_other_sources_do_not_use_the_fanatical_retry() {
+        let now = Instant::now();
+        let settings = AppSettings {
+            fanatical_enabled: true,
+            ..settings()
+        };
+        let mut coordinator = Coordinator::new(&settings, vec![], true, now);
+        for launch in coordinator.start(false, now).1 {
+            let failure = SourceFailure {
+                source: launch.token.source,
+                reason: if launch.token.source == GiveawaySource::Fanatical {
+                    SourceFailureReason::InvalidFeed
+                } else {
+                    SourceFailureReason::Timeout
+                },
+                message: "fixture".into(),
+            };
+            assert!(coordinator.finish(launch.token, Some(failure), 0, 0, now));
+        }
+        assert_eq!(
+            coordinator.next_deadline(),
+            Some(now + Duration::from_secs(3600))
+        );
+    }
+
     #[test]
     fn disabled_reenabled_and_cleared_results_are_rejected() {
         let now = Instant::now();
@@ -432,6 +639,52 @@ mod tests {
         coordinator.reset(now);
         assert!(!coordinator.finish(current, None, 1, 0, now));
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn countryless_profile_keeps_working_until_steam_is_configured() {
+        let now = Instant::now();
+        let mut settings = settings();
+        settings.steam_db_enabled = true;
+        settings.steam_country = None;
+        let mut coordinator = Coordinator::new(&settings, vec![], true, now);
+        let (first, _) = coordinator.start(false, now);
+        assert!(first.started_sources.contains(&GiveawaySource::GiveeClub));
+        assert!(!first.started_sources.contains(&GiveawaySource::SteamDb));
+        settings.steam_country = Some("RU".into());
+        coordinator.reconfigure(&settings, true, now);
+        let (next, _) = coordinator.start(false, now);
+        assert!(next.started_sources.contains(&GiveawaySource::SteamDb));
+    }
+
+    #[test]
+    fn changing_steam_country_or_dlc_policy_discards_only_affected_checks() {
+        let now = Instant::now();
+        let mut settings = settings();
+        settings.steam_country = Some("RO".into());
+        settings.steam_db_enabled = true;
+        settings.gamer_power_enabled = true;
+        let mut coordinator = Coordinator::new(&settings, vec![], true, now);
+        let (_, original) = coordinator.start(false, now);
+        settings.steam_country = Some("RU".into());
+        assert!(coordinator.reconfigure(&settings, true, now));
+        for request in &original {
+            assert_eq!(
+                coordinator.accepts(request.token),
+                !matches!(
+                    request.token.source,
+                    GiveawaySource::SteamDb
+                        | GiveawaySource::FreeSteamKeys
+                        | GiveawaySource::GamerPower
+                )
+            );
+        }
+        let (_, new) = coordinator.start(false, now);
+        assert_eq!(new.len(), 3);
+        settings.dlc_notifications_enabled = true;
+        assert!(coordinator.reconfigure(&settings, true, now));
+        assert!(new.iter().all(|l| !coordinator.accepts(l.token)));
+    }
+
     #[test]
     fn changing_the_epic_region_replaces_only_the_epic_request() {
         let now = Instant::now();

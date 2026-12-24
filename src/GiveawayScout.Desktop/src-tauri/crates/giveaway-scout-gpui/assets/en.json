@@ -1,0 +1,1285 @@
+{
+  "strings": {
+    "settings": "Settings",
+    "closeSettings": "Close settings",
+    "statusStarting": "Starting monitoring…",
+    "statusChecking": "Checking sources…",
+    "statusActive": "Monitoring is active",
+    "statusPartial": "Some sources have problems",
+    "sourceProblemCount": "Sources with errors: {{count}}. See details next to each source.",
+    "sourcePhase": {
+      "disabled": "Disabled",
+      "waiting": "Waiting",
+      "checking": "Checking",
+      "ok": "Checked",
+      "error": "Error"
+    },
+    "sourceDetails": "Details",
+    "sourceUnresolvedLinks": "Could not resolve {{count}} links. Available links are retained; retrying later.",
+    "checkStarted": "Sources started: {{count}}. Already checking: {{running}}.",
+    "statusUnavailable": "Monitoring is unavailable",
+    "statusWaitingInitialMode": "Choose the first-check mode",
+    "databaseRecoveryTitle": "The damaged database was preserved",
+    "databaseRecoveryDescription": "Giveaway Scout could not safely read the previous database and created a new empty database. The damaged file was not permanently deleted.",
+    "databaseRecoveryBackup": "Backup:",
+    "databaseRecoveryAction": "Review the app settings and choose the initial synchronization mode.",
+    "lastSuccessfulCheck": "Last successful check",
+    "lastCheckError": "Last check error",
+    "checkFailed": "The check could not be completed. See the log for details.",
+    "diagnosticsHint": "See the log for details.",
+    "sourceErrorUnknown": "The source could not be checked.",
+    "sourceErrorTimeout": "The source did not respond in time.",
+    "sourceErrorConnection": "Connection to the source failed.",
+    "sourceErrorHttp": "The website returned HTTP {{status}}.",
+    "sourceErrorRateLimit": "The website limited the number of requests (HTTP {{status}}).",
+    "sourceErrorInvalidFeed": "The giveaway list could not be recognized.",
+    "sourceErrorEpicCatalogUnavailable": "Could not check developer promotions in the Epic Games Store catalog.",
+    "sourceErrorEpicCatalogRegionUnverified": "Could not confirm availability of Epic Games Store developer promotions in the selected country.",
+    "sourceErrorDlcFeedUnavailable": "Could not check DLC giveaways.",
+    "sourceErrorZerosConnectionLimit": "Zeros rejected the connection. Try again later.",
+    "sources": "Sources",
+    "sourceCheckIntervals": "Source check intervals",
+    "intervalMinutes": "Check interval, minutes",
+    "intervalHint": "Intervals from 5 to 1440 minutes. The default is 60 minutes.",
+    "sourcesAndIntervals": "Sources and intervals",
+    "sourceOrderEdit": "Change order",
+    "sourceOrderList": "Source order",
+    "sourceOrderHint": "Drag a row by its handle or move it with the arrow buttons.",
+    "sourceOrderDrag": "Drag {{source}}",
+    "sourceOrderMoveUp": "Move {{source}} up",
+    "sourceOrderMoveDown": "Move {{source}} down",
+    "sourceOrderMoved": "{{source}}, position {{position}} of {{total}}.",
+    "sourceOrderReset": "Reset order",
+    "sourceOrderResetAnnouncement": "Default source order restored.",
+    "sourceOrderDone": "Done",
+    "sourceIntervalLabel": "{{source}} check interval, minutes",
+    "minutesUnit": "min",
+    "settingsSectionsLabel": "Settings sections",
+    "settingsSections": {
+      "sources": "Sources",
+      "notifications": "Notifications",
+      "application": "Application",
+      "network": "Network",
+      "diagnostics": "Diagnostics",
+      "updatesData": "Updates and data"
+    },
+    "technicalDetails": "Technical details",
+    "notificationsHint": "Notify about new publications from enabled sources:",
+    "intervalError": "Enter a whole number from 5 to 1440.",
+    "network": "Network",
+    "httpTimeoutSeconds": "Request timeout, seconds",
+    "httpTimeoutHint": "From 5 to 120 seconds. The default is 30.",
+    "httpTimeoutError": "Enter a whole number from 5 to 120.",
+    "httpRetryCount": "Retry attempts",
+    "httpRetryHint": "From 0 to 5 retries after a temporary network error.",
+    "httpRetryError": "Enter a whole number from 0 to 5.",
+    "minutes_one": "{{count}} minute",
+    "minutes_other": "{{count}} minutes",
+    "checkNow": "Check now",
+    "checkingNow": "Checking…",
+    "checkUnavailable": "Storage is not ready yet",
+    "checkBaselineDeferred": "One source is unavailable. Initial synchronization will retry without false notifications.",
+    "checkBaselineReady": "Initial synchronization completed. Notifications created: {{count}}.",
+    "checkPartial": "Available sources checked, but source errors: {{failures}}.",
+    "checkNewItems_one": "Found {{count}} new giveaway.",
+    "checkNewItems_other": "Found {{count}} new giveaways.",
+    "checkNoNewItems": "No new giveaways found.",
+    "testNotification": "Test notification",
+    "testNotificationSettingsHint": "The test uses your saved settings.",
+    "sendingTestNotification": "Sending…",
+    "testNotificationSent": "The test system notification was sent.",
+    "testNotificationError": "The system notification could not be shown.",
+    "appUpdates": "Application updates",
+    "automaticUpdateChecks": "Automatically check for updates",
+    "automaticUpdateChecksDescription": "At application startup and once a day",
+    "dismissUpdateNotification": "Dismiss update notification",
+    "dismissingUpdateNotification": "Dismissing update notification…",
+    "dismissUpdateNotificationFailed": "The notification could not be dismissed. Please try again.",
+    "installedVersion": "Installed version: {{version}}",
+    "updatesDevelopment": "Updates are disabled for development profiles.",
+    "updatesManual": "This is a portable or standalone build. Update it manually; an automatic installer will not run here.",
+    "aptNotConfigured": "To check for updates, connect the Giveaway Scout repository in the Ubuntu installer.",
+    "aptHeld": "The package is on hold or restricted by APT policy.",
+    "aptAuthorizationRequired": "Ubuntu couldn’t authorize the installation. Try again in a desktop session or use the system package manager.",
+    "aptConfirm": "Update Giveaway Scout to {{version}} using APT? Ubuntu may ask for administrator approval. Restart the app after installation.",
+    "aptInstalling": "Waiting for Ubuntu to authorize and install the update…",
+    "aptRestart": "Update installed. Restart Giveaway Scout to use the new version.",
+    "aptFailed": "Couldn’t complete the update through APT. Check the repository and your connection, then check for updates again.",
+    "updatesNotConfigured": "An HTTPS update endpoint and signing public key are not configured for this build. Test keys are never used.",
+    "updatesInvalidConfiguration": "Update configuration failed security validation. Automatic updates are disabled; see the log for details.",
+    "checkUpdates": "Check for updates",
+    "checkingUpdates": "Checking for updates…",
+    "updatesUpToDate": "No updates are available.",
+    "updateAvailable": "Update {{version}} is available",
+    "updateNow": "Update",
+    "updating": "Updating…",
+    "installUpdate": "Download and install",
+    "confirmInstallUpdate": "Download and install version {{version}}? The app will restart after signature verification. Saved settings and history will be preserved; unsaved settings changes will be lost.",
+    "updateDataBusy": "Wait until the application update finishes.",
+    "downloadingUpdate": "Downloading: {{progress}}",
+    "installingUpdate": "Package verified. Installing update…",
+    "updateFailed": "The update was not completed. Check your connection and the log. Unsigned or modified packages and mismatched signed versions are rejected. Confirm the current version again to retry.",
+    "testNotificationMacosBundleRequired": "To test macOS notifications, launch the built Giveaway Scout.app. A standalone binary and regular tauri dev do not have the required app identity.",
+    "testNotificationMacosPermissionDenied": "Allow Giveaway Scout notifications in macOS System Settings, then try again.",
+    "testNotificationMacosPermissionPending": "A macOS notification permission request is pending. Respond to the system prompt, then try again.",
+    "giveeClubDescription": "Steam · Epic Games · GOG",
+    "gamesForFarmDescription": "Steam",
+    "zerosDescription": "Steam",
+    "freeSteamKeysDescription": "Steam",
+    "gamerPowerDescription": "Steam · Epic Games · GOG",
+    "gamerPowerAttribution": "Giveaway data by GamerPower.com",
+    "epicGamesStoreDescription": "Epic Games",
+    "steamDbDescription": "Steam",
+    "fanaticalDescription": "Steam",
+    "fanaticalUnavailable": "Fanatical monitoring is available only on Windows.",
+    "storeCountries": "Store countries",
+    "steamCountry": "Steam store country",
+    "epicGamesCountry": "Epic Games Store country",
+    "storeCountryPlaceholder": "Choose a country",
+    "epicGamesCountryRequired": "Choose a country to enable Epic Games Store.",
+    "giveawayExpiresAt": "Until {{date}}",
+    "claimOnPage": "Claim on the page for {{title}}",
+    "sourceUpdateError": "The source setting could not be changed.",
+    "history": "Notification history",
+    "emptyHistory": "There are no notifications yet.",
+    "historyLoading": "Loading history…",
+    "historyLoadingMore": "Loading more entries…",
+    "historyPageUnavailable": "History could not be refreshed. Loaded entries remain available.",
+    "historyRetry": "Retry",
+    "historyUnavailable": "Notification history could not be loaded.",
+    "unreadCount_one": "Unread: {{count}}",
+    "unreadCount_other": "Unread: {{count}}",
+    "markAllRead": "Read entire history",
+    "markRead": "Mark as read",
+    "markReadError": "Could not mark this giveaway as read.",
+    "foundVia": "found via {{sources}}",
+    "openNotification": "Open the giveaway in your browser",
+    "openGiveawayList": "Open giveaway list",
+    "hiddenAdultGiveaway": "New 18+ giveaway",
+    "hiddenAdultRaffle": "New 18+ raffle",
+    "openNotificationError": "The notification link could not be opened.",
+    "unread": "Unread",
+    "kind": {
+      "giveaway": "Giveaway",
+      "raffle": "Raffle"
+    },
+    "language": "Language",
+    "languageName": {
+      "ru": "Русский",
+      "en": "English"
+    },
+    "dateTime": "Date and time",
+    "dateFormat": "Date format",
+    "timeFormat": "Time format",
+    "dateTimeExample": "Example",
+    "initialSyncModeName": {
+      "silent": "New giveaways only",
+      "notifyCurrent": "Current and new giveaways"
+    },
+    "firstLaunchTitle": "How should the first check run?",
+    "firstLaunchSetupTitle": "First setup",
+    "firstLaunchWindowsLogin": "Start when signing in to Windows",
+    "firstLaunchWindowMode": "When signing in to Windows",
+    "firstLaunchOpenWindow": "Open the window",
+    "firstLaunchStartInTray": "Start in the tray",
+    "firstLaunchCloseBehavior": "When closing the window",
+    "firstLaunchHideInTray": "Hide in the tray",
+    "firstLaunchQuit": "Quit the app",
+    "firstLaunchEpicEnabled": "Check Epic Games Store",
+    "firstLaunchCountrySearch": "Search by country name or code",
+    "firstLaunchCountryNoResults": "No countries found.",
+    "firstLaunchBack": "Back",
+    "firstLaunchCountryHint": "Your store country determines which giveaways are available.",
+    "firstLaunchEpicOff": "Source is off.",
+    "firstLaunchNotifications": "Notifications",
+    "firstLaunchStartHint": "Your choice saves the settings and starts the check immediately.",
+    "initialSyncModeSaveError": "Could not save your first-check settings.",
+    "systemBehavior": "Startup and closing",
+    "diagnostics": "Diagnostics",
+    "logLevels": "Log levels",
+    "logLevelLabels": {
+      "error": "Errors",
+      "warn": "Warnings",
+      "info": "App events",
+      "debug": "Debug details"
+    },
+    "logLevelsHint": "Selected levels take effect as soon as you save.",
+    "logLevelsOffHint": "All levels are off. No new log entries will be written after you save.",
+    "logFileSize": "Log file size, MB",
+    "logFileSizeHint": "From 1 to 100 MB. Each message is saved in full, even if it exceeds the limit.",
+    "logFileSizeError": "Log file size must be a whole number from 1 to 100 MB.",
+    "logFileCount": "Number of log files",
+    "logFileCountHint": "From 1 to 10, including the current file. With 1, no archives are kept; a full log is replaced.",
+    "logFileCountError": "The number of files must be a whole number from 1 to 10.",
+    "logDirectory": "Log folder",
+    "logDirectoryDefault": "Default application folder",
+    "logDirectoryHint": "Existing logs stay in the previous folder.",
+    "browse": "Browse",
+    "useDefault": "Default",
+    "openFolder": "Open folder",
+    "logActiveFile": "Current log file",
+    "logNoActiveFile": "File logging is unavailable",
+    "logStateLoading": "Loading the log path…",
+    "logStateError": "The logging state could not be loaded.",
+    "logChooseDirectoryError": "The log folder could not be selected.",
+    "logOpenDirectoryError": "The current log folder could not be opened.",
+    "logRestartHint": "File size, file count and folder changes apply after restarting the app.",
+    "logRestartRequired": "Restart the app to apply changes to the log file size, file count or folder.",
+    "logFallbackStatus": "Logs are using a fallback folder. See Settings for details.",
+    "logWriteErrorStatus": "A log write failed. See Settings for details.",
+    "logDisabledStatus": "File logging is unavailable. See Settings for details.",
+    "logFallback": "The selected folder is unavailable. Logs are using the default folder; the actual path is shown above.",
+    "logWriteError": "A log message could not be written or the log could not be rotated.",
+    "logDisabled": "The selected and default folders are unavailable. The app continues without file logging.",
+    "notifications": "Notifications",
+    "steamNotifications": "Steam",
+    "epicGamesNotifications": "Epic Games",
+    "gogNotifications": "GOG",
+    "unknownPlatform": "Unknown platform",
+    "mobilePlatform": "Mobile",
+    "unknownSource": "Unknown source",
+    "storeNotificationsDescription": "Receive notifications about {{store}} publications from enabled sources.",
+    "mobileGamesNotifications": "Mobile games",
+    "mobileGamesNotificationsHint": "Include new giveaways available only on Android or iOS. Store filters still apply.",
+    "dlcNotifications": "Downloadable content (DLC)",
+    "dlcNotificationsHint": "Include new giveaways of DLC that can be added to your game library. Store filters still apply.",
+    "hiddenAdultNotifications": "Hidden 18+ giveaways from Games for Farm",
+    "hiddenAdultNotificationsHint": "New giveaways only. Requires the Games for Farm source and Steam notifications.",
+    "notificationSound": "System notification sound",
+    "notificationSoundDescription": "Operating system settings can still affect notification behavior when sound is enabled here.",
+    "startAtLogin": "Start with the operating system",
+    "autostartTarget": "Autostart mode",
+    "autostartTargetGui": "Desktop application",
+    "autostartTargetCli": "Console monitoring",
+    "autostartTargetHint": "The selected component must be installed for autostart. Console mode opens a terminal window monitoring giveaways.",
+    "startAtLoginDescription": "Giveaway Scout will launch automatically after you sign in.",
+    "startAtLoginDevelopmentDescription": "Unavailable in development mode because it depends on the Vite server. Test startup in a portable or installed build.",
+    "keepRunningInTray": "Keep running in the tray after the window is closed",
+    "startInTray": "Start minimized to the tray",
+    "startInTrayDescription": "Hide the window in the tray when starting with the system. A normal launch from a shortcut opens the window. This does not change what happens when the window is closed.",
+    "keepRunningInTrayDescription": "The close button will hide the window. Use Quit in the tray menu to stop the app completely.",
+    "savedData": "Saved data",
+    "savedGiveawaysCount_one": "{{count}} previous giveaway",
+    "savedGiveawaysCount_other": "{{count}} previous giveaways",
+    "clearDataDescription": "Clearing removes previously saved giveaways and notification history. App settings remain unchanged. The next check creates a fresh baseline without notifications.",
+    "clearData": "Clear saved giveaways",
+    "clearDataConfirm": "Delete previously saved giveaways and notification history? App settings will remain unchanged.",
+    "clearingData": "Clearing…",
+    "clearDataSuccess": "Saved giveaways and notification history were deleted.",
+    "clearDataError": "Saved data could not be cleared.",
+    "clearDataBusy": "Wait for the current operation to finish, then retry clearing data.",
+    "cancel": "Cancel",
+    "save": "Save",
+    "saving": "Saving…",
+    "saveSettingsError": "Settings could not be saved.",
+    "restoreDefaultSettings": "Restore defaults",
+    "restoreDefaultSettingsError": "Could not load default settings. Try again.",
+    "settingsUnsaved": "You have unsaved changes",
+    "settingsUnchanged": "No changes",
+    "settingsClosePrompt": "Save changes before closing? Choose Save or an action below.",
+    "settingsContinueEditing": "Keep editing",
+    "settingsDiscard": "Discard changes",
+    "browserRequired": "Install {{engine}} to check this source.",
+    "browserOptional": "The regular feed is available. Install {{engine}} to check developer promotions.",
+    "loginUnavailable": "Autostart requires an installed application.",
+    "saveBusy": "Saving…"
+  },
+  "countries": [
+    [
+      "AF",
+      "Afghanistan"
+    ],
+    [
+      "AX",
+      "Åland Islands"
+    ],
+    [
+      "AL",
+      "Albania"
+    ],
+    [
+      "DZ",
+      "Algeria"
+    ],
+    [
+      "AS",
+      "American Samoa"
+    ],
+    [
+      "AD",
+      "Andorra"
+    ],
+    [
+      "AO",
+      "Angola"
+    ],
+    [
+      "AI",
+      "Anguilla"
+    ],
+    [
+      "AQ",
+      "Antarctica"
+    ],
+    [
+      "AG",
+      "Antigua & Barbuda"
+    ],
+    [
+      "AR",
+      "Argentina"
+    ],
+    [
+      "AM",
+      "Armenia"
+    ],
+    [
+      "AW",
+      "Aruba"
+    ],
+    [
+      "AU",
+      "Australia"
+    ],
+    [
+      "AT",
+      "Austria"
+    ],
+    [
+      "AZ",
+      "Azerbaijan"
+    ],
+    [
+      "BS",
+      "Bahamas"
+    ],
+    [
+      "BH",
+      "Bahrain"
+    ],
+    [
+      "BD",
+      "Bangladesh"
+    ],
+    [
+      "BB",
+      "Barbados"
+    ],
+    [
+      "BY",
+      "Belarus"
+    ],
+    [
+      "BE",
+      "Belgium"
+    ],
+    [
+      "BZ",
+      "Belize"
+    ],
+    [
+      "BJ",
+      "Benin"
+    ],
+    [
+      "BM",
+      "Bermuda"
+    ],
+    [
+      "BT",
+      "Bhutan"
+    ],
+    [
+      "BO",
+      "Bolivia"
+    ],
+    [
+      "BA",
+      "Bosnia & Herzegovina"
+    ],
+    [
+      "BW",
+      "Botswana"
+    ],
+    [
+      "BV",
+      "Bouvet Island"
+    ],
+    [
+      "BR",
+      "Brazil"
+    ],
+    [
+      "IO",
+      "British Indian Ocean Territory"
+    ],
+    [
+      "VG",
+      "British Virgin Islands"
+    ],
+    [
+      "BN",
+      "Brunei"
+    ],
+    [
+      "BG",
+      "Bulgaria"
+    ],
+    [
+      "BF",
+      "Burkina Faso"
+    ],
+    [
+      "BI",
+      "Burundi"
+    ],
+    [
+      "KH",
+      "Cambodia"
+    ],
+    [
+      "CM",
+      "Cameroon"
+    ],
+    [
+      "CA",
+      "Canada"
+    ],
+    [
+      "CV",
+      "Cape Verde"
+    ],
+    [
+      "BQ",
+      "Caribbean Netherlands"
+    ],
+    [
+      "KY",
+      "Cayman Islands"
+    ],
+    [
+      "CF",
+      "Central African Republic"
+    ],
+    [
+      "TD",
+      "Chad"
+    ],
+    [
+      "CL",
+      "Chile"
+    ],
+    [
+      "CN",
+      "China"
+    ],
+    [
+      "CX",
+      "Christmas Island"
+    ],
+    [
+      "CC",
+      "Cocos (Keeling) Islands"
+    ],
+    [
+      "CO",
+      "Colombia"
+    ],
+    [
+      "KM",
+      "Comoros"
+    ],
+    [
+      "CG",
+      "Congo - Brazzaville"
+    ],
+    [
+      "CD",
+      "Congo - Kinshasa"
+    ],
+    [
+      "CK",
+      "Cook Islands"
+    ],
+    [
+      "CR",
+      "Costa Rica"
+    ],
+    [
+      "CI",
+      "Côte d’Ivoire"
+    ],
+    [
+      "HR",
+      "Croatia"
+    ],
+    [
+      "CU",
+      "Cuba"
+    ],
+    [
+      "CW",
+      "Curaçao"
+    ],
+    [
+      "CY",
+      "Cyprus"
+    ],
+    [
+      "CZ",
+      "Czechia"
+    ],
+    [
+      "DK",
+      "Denmark"
+    ],
+    [
+      "DJ",
+      "Djibouti"
+    ],
+    [
+      "DM",
+      "Dominica"
+    ],
+    [
+      "DO",
+      "Dominican Republic"
+    ],
+    [
+      "EC",
+      "Ecuador"
+    ],
+    [
+      "EG",
+      "Egypt"
+    ],
+    [
+      "SV",
+      "El Salvador"
+    ],
+    [
+      "GQ",
+      "Equatorial Guinea"
+    ],
+    [
+      "ER",
+      "Eritrea"
+    ],
+    [
+      "EE",
+      "Estonia"
+    ],
+    [
+      "SZ",
+      "Eswatini"
+    ],
+    [
+      "ET",
+      "Ethiopia"
+    ],
+    [
+      "FK",
+      "Falkland Islands"
+    ],
+    [
+      "FO",
+      "Faroe Islands"
+    ],
+    [
+      "FJ",
+      "Fiji"
+    ],
+    [
+      "FI",
+      "Finland"
+    ],
+    [
+      "FR",
+      "France"
+    ],
+    [
+      "GF",
+      "French Guiana"
+    ],
+    [
+      "PF",
+      "French Polynesia"
+    ],
+    [
+      "TF",
+      "French Southern Territories"
+    ],
+    [
+      "GA",
+      "Gabon"
+    ],
+    [
+      "GM",
+      "Gambia"
+    ],
+    [
+      "GE",
+      "Georgia"
+    ],
+    [
+      "DE",
+      "Germany"
+    ],
+    [
+      "GH",
+      "Ghana"
+    ],
+    [
+      "GI",
+      "Gibraltar"
+    ],
+    [
+      "GR",
+      "Greece"
+    ],
+    [
+      "GL",
+      "Greenland"
+    ],
+    [
+      "GD",
+      "Grenada"
+    ],
+    [
+      "GP",
+      "Guadeloupe"
+    ],
+    [
+      "GU",
+      "Guam"
+    ],
+    [
+      "GT",
+      "Guatemala"
+    ],
+    [
+      "GG",
+      "Guernsey"
+    ],
+    [
+      "GN",
+      "Guinea"
+    ],
+    [
+      "GW",
+      "Guinea-Bissau"
+    ],
+    [
+      "GY",
+      "Guyana"
+    ],
+    [
+      "HT",
+      "Haiti"
+    ],
+    [
+      "HM",
+      "Heard & McDonald Islands"
+    ],
+    [
+      "HN",
+      "Honduras"
+    ],
+    [
+      "HK",
+      "Hong Kong SAR China"
+    ],
+    [
+      "HU",
+      "Hungary"
+    ],
+    [
+      "IS",
+      "Iceland"
+    ],
+    [
+      "IN",
+      "India"
+    ],
+    [
+      "ID",
+      "Indonesia"
+    ],
+    [
+      "IR",
+      "Iran"
+    ],
+    [
+      "IQ",
+      "Iraq"
+    ],
+    [
+      "IE",
+      "Ireland"
+    ],
+    [
+      "IM",
+      "Isle of Man"
+    ],
+    [
+      "IL",
+      "Israel"
+    ],
+    [
+      "IT",
+      "Italy"
+    ],
+    [
+      "JM",
+      "Jamaica"
+    ],
+    [
+      "JP",
+      "Japan"
+    ],
+    [
+      "JE",
+      "Jersey"
+    ],
+    [
+      "JO",
+      "Jordan"
+    ],
+    [
+      "KZ",
+      "Kazakhstan"
+    ],
+    [
+      "KE",
+      "Kenya"
+    ],
+    [
+      "KI",
+      "Kiribati"
+    ],
+    [
+      "KW",
+      "Kuwait"
+    ],
+    [
+      "KG",
+      "Kyrgyzstan"
+    ],
+    [
+      "LA",
+      "Laos"
+    ],
+    [
+      "LV",
+      "Latvia"
+    ],
+    [
+      "LB",
+      "Lebanon"
+    ],
+    [
+      "LS",
+      "Lesotho"
+    ],
+    [
+      "LR",
+      "Liberia"
+    ],
+    [
+      "LY",
+      "Libya"
+    ],
+    [
+      "LI",
+      "Liechtenstein"
+    ],
+    [
+      "LT",
+      "Lithuania"
+    ],
+    [
+      "LU",
+      "Luxembourg"
+    ],
+    [
+      "MO",
+      "Macao SAR China"
+    ],
+    [
+      "MG",
+      "Madagascar"
+    ],
+    [
+      "MW",
+      "Malawi"
+    ],
+    [
+      "MY",
+      "Malaysia"
+    ],
+    [
+      "MV",
+      "Maldives"
+    ],
+    [
+      "ML",
+      "Mali"
+    ],
+    [
+      "MT",
+      "Malta"
+    ],
+    [
+      "MH",
+      "Marshall Islands"
+    ],
+    [
+      "MQ",
+      "Martinique"
+    ],
+    [
+      "MR",
+      "Mauritania"
+    ],
+    [
+      "MU",
+      "Mauritius"
+    ],
+    [
+      "YT",
+      "Mayotte"
+    ],
+    [
+      "MX",
+      "Mexico"
+    ],
+    [
+      "FM",
+      "Micronesia"
+    ],
+    [
+      "MD",
+      "Moldova"
+    ],
+    [
+      "MC",
+      "Monaco"
+    ],
+    [
+      "MN",
+      "Mongolia"
+    ],
+    [
+      "ME",
+      "Montenegro"
+    ],
+    [
+      "MS",
+      "Montserrat"
+    ],
+    [
+      "MA",
+      "Morocco"
+    ],
+    [
+      "MZ",
+      "Mozambique"
+    ],
+    [
+      "MM",
+      "Myanmar (Burma)"
+    ],
+    [
+      "NA",
+      "Namibia"
+    ],
+    [
+      "NR",
+      "Nauru"
+    ],
+    [
+      "NP",
+      "Nepal"
+    ],
+    [
+      "NL",
+      "Netherlands"
+    ],
+    [
+      "NC",
+      "New Caledonia"
+    ],
+    [
+      "NZ",
+      "New Zealand"
+    ],
+    [
+      "NI",
+      "Nicaragua"
+    ],
+    [
+      "NE",
+      "Niger"
+    ],
+    [
+      "NG",
+      "Nigeria"
+    ],
+    [
+      "NU",
+      "Niue"
+    ],
+    [
+      "NF",
+      "Norfolk Island"
+    ],
+    [
+      "KP",
+      "North Korea"
+    ],
+    [
+      "MK",
+      "North Macedonia"
+    ],
+    [
+      "MP",
+      "Northern Mariana Islands"
+    ],
+    [
+      "NO",
+      "Norway"
+    ],
+    [
+      "OM",
+      "Oman"
+    ],
+    [
+      "PK",
+      "Pakistan"
+    ],
+    [
+      "PW",
+      "Palau"
+    ],
+    [
+      "PS",
+      "Palestinian Territories"
+    ],
+    [
+      "PA",
+      "Panama"
+    ],
+    [
+      "PG",
+      "Papua New Guinea"
+    ],
+    [
+      "PY",
+      "Paraguay"
+    ],
+    [
+      "PE",
+      "Peru"
+    ],
+    [
+      "PH",
+      "Philippines"
+    ],
+    [
+      "PN",
+      "Pitcairn Islands"
+    ],
+    [
+      "PL",
+      "Poland"
+    ],
+    [
+      "PT",
+      "Portugal"
+    ],
+    [
+      "PR",
+      "Puerto Rico"
+    ],
+    [
+      "QA",
+      "Qatar"
+    ],
+    [
+      "RE",
+      "Réunion"
+    ],
+    [
+      "RO",
+      "Romania"
+    ],
+    [
+      "RU",
+      "Russia"
+    ],
+    [
+      "RW",
+      "Rwanda"
+    ],
+    [
+      "WS",
+      "Samoa"
+    ],
+    [
+      "SM",
+      "San Marino"
+    ],
+    [
+      "ST",
+      "São Tomé & Príncipe"
+    ],
+    [
+      "SA",
+      "Saudi Arabia"
+    ],
+    [
+      "SN",
+      "Senegal"
+    ],
+    [
+      "RS",
+      "Serbia"
+    ],
+    [
+      "SC",
+      "Seychelles"
+    ],
+    [
+      "SL",
+      "Sierra Leone"
+    ],
+    [
+      "SG",
+      "Singapore"
+    ],
+    [
+      "SX",
+      "Sint Maarten"
+    ],
+    [
+      "SK",
+      "Slovakia"
+    ],
+    [
+      "SI",
+      "Slovenia"
+    ],
+    [
+      "SB",
+      "Solomon Islands"
+    ],
+    [
+      "SO",
+      "Somalia"
+    ],
+    [
+      "ZA",
+      "South Africa"
+    ],
+    [
+      "GS",
+      "South Georgia & South Sandwich Islands"
+    ],
+    [
+      "KR",
+      "South Korea"
+    ],
+    [
+      "SS",
+      "South Sudan"
+    ],
+    [
+      "ES",
+      "Spain"
+    ],
+    [
+      "LK",
+      "Sri Lanka"
+    ],
+    [
+      "BL",
+      "St. Barthélemy"
+    ],
+    [
+      "SH",
+      "St. Helena"
+    ],
+    [
+      "KN",
+      "St. Kitts & Nevis"
+    ],
+    [
+      "LC",
+      "St. Lucia"
+    ],
+    [
+      "MF",
+      "St. Martin"
+    ],
+    [
+      "PM",
+      "St. Pierre & Miquelon"
+    ],
+    [
+      "VC",
+      "St. Vincent & Grenadines"
+    ],
+    [
+      "SD",
+      "Sudan"
+    ],
+    [
+      "SR",
+      "Suriname"
+    ],
+    [
+      "SJ",
+      "Svalbard & Jan Mayen"
+    ],
+    [
+      "SE",
+      "Sweden"
+    ],
+    [
+      "CH",
+      "Switzerland"
+    ],
+    [
+      "SY",
+      "Syria"
+    ],
+    [
+      "TW",
+      "Taiwan"
+    ],
+    [
+      "TJ",
+      "Tajikistan"
+    ],
+    [
+      "TZ",
+      "Tanzania"
+    ],
+    [
+      "TH",
+      "Thailand"
+    ],
+    [
+      "TL",
+      "Timor-Leste"
+    ],
+    [
+      "TG",
+      "Togo"
+    ],
+    [
+      "TK",
+      "Tokelau"
+    ],
+    [
+      "TO",
+      "Tonga"
+    ],
+    [
+      "TT",
+      "Trinidad & Tobago"
+    ],
+    [
+      "TN",
+      "Tunisia"
+    ],
+    [
+      "TR",
+      "Türkiye"
+    ],
+    [
+      "TM",
+      "Turkmenistan"
+    ],
+    [
+      "TC",
+      "Turks & Caicos Islands"
+    ],
+    [
+      "TV",
+      "Tuvalu"
+    ],
+    [
+      "UM",
+      "U.S. Outlying Islands"
+    ],
+    [
+      "VI",
+      "U.S. Virgin Islands"
+    ],
+    [
+      "UG",
+      "Uganda"
+    ],
+    [
+      "UA",
+      "Ukraine"
+    ],
+    [
+      "AE",
+      "United Arab Emirates"
+    ],
+    [
+      "GB",
+      "United Kingdom"
+    ],
+    [
+      "US",
+      "United States"
+    ],
+    [
+      "UY",
+      "Uruguay"
+    ],
+    [
+      "UZ",
+      "Uzbekistan"
+    ],
+    [
+      "VU",
+      "Vanuatu"
+    ],
+    [
+      "VA",
+      "Vatican City"
+    ],
+    [
+      "VE",
+      "Venezuela"
+    ],
+    [
+      "VN",
+      "Vietnam"
+    ],
+    [
+      "WF",
+      "Wallis & Futuna"
+    ],
+    [
+      "EH",
+      "Western Sahara"
+    ],
+    [
+      "YE",
+      "Yemen"
+    ],
+    [
+      "ZM",
+      "Zambia"
+    ],
+    [
+      "ZW",
+      "Zimbabwe"
+    ]
+  ]
+}

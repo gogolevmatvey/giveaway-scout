@@ -197,8 +197,8 @@ sealed class Probe(Options options)
             bool ru = Language == "ru";
             string[] labels = ru ? ["Графическое приложение", "Консольное приложение"] : ["Graphical application", "Command-line application"];
             string[] descriptions = ru
-                ? ["Окно, уведомления и значок в трее. Использует WebView2.", "Работа через терминал. Добавляет папку программы в PATH."]
-                : ["Window, notifications and tray icon. Uses WebView2.", "Terminal commands. Adds the installation folder to PATH."];
+                ? ["Окно, уведомления и значок в трее.", "Работа через терминал. Добавляет папку программы в PATH."]
+                : ["Window, notifications and tray icon.", "Terminal commands. Adds the installation folder to PATH."];
             Check(items.Select(x => x.Text).SequenceEqual(labels), "Both component names are complete");
             var controls = VisibleControls();
             string instructions = Native.Text(Native.GetDlgItem(CurrentPage(), 1006));
@@ -463,8 +463,8 @@ sealed class Probe(Options options)
     public static object[] MeasureStockLayout() => MeasureStrings(new Native.LogFont
     { Height = -11, Weight = 400, CharSet = 1, FaceName = "MS Shell Dlg" }, 96, 292, 274, 27,
         ["Графическое приложение", "Консольное приложение", "Graphical application", "Command-line application",
-        "Окно, уведомления и значок в трее. Использует WebView2.", "Работа через терминал. Добавляет папку программы в PATH.",
-        "Window, notifications and tray icon. Uses WebView2.", "Terminal commands. Adds the installation folder to PATH."], 4);
+        "Окно, уведомления и значок в трее.", "Работа через терминал. Добавляет папку программы в PATH.",
+        "Window, notifications and tray icon.", "Terminal commands. Adds the installation folder to PATH."], 4);
     static object[] MeasureLayout(IntPtr tree, IntPtr description, string[] strings)
     {
         IntPtr font = Native.Send(tree, 0x31, IntPtr.Zero, IntPtr.Zero); // WM_GETFONT

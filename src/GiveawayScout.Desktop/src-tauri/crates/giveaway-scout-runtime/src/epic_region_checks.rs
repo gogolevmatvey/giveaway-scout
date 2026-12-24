@@ -9,7 +9,10 @@ use tokio::{
     task::JoinSet,
 };
 
-use crate::epic_regions::{EpicRegionLookup, Restrictions, canonical_epic_product_url};
+use crate::epic_regions::{
+    EpicRegionLookup, ResolvedLink, Restrictions, canonical_epic_product_url,
+    requires_link_resolution,
+};
 
 const MAX_CACHE_ENTRIES: usize = 512;
 const MAX_BATCH_URLS: usize = 64;
@@ -84,9 +87,10 @@ impl<T: Clone> Cache<T> {
 
 pub(crate) struct EpicRegionChecks {
     lookup: Option<Arc<dyn EpicRegionLookup>>,
-    links: Cache<String>,
+    links: Cache<ResolvedLink>,
     restrictions: Cache<Restrictions>,
     permits: Semaphore,
+    region_batch: tokio::sync::Mutex<()>,
 }
 
 impl EpicRegionChecks {
@@ -96,6 +100,7 @@ impl EpicRegionChecks {
             links: Cache::new(),
             restrictions: Cache::new(),
             permits: Semaphore::new(2),
+            region_batch: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -109,7 +114,18 @@ impl EpicRegionChecks {
     }
 
     pub(crate) fn product_url(&self, original: &str) -> Option<String> {
-        canonical_epic_product_url(original).or_else(|| self.links.get(original))
+        canonical_epic_product_url(original).or_else(|| match self.links.get(original)? {
+            ResolvedLink::Product(url) => Some(url),
+            ResolvedLink::External => None,
+        })
+    }
+
+    pub(crate) fn unresolved(&self, original: &str) -> bool {
+        self.enabled() && requires_link_resolution(original) && self.links.get(original).is_none()
+    }
+
+    pub(crate) fn external(&self, original: &str) -> bool {
+        matches!(self.links.get(original), Some(ResolvedLink::External))
     }
 
     pub(crate) fn blocked(&self, original: &str, country: Option<&str>) -> bool {
@@ -120,49 +136,152 @@ impl EpicRegionChecks {
         })
     }
 
-    /// Fetch evidence before applying a check. Dropping this batch on timeout
-    /// or cancellation aborts its tasks and leaves unfinished entries retryable.
-    pub(crate) async fn prepare(self: &Arc<Self>, urls: Vec<String>, timeout_seconds: u32) {
-        if !self.enabled() {
-            return;
-        }
+    /// Resolve source links without starting a regional catalog check.
+    pub(crate) async fn prepare_links(self: &Arc<Self>, urls: &[String]) {
+        self.resolve_links(urls, CHECK_BUDGET).await;
+    }
+
+    /// Dropping this batch on timeout or cancellation aborts its tasks and
+    /// leaves unfinished entries retryable.
+    async fn resolve_links(self: &Arc<Self>, urls: &[String], budget: Duration) {
+        let Some(lookup) = &self.lookup else { return };
         let mut seen = HashSet::new();
         let mut tasks = JoinSet::new();
         for original in urls
-            .into_iter()
-            .filter(|url| seen.insert(url.clone()))
+            .iter()
+            .filter(|url| requires_link_resolution(url) && seen.insert(url.as_str()))
             .take(MAX_BATCH_URLS)
         {
             let checks = self.clone();
-            tasks.spawn(async move { checks.prepare_one(&original).await });
+            let lookup = lookup.clone();
+            let cell = self.links.cell(original);
+            let original = original.clone();
+            tasks.spawn(async move {
+                cell.get_or_init(|| async {
+                    let _permit = checks.permits.acquire().await.ok()?;
+                    ResolvedLink::from_url(&lookup.resolve(&original).await?)
+                })
+                .await;
+            });
         }
-        let budget = CHECK_BUDGET.min(Duration::from_secs(u64::from(timeout_seconds)));
         let _ = tokio::time::timeout(budget, async { while tasks.join_next().await.is_some() {} })
             .await;
     }
 
-    async fn prepare_one(&self, original: &str) {
+    pub(crate) async fn prepare(self: &Arc<Self>, urls: Vec<String>, timeout_seconds: u32) {
         let Some(lookup) = &self.lookup else { return };
-        let product_url = if let Some(product) = canonical_epic_product_url(original) {
-            Some(product)
-        } else {
-            self.links
-                .cell(original)
-                .get_or_init(|| async {
-                    let _permit = self.permits.acquire().await.ok()?;
-                    canonical_epic_product_url(&lookup.resolve(original).await?)
-                })
-                .await
-                .clone()
-        };
-        if let Some(product_url) = product_url {
-            self.restrictions
-                .cell(&product_url)
-                .get_or_init(|| async {
-                    let _permit = self.permits.acquire().await.ok()?;
-                    lookup.restrictions(&product_url).await
-                })
-                .await;
+        let budget = CHECK_BUDGET.min(Duration::from_secs(u64::from(timeout_seconds)));
+        self.resolve_links(&urls, budget).await;
+
+        // Only one browser per batch of distinct known product pages. Cache
+        // sharing also deduplicates parallel GamerPower and Givee Club checks.
+        let mut products = HashSet::new();
+        for product in urls.iter().filter_map(|url| self.product_url(url)) {
+            products.insert(product);
+            if products.len() == MAX_BATCH_URLS {
+                break;
+            }
         }
+        if products.is_empty() {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(62), async {
+            let _guard = self.region_batch.lock().await;
+            let pending: Vec<_> = products
+                .into_iter()
+                .filter_map(|url| {
+                    let cell = self.restrictions.cell(&url);
+                    cell.get().is_none().then_some((url, cell))
+                })
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            let keys: Vec<_> = pending.iter().map(|(url, _)| url.clone()).collect();
+            let Some(mut found) = lookup.product_regions(&keys).await else {
+                return;
+            };
+            for (url, cell) in pending {
+                let _ = cell.set(found.remove(&url));
+            }
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::epic_regions::RegionFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const GIVEE: &str = "https://givee.club/event/1551";
+    const GAMER_POWER: &str = "https://www.gamerpower.com/open/demonic-mahjong-epic-games-giveaway";
+    const PRODUCT: &str = "https://store.epicgames.com/p/demonic-mahjong-b2778d";
+    const EXTERNAL: &str = "https://givee.club/ru/event/2000";
+    const FAILED: &str = "https://givee.club/event/2001";
+    const AMBIGUOUS: &str = "https://www.gamerpower.com/open/ambiguous-giveaway";
+
+    #[derive(Default)]
+    struct Lookup(AtomicUsize);
+
+    impl EpicRegionLookup for Lookup {
+        fn resolve<'a>(&'a self, original: &'a str) -> RegionFuture<'a, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                match original {
+                    GIVEE | GAMER_POWER => Some(format!("{PRODUCT}?tracking=1")),
+                    EXTERNAL => Some("https://publisher.example/claim".into()),
+                    AMBIGUOUS => Some("https://store.epicgames.com/free-games".into()),
+                    FAILED => None,
+                    _ => panic!("unexpected lookup for {original}"),
+                }
+            })
+        }
+
+        fn product_regions<'a>(
+            &'a self,
+            _: &'a [String],
+        ) -> RegionFuture<'a, HashMap<String, Restrictions>> {
+            panic!("resolving links should not open the catalog")
+        }
+    }
+
+    #[tokio::test]
+    async fn link_only_checks_distinguish_unknown_from_external_and_share_the_cache() {
+        let lookup = Arc::new(Lookup::default());
+        let checks = Arc::new(EpicRegionChecks::new(Some(lookup.clone())));
+        assert!(!EpicRegionChecks::new(None).unresolved(GIVEE));
+        assert!(!checks.unresolved(PRODUCT));
+        assert!(!checks.unresolved("https://publisher.example/claim"));
+        assert!(checks.unresolved(GIVEE));
+        assert!(checks.unresolved(GAMER_POWER));
+        let urls = [
+            GIVEE,
+            GAMER_POWER,
+            GIVEE,
+            EXTERNAL,
+            FAILED,
+            AMBIGUOUS,
+            PRODUCT,
+        ]
+        .map(str::to_owned);
+        checks.prepare_links(&urls).await;
+        checks.prepare_links(&urls).await;
+        assert_eq!(lookup.0.load(Ordering::SeqCst), 5);
+        for original in [GIVEE, GAMER_POWER, PRODUCT] {
+            assert!(!checks.unresolved(original));
+            assert_eq!(checks.product_url(original).as_deref(), Some(PRODUCT));
+        }
+        assert!(!checks.unresolved(EXTERNAL));
+        assert!(checks.product_url(EXTERNAL).is_none());
+        for original in [FAILED, AMBIGUOUS] {
+            assert!(checks.unresolved(original));
+            assert!(checks.product_url(original).is_none());
+        }
+        checks.clear();
+        assert!(checks.unresolved(GIVEE));
+        checks.prepare_links(&[GIVEE.to_owned()]).await;
+        assert_eq!(lookup.0.load(Ordering::SeqCst), 6);
     }
 }

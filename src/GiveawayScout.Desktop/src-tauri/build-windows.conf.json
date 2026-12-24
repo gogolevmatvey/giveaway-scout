@@ -6,6 +6,9 @@
     "windows": {
       "nsis": {
         "template": "installer/components.nsi"
+      },
+      "webviewInstallMode": {
+        "type": "skip"
       }
     }
   }

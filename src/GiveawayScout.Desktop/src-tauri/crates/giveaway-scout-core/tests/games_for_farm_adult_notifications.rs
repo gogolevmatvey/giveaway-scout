@@ -16,6 +16,7 @@ fn hidden_card(app_id: u32, kind: GiveawayKind) -> GiveawayItem {
         kind,
         store: GameStore::Steam,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     }
 }
@@ -29,6 +30,7 @@ fn normal_card() -> GiveawayItem {
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     }
 }

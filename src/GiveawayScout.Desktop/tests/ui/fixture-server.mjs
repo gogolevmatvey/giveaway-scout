@@ -10,9 +10,9 @@ const params = new URLSearchParams(location.search);
 const platform = params.get('platform')??'windows';
 const settings = {checkIntervalMinutes:60,sourceCheckIntervals:{freeSteamKeys:60,giveeClub:60,gamesForFarm:60,zeros:60,gamerPower:60,epicGamesStore:60,steamDb:60,fanatical:60},sourceDisplayOrder:[],httpTimeoutSeconds:30,httpRetryCount:2,
 giveeClubEnabled:true,gamesForFarmEnabled:true,zerosEnabled:false,freeSteamKeysEnabled:true,steamNotificationsEnabled:true,
-gamesForFarmAdultNotificationsEnabled:false,gamerPowerEnabled:false,epicGamesStoreEnabled:false,epicGamesCountry:null,steamDbEnabled:false,fanaticalEnabled:platform==='windows',
+gamesForFarmAdultNotificationsEnabled:false,gamerPowerEnabled:false,epicGamesStoreEnabled:false,epicGamesCountry:null,steamCountry:null,steamDbEnabled:false,fanaticalEnabled:platform==='windows',
 epicGamesNotificationsEnabled:true, gogNotificationsEnabled: true,notificationSoundEnabled:true,startAtLogin:false,autostartTarget:'gui',
-mobileGamesNotificationsEnabled:false,dateFormat:'mdy',timeFormat:'h12',
+mobileGamesNotificationsEnabled:false,dlcNotificationsEnabled:false,dateFormat:'mdy',timeFormat:'h12',
 startInTray:false,keepRunningInTray:false,automaticUpdateChecks:true,languageCode:'en',initialSyncMode:'silent',
 logLevels:{error:true,warn:true,info:true,debug:true},logMaxFileSizeMb:5,logFileCount:3,logDirectory:null};
 const epicRegion = params.get('epicRegion');
@@ -21,16 +21,17 @@ const defaultSettings = {...structuredClone(settings),gamesForFarmAdultNotificat
 if(params.has('customSettings')) Object.assign(settings,{
   sourceCheckIntervals:{...settings.sourceCheckIntervals,freeSteamKeys:15,giveeClub:45},
   sourceDisplayOrder:['freeSteamKeys','gamerPower','giveeClub','gamesForFarm','epicGamesStore','zeros','steamDb'],
-  httpTimeoutSeconds:60,httpRetryCount:4,zerosEnabled:true,fanaticalEnabled:false,epicGamesCountry:'DE',
+  httpTimeoutSeconds:60,httpRetryCount:4,zerosEnabled:true,fanaticalEnabled:false,epicGamesCountry:'DE',steamCountry:'RU',
   startAtLogin:true,startInTray:true,automaticUpdateChecks:false,initialSyncMode:'notifyCurrent',
-  mobileGamesNotificationsEnabled:true,dateFormat:'ymd',timeFormat:'h24',
+  mobileGamesNotificationsEnabled:true,dlcNotificationsEnabled:true,dateFormat:'ymd',timeFormat:'h24',
   logLevels:{error:true,warn:false,info:true,debug:false},
   logMaxFileSizeMb:7,logFileCount:1,logDirectory:'C:/Fixture custom logs',
 });
+if(params.has('removedCli')) settings.autostartTarget='cli';
 const firstLaunch = params.get('firstLaunch');
 if(firstLaunch==='startup') Object.assign(settings,{
   ...structuredClone(defaultSettings),languageCode:params.get('language')==='ru'?'ru':'en',
-  epicGamesCountry:epicRegion,epicGamesStoreEnabled:epicRegion!==null,
+  steamCountry:epicRegion,epicGamesCountry:epicRegion,epicGamesStoreEnabled:epicRegion!==null,
 });
 if(firstLaunch==='legacy') Object.assign(settings,{
   initialSyncMode:null,startAtLogin:true,autostartTarget:'cli',startInTray:true,keepRunningInTray:true,epicGamesCountry:'DE',
@@ -49,8 +50,13 @@ if (new URLSearchParams(location.search).has('merged')) history.push(
  {id:'merged-2',source:'gamesForFarm',originSource:'gamesForFarm',detectedSources:['gamesForFarm'],store:'unknown',kind:'raffle',title:'Different ONE',url:'https://gamesforfarm.com/giveaway/456',receivedAtUtc:'2026-11-07T07:00:00Z',readAtUtc:'2026-11-07T08:00:00Z'});
 if (params.has('legacySource')) history.push(
  {id:'legacy-source',source:'retiredFeed',store:'steam',kind:'giveaway',title:'Legacy giveaway',url:'https://example.com/giveaway',receivedAtUtc:'2026-11-07T08:00:00Z',readAtUtc:null});
+if (params.has('steamPackage')) history.push({
+  id:'steam-package',source:'gamerPower',store:'steam',kind:'giveaway',isDlc:false,title:'Train Simulator Classic',
+  claimPageTitle:'The Holiday Express',url:'https://store.steampowered.com/app/222621/',
+  receivedAtUtc:'2026-12-17T18:00:00Z',expiresAtUtc:'2027-01-04T18:00:00Z',readAtUtc:null,
+});
 if (params.has('gamerPower')) history.push(
- {id:'gamerpower-1',source:'gamerPower',store:'steam',kind:'giveaway',title:'GamerPower fixture game',url:'https://www.gamerpower.com/open/gamerpower-fixture-game',receivedAtUtc:'2026-11-07T08:00:00Z',readAtUtc:null});
+ {id:'gamerpower-1',source:'gamerPower',isDlc:params.has('dlc'),store:'steam',kind:'giveaway',title:'GamerPower fixture game',url:'https://www.gamerpower.com/open/gamerpower-fixture-game',receivedAtUtc:'2026-11-07T08:00:00Z',readAtUtc:null});
 if (params.has('mobile')) {
   const receivedAtUtc = new Date(2026,0,9,18,5).toISOString();
   monitor.lastSuccessfulCheckUtc = receivedAtUtc;
@@ -76,7 +82,8 @@ window.__uiTest = {calls:[],unexpected:[],monitor,logging,history,settings,updat
 window.__TAURI_INTERNALS__ = {transformCallback:callback=>{callbacks.set(++callbackId,callback);return callbackId;},unregisterCallback:id=>callbacks.delete(id),invoke:async(command,args)=>{
   window.__uiTest.calls.push({command,args});
   switch(command) {
-    case 'get_app_state': return {appName:'Giveaway Scout',version:'1.0.0',platform,architecture:'x86_64',isDevelopment:new URLSearchParams(location.search).has('dev')};
+    case 'get_app_state': return {appName:'Giveaway Scout',version:'1.0.0',platform,architecture:'x86_64',isDevelopment:params.has('dev'),
+      cliAutostartAvailable:platform==='windows'&&!params.has('guiOnly')&&!params.has('removedCli')};
     case 'get_update_state': return updateSnapshot();
     case 'check_for_updates':
       if(window.__uiTest.nextUpdateCandidate) Object.assign(update,{phase:'available',candidate:window.__uiTest.nextUpdateCandidate});
@@ -125,7 +132,8 @@ window.__TAURI_INTERNALS__ = {transformCallback:callback=>{callbacks.set(++callb
         throw new Error('Fixture defaults request failed');
       }
       const country = settings.epicGamesCountry ?? epicRegion;
-      return {...structuredClone(defaultSettings),epicGamesCountry:country,epicGamesStoreEnabled:country!==null};
+      return {...structuredClone(defaultSettings),steamCountry:settings.steamCountry??epicRegion,
+        epicGamesCountry:country,epicGamesStoreEnabled:country!==null};
     }
     case 'update_settings':
       if(args.settings.epicGamesStoreEnabled&&!args.settings.epicGamesCountry) throw new Error('Fixture requires an Epic country');

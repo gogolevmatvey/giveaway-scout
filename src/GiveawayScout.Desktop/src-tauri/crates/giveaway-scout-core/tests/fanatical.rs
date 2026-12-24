@@ -39,6 +39,7 @@ fn discover(db: &mut Database, url: &str) -> Vec<GiveawayItem> {
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     };
     db.process_discovered_items(&[item], &[source])
@@ -112,7 +113,7 @@ fn one_delivery_across_independent_checks_in_either_order_without_steamdb() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn direct_fanatical_can_lead_or_confirm_the_two_aggregators() {
     for direct_first in [true, false] {

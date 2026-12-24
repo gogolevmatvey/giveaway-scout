@@ -243,19 +243,24 @@ pub struct GiveawayItem {
     pub store: GameStore,
     #[serde(default)]
     pub mobile_platforms: MobilePlatforms,
+    #[serde(default)]
+    pub is_dlc: bool,
     pub details: Option<String>,
 }
 
 impl GiveawayItem {
     pub fn tracking_key(&self) -> String {
-        if self.mobile_platforms.is_mobile() {
-            return format!(
-                "{}:mobile:{}",
-                self.source.tracking_prefix(),
-                self.source_id
-            );
-        }
-        format!("{}:{}", self.source.tracking_prefix(), self.source_id)
+        let content = if self.is_dlc { "dlc:" } else { "" };
+        let device = if self.mobile_platforms.is_mobile() {
+            "mobile:"
+        } else {
+            ""
+        };
+        format!(
+            "{}:{content}{device}{}",
+            self.source.tracking_prefix(),
+            self.source_id
+        )
     }
 
     pub fn is_hidden_games_for_farm_adult(&self) -> bool {
@@ -319,6 +324,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub epic_games_country: Option<String>,
     #[serde(default)]
+    pub steam_country: Option<String>,
+    #[serde(default)]
     pub steam_db_enabled: bool,
     #[serde(default = "default_fanatical_enabled")]
     pub fanatical_enabled: bool,
@@ -330,6 +337,8 @@ pub struct AppSettings {
     pub gog_notifications_enabled: bool,
     #[serde(default)]
     pub mobile_games_notifications_enabled: bool,
+    #[serde(default)]
+    pub dlc_notifications_enabled: bool,
     pub notification_sound_enabled: bool,
     /// Applies only to background application update checks in the GUI.
     #[serde(default = "enabled_by_default")]
@@ -407,7 +416,7 @@ fn enabled_by_default() -> bool {
 }
 
 fn default_fanatical_enabled() -> bool {
-    cfg!(windows)
+    cfg!(any(windows, target_os = "linux"))
 }
 
 fn default_log_max_file_size_mb() -> u32 {
@@ -449,9 +458,11 @@ impl AppSettings {
                 self.epic_games_store_enabled && self.epic_games_country.is_some()
             }
             GiveawaySource::SteamDb => self.steam_db_enabled,
-            // A profile may have been created on Windows. Keep its saved
-            // preference, but never schedule a WebView2 source elsewhere.
-            GiveawaySource::Fanatical => cfg!(windows) && self.fanatical_enabled,
+            // Runtime availability is independent of the preference. A missing
+            // reader must not mark the source successfully synchronized.
+            GiveawaySource::Fanatical => {
+                cfg!(any(windows, target_os = "linux")) && self.fanatical_enabled
+            }
         }
     }
 
@@ -481,12 +492,14 @@ impl Default for AppSettings {
             gamer_power_enabled: true,
             epic_games_store_enabled: false,
             epic_games_country: None,
+            steam_country: None,
             steam_db_enabled: true,
             fanatical_enabled: default_fanatical_enabled(),
             steam_notifications_enabled: true,
             epic_games_notifications_enabled: true,
             gog_notifications_enabled: true,
             mobile_games_notifications_enabled: false,
+            dlc_notifications_enabled: false,
             notification_sound_enabled: true,
             automatic_update_checks: true,
             start_at_login: false,
@@ -506,6 +519,10 @@ impl Default for AppSettings {
 }
 
 pub fn valid_epic_games_country(country: &str) -> bool {
+    valid_store_country(country)
+}
+
+pub fn valid_store_country(country: &str) -> bool {
     // ISO 3166-1 alpha-2. Region is a separate preference from the UI language.
     const COUNTRIES: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ \
         BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ \
@@ -564,6 +581,8 @@ pub struct NotificationRecord {
     pub store: GameStore,
     #[serde(default)]
     pub mobile_platforms: MobilePlatforms,
+    #[serde(default)]
+    pub is_dlc: bool,
     pub id: String,
     pub tracking_key: Option<String>,
     pub source: String,
@@ -577,6 +596,9 @@ pub struct NotificationRecord {
     pub last_delivery_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_utc: Option<String>,
+    /// Name of the DLC page on which a confirmed base game is claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_page_title: Option<String>,
 }
 
 impl NotificationRecord {
@@ -585,9 +607,14 @@ impl NotificationRecord {
             MobilePlatforms::Mobile if russian => Some("Мобильные устройства"),
             platforms => platforms.display_name(),
         };
-        match (self.store.display_name(), devices) {
+        let platform = match (self.store.display_name(), devices) {
             (Some(store), Some(devices)) => Some(format!("{store} · {devices}")),
             (store, devices) => store.or(devices).map(str::to_owned),
+        };
+        if self.is_dlc {
+            Some(platform.map_or_else(|| "DLC".into(), |label| format!("{label} · DLC")))
+        } else {
+            platform
         }
     }
 

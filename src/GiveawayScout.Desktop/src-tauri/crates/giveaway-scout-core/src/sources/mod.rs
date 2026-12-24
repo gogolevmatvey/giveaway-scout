@@ -1,3 +1,4 @@
+mod dlc;
 mod epic_games_store;
 mod fanatical;
 mod free_steam_keys;
@@ -12,13 +13,19 @@ pub use epic_games_store::{
     EPIC_GAMES_STORE_FEED_ENDPOINT, epic_games_store_feed_url, parse_epic_games_store,
 };
 pub use fanatical::fanatical_giveaway;
-pub use free_steam_keys::{FREE_STEAM_KEYS_FEED_URL, parse_free_steam_keys};
+pub use free_steam_keys::{
+    FREE_STEAM_KEYS_DLC_FEED_URL, FREE_STEAM_KEYS_FEED_URL, parse_free_steam_keys,
+    parse_free_steam_keys_dlc,
+};
 pub(crate) use gamer_power::mobile_title;
-pub use gamer_power::{GAMER_POWER_FEED_URL, parse_gamer_power};
+pub use gamer_power::{
+    GAMER_POWER_DLC_FEED_URL, GAMER_POWER_FEED_URL, parse_gamer_power, parse_gamer_power_dlc,
+};
 pub use games_for_farm::{
     GAMES_FOR_FARM_FEED_URL, parse_games_for_farm, parse_games_for_farm_store,
 };
 pub use givee_club::{GIVEE_CLUB_FEED_URL, parse_givee_club};
+pub(crate) use steam_db::parse_steam_db_offer;
 pub use steam_db::{
     STEAM_DB_FEED_URL, STEAM_DB_STORE_REGION_URL, SteamDbCandidate, parse_steam_db_feed,
     parse_steam_db_store_page, parse_steam_db_store_region,

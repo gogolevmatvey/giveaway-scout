@@ -6,7 +6,178 @@ use tokio::sync::Semaphore;
 use super::*;
 use crate::epic_regions::{EpicRegionLookup, Restrictions};
 
+mod epic_repairs;
 mod games_for_farm;
+
+#[tokio::test]
+#[ignore = "Live Steam PICS and regional store check during the December 2026 promotions"]
+async fn live_steam_packages_from_dlc() {
+    struct Listings(HttpPageFetcher);
+    impl SourceFetcher for Listings {
+        fn steam_pages(&self) -> Option<&HttpPageFetcher> {
+            Some(&self.0)
+        }
+        fn check(&self, source: GiveawaySource, _: Option<String>) -> SourceFuture<'_> {
+            Box::pin(async move {
+                SourceCheckResult {
+                    checked_sources: vec![source],
+                    ..Default::default()
+                }
+            })
+        }
+        fn dlc_feed(&self, source: GiveawaySource) -> Option<SourceFuture<'_>> {
+            Some(Box::pin(async move {
+                let items = ["222621", "4680240", "844890"]
+                    .into_iter()
+                    .map(|app| GiveawayItem {
+                        url: format!("https://store.steampowered.com/app/{app}/"),
+                        is_dlc: true,
+                        ..item(source, app)
+                    })
+                    .collect();
+                SourceCheckResult {
+                    checked_sources: vec![source],
+                    items,
+                    failures: vec![],
+                }
+            }))
+        }
+    }
+    let database = Database::open_in_memory().unwrap();
+    database
+        .update_settings(&AppSettings {
+            initial_sync_mode: Some(InitialSyncMode::NotifyCurrent),
+            steam_country: Some("RU".into()),
+            steam_db_enabled: false,
+            givee_club_enabled: false,
+            games_for_farm_enabled: false,
+            zeros_enabled: false,
+            fanatical_enabled: false,
+            gamer_power_enabled: true,
+            free_steam_keys_enabled: true,
+            dlc_notifications_enabled: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let db = Arc::new(Mutex::new(database));
+    let fetcher = Arc::new(Listings(HttpPageFetcher::with_policy(15, 0).unwrap()));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let copy = hits.clone();
+    let rt = Runtime::new(
+        db.clone(),
+        dependencies(
+            fetcher,
+            Arc::new(move |_, _| {
+                copy.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }),
+            Arc::new(|_| {}),
+        ),
+    )
+    .unwrap();
+    let report = rt.clone().run(RunMode::Once).await.unwrap();
+    for c in report.completions {
+        assert!(c.outcome.unwrap().failures.is_empty())
+    }
+    let db = db.lock().unwrap();
+    let records = db.notifications().unwrap();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].title, "Train Simulator Classic");
+    assert_eq!(
+        records[0].claim_page_title.as_deref(),
+        Some("The Holiday Express")
+    );
+    assert_eq!(records[0].url, "https://store.steampowered.com/app/222621/");
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    assert_eq!(records[0].detected_sources.len(), 2);
+    assert!(db.next_steam_check().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn steam_retry_delivers_one_game_and_reports_it_without_a_second_feed_check() {
+    use giveaway_scout_core::{
+        SteamCandidate,
+        steam_offers::{PicsPackage, SteamOffer},
+    };
+    let db = Database::open_in_memory().unwrap();
+    db.update_settings(&AppSettings {
+        initial_sync_mode: Some(InitialSyncMode::NotifyCurrent),
+        steam_country: Some("RU".into()),
+        dlc_notifications_enabled: false,
+        gamer_power_enabled: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let source = GiveawaySource::GamerPower;
+    let mut entry = SteamCandidate {
+        item: GiveawayItem {
+            url: "https://store.steampowered.com/app/20/".into(),
+            is_dlc: true,
+            ..item(source, "20")
+        },
+        offer: Some(SteamOffer {
+            app_id: 20,
+            package_id: 30,
+            parent_id: 10,
+            dlc_title: "Expansion".into(),
+            parent_title: Some("Base game".into()),
+            deadline: now + 3600,
+        }),
+        package: None,
+        game: None,
+        start: None,
+    };
+    assert!(
+        db.apply_steam_offers(source, "RU", &[entry.clone()], true)
+            .unwrap()
+            .is_empty()
+    );
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let rt = Runtime::new(
+        Arc::new(Mutex::new(db)),
+        dependencies(
+            Arc::new(StaticFetcher(vec![])),
+            Arc::new(move |record, _| {
+                assert_eq!(record.title, "Base game");
+                assert_eq!(record.claim_page_title.as_deref(), Some("Expansion"));
+                counter.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }),
+            Arc::new(|_| {}),
+        ),
+    )
+    .unwrap();
+    entry.start = Some(now - 60);
+    entry.game = Some(true);
+    entry.package = Some(PicsPackage {
+        id: 30,
+        change_number: 1,
+        start: now - 60,
+        expiry: now + 3600,
+        promotion: true,
+        appids: vec![10, 20],
+    });
+    let retry = || {
+        rt.apply_steam_retry(
+            source,
+            steam_checks::SteamBatch {
+                country: "RU".into(),
+                candidates: vec![entry.clone()],
+            },
+            &DeliveryWait::new(),
+        )
+        .unwrap()
+    };
+    let report = retry().unwrap();
+    assert_eq!(report.delivery.delivered, 1);
+    let outcome = report.outcome.unwrap();
+    assert!(!outcome.check_performed);
+    assert_eq!(outcome.new_items.len(), 1);
+    assert!(retry().is_none());
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+}
 
 #[test]
 fn source_failure_diagnostics_escape_controls_in_log_messages() {
@@ -64,6 +235,7 @@ fn item(source: GiveawaySource, id: &str) -> GiveawayItem {
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     }
 }
@@ -98,8 +270,67 @@ fn dependencies(
         fail_on_delivery_error: false,
         epic_region_lookup: None,
         fanatical_lookup: Some(|_| Box::pin(async { None })),
-        fanatical_source: || Box::pin(async { Ok(Vec::new()) }),
+        fanatical_source: Some(|| Box::pin(async { Ok(Vec::new()) })),
     }
+}
+
+#[tokio::test]
+async fn supplemental_feeds_follow_enabled_sources_region_and_dlc_switch() {
+    #[derive(Default)]
+    struct Probe {
+        dlc: Mutex<Vec<GiveawaySource>>,
+        regions: Mutex<Vec<String>>,
+    }
+    fn empty(source: GiveawaySource) -> SourceFuture<'static> {
+        Box::pin(async move {
+            SourceCheckResult {
+                checked_sources: vec![source],
+                ..Default::default()
+            }
+        })
+    }
+    impl SourceFetcher for Probe {
+        fn check(&self, source: GiveawaySource, _: Option<String>) -> SourceFuture<'_> {
+            empty(source)
+        }
+        fn dlc_feed(&self, source: GiveawaySource) -> Option<SourceFuture<'_>> {
+            self.dlc.lock().unwrap().push(source);
+            Some(empty(source))
+        }
+        fn epic_catalog(&self, country: String) -> Option<SourceFuture<'_>> {
+            self.regions.lock().unwrap().push(country);
+            Some(empty(GiveawaySource::EpicGamesStore))
+        }
+    }
+    let db = database(Some(InitialSyncMode::Silent));
+    let probe = Arc::new(Probe::default());
+    for (enabled, steam, country) in [
+        (false, false, "RU"),
+        (true, false, "RU"),
+        (true, true, "RO"),
+        (false, true, "RO"),
+    ] {
+        {
+            let db = db.lock().unwrap();
+            let mut settings = db.settings().unwrap();
+            settings.gamer_power_enabled = true;
+            settings.free_steam_keys_enabled = false;
+            settings.dlc_notifications_enabled = enabled;
+            settings.steam_country = Some("RU".into());
+            settings.steam_notifications_enabled = steam;
+            settings.epic_games_country = Some(country.into());
+            settings.epic_games_store_enabled = country == "RU";
+            db.update_settings(&settings).unwrap();
+        }
+        let runtime = Runtime::new(
+            db.clone(),
+            dependencies(probe.clone(), Arc::new(|_, _| Ok(())), Arc::new(|_| {})),
+        )
+        .unwrap();
+        runtime.run(RunMode::Once).await.unwrap();
+    }
+    assert_eq!(*probe.regions.lock().unwrap(), ["RU", "RU"]);
+    assert_eq!(*probe.dlc.lock().unwrap(), [GiveawaySource::GamerPower; 3]);
 }
 
 #[tokio::test]
@@ -343,6 +574,230 @@ impl SourceFetcher for DelayedFetcher {
 }
 
 #[tokio::test]
+async fn one_shot_waits_for_the_running_destination_and_never_falls_back_to_the_feed() {
+    use GiveawaySource::{FreeSteamKeys, GiveeClub};
+    for confirmed in [false, true] {
+        let db = database(None);
+        {
+            let db = db.lock().unwrap();
+            let mut settings = db.settings().unwrap();
+            settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+            settings.free_steam_keys_enabled = true;
+            db.update_settings(&settings).unwrap();
+        }
+        let mut items = vec![item(FreeSteamKeys, "42")];
+        if confirmed {
+            items.push(item(GiveeClub, "42"));
+        }
+        let release = Arc::new(Notify::new());
+        let (checked, mut completed) = mpsc::unbounded_channel();
+        let runtime = Runtime::new(
+            db.clone(),
+            dependencies(
+                Arc::new(DelayedFetcher {
+                    fetcher: StaticFetcher(items),
+                    delayed_source: GiveeClub,
+                    release: release.clone(),
+                }),
+                Arc::new(|_, _| Ok(())),
+                Arc::new(move |event| {
+                    if let RuntimeEvent::SourceCompleted(result) = event {
+                        checked.send(result).unwrap();
+                    }
+                }),
+            ),
+        )
+        .unwrap();
+        let monitor = tokio::spawn(runtime.run(RunMode::Once));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let feed = completed.recv().await.unwrap();
+            assert_eq!(feed.source, FreeSteamKeys);
+            assert_eq!(feed.outcome.unwrap().confirmation_checks, [GiveeClub]);
+            assert_eq!(feed.delivery.delivered, 0);
+            assert!(db.lock().unwrap().notifications().unwrap().is_empty());
+            release.notify_one();
+            let report = monitor.await.unwrap().unwrap();
+            assert_eq!(report.completions.len(), 2);
+            let direct = &report.completions[1];
+            assert_eq!(direct.source, GiveeClub);
+            assert_eq!(direct.delivery.delivered, u64::from(confirmed));
+            let cards = db.lock().unwrap().notifications().unwrap();
+            assert_eq!(cards.len(), usize::from(confirmed));
+            if confirmed {
+                assert_eq!(cards[0].origin_source, Some(GiveeClub));
+                assert!(cards[0].read_at_utc.is_none());
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn watch_coalesces_two_feeds_into_one_extra_check_without_refreshing_unrelated_sources() {
+    use GiveawaySource::{FreeSteamKeys, GamerPower, GiveeClub, Zeros};
+    let db = database(None);
+    let mut settings = db.lock().unwrap().settings().unwrap();
+    settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    settings.zeros_enabled = true;
+    settings.free_steam_keys_enabled = true;
+    settings.gamer_power_enabled = true;
+    {
+        // Both feeds already have a baseline. They are re-enabled after
+        // the destination and an unrelated source finish their scheduled checks.
+        let mut db = db.lock().unwrap();
+        db.update_settings(&settings).unwrap();
+        db.process_discovered_items(&[], &[FreeSteamKeys, GamerPower])
+            .unwrap();
+        db.update_settings(&AppSettings {
+            free_steam_keys_enabled: false,
+            gamer_power_enabled: false,
+            ..settings.clone()
+        })
+        .unwrap();
+    }
+    let release = Arc::new(Notify::new());
+    let (checked, mut completed) = mpsc::unbounded_channel();
+    let mut deps = dependencies(
+        Arc::new(DelayedFetcher {
+            fetcher: StaticFetcher(vec![
+                item(FreeSteamKeys, "42"),
+                item(GamerPower, "43"),
+                item(GiveeClub, "42"),
+                item(GiveeClub, "43"),
+            ]),
+            delayed_source: GiveeClub,
+            release: release.clone(),
+        }),
+        Arc::new(|_, _| Ok(())),
+        Arc::new(move |event| {
+            if let RuntimeEvent::SourceCompleted(result) = event {
+                checked.send(result).unwrap();
+            }
+        }),
+    );
+    let linked = deps.fetcher_factory.clone();
+    deps.fetcher_factory = Arc::new(move |settings| {
+        if settings.free_steam_keys_enabled {
+            linked(settings)
+        } else {
+            Ok(Arc::new(StaticFetcher(vec![])))
+        }
+    });
+    let runtime = Runtime::new(db.clone(), deps).unwrap();
+    let monitor = tokio::spawn(runtime.clone().run(RunMode::Watch));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for _ in 0..2 {
+            let first = completed.recv().await.unwrap();
+            assert!(matches!(first.source, GiveeClub | Zeros));
+            assert!(first.outcome.is_ok());
+        }
+        db.lock().unwrap().update_settings(&settings).unwrap();
+        runtime.reconfigure().unwrap();
+        for _ in 0..2 {
+            let feed = completed.recv().await.unwrap();
+            assert!(matches!(feed.source, FreeSteamKeys | GamerPower));
+            assert_eq!(feed.outcome.unwrap().confirmation_checks, [GiveeClub]);
+            assert_eq!(feed.delivery.delivered, 0);
+        }
+        assert!(db.lock().unwrap().notifications().unwrap().is_empty());
+        release.notify_one();
+        let direct = completed.recv().await.unwrap();
+        assert_eq!(direct.source, GiveeClub);
+        assert_eq!(direct.delivery.delivered, 2);
+        assert_eq!(db.lock().unwrap().notifications().unwrap().len(), 2);
+        assert!(!runtime.coordinator.lock().unwrap().has_running());
+        runtime.shutdown().await;
+        assert!(monitor.await.unwrap().unwrap().interrupted);
+        assert!(completed.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn fanatical_partial_check_keeps_verified_items_and_reports_the_error() {
+    let source = GiveawaySource::Fanatical;
+    let db = database(None);
+    {
+        let db = db.lock().unwrap();
+        let mut settings = db.settings().unwrap();
+        settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+        settings.givee_club_enabled = false;
+        settings.fanatical_enabled = true;
+        db.update_settings(&settings).unwrap();
+    }
+    let runtime = Runtime::new(
+        db.clone(),
+        dependencies(
+            Arc::new(StaticFetcher(vec![])),
+            Arc::new(|_, _| Ok(())),
+            Arc::new(|_| {}),
+        ),
+    )
+    .unwrap();
+    let mut offer = item(source, "breathedge:2099-12-15T14:00:00Z");
+    offer.title = "Breathedge".into();
+    offer.url = "https://www.fanatical.com/en/game/breathedge".into();
+    offer.details = Some("2099-12-15T14:00:00Z".into());
+    let error = SourceFailure {
+        source,
+        reason: SourceFailureReason::Timeout,
+        message: "second sort timed out".into(),
+    };
+    // Queue an already running catalogue check with one successful sort.
+    let token = runtime
+        .coordinator
+        .lock()
+        .unwrap()
+        .start(false, Instant::now())
+        .1[0]
+        .token;
+    assert_eq!(token.source, source);
+    runtime
+        .completions
+        .send(CompletedCheck {
+            token,
+            steam: None,
+            epic_history: None,
+            epic_country: None,
+            supplement: None,
+            result: SourceCheckResult {
+                checked_sources: vec![source],
+                items: vec![offer],
+                failures: vec![error.clone()],
+            },
+            unresolved_links: 0,
+            games_for_farm: None,
+            ended_fanatical: vec![],
+        })
+        .unwrap();
+    let report = runtime.run(RunMode::Once).await.unwrap();
+    assert_eq!(report.completions.len(), 1);
+    let completed = &report.completions[0];
+    assert_eq!(completed.delivery.delivered, 1);
+    assert_eq!(
+        completed.outcome.as_ref().unwrap().failures,
+        std::slice::from_ref(&error)
+    );
+    let db = db.lock().unwrap();
+    let cards = db.notifications().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].title, "Breathedge");
+    let status = db
+        .source_statuses()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.source == source)
+        .unwrap();
+    assert_eq!(status.phase, SourcePhase::Error);
+    assert_eq!(status.last_error, Some(error));
+    assert_eq!(status.last_new_items, 1);
+    assert!(status.last_successful_check_utc.is_none());
+}
+
+#[tokio::test]
 async fn steamdb_waits_only_for_co_launched_gunslinger_aliases() {
     let database = database(None);
     let steam = "https://store.steampowered.com/app/204450/";
@@ -355,6 +810,7 @@ async fn steamdb_waits_only_for_co_launched_gunslinger_aliases() {
         let mut settings = database.settings().unwrap();
         settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
         settings.steam_db_enabled = true;
+        settings.steam_country = Some("US".into());
         settings.gamer_power_enabled = true;
         settings.free_steam_keys_enabled = true;
         settings.givee_club_enabled = false;
@@ -463,6 +919,7 @@ fn epic_items() -> Vec<GiveawayItem> {
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     };
     let epic = GiveawayItem {
@@ -476,6 +933,7 @@ fn epic_items() -> Vec<GiveawayItem> {
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: Some((now + time::Duration::days(1)).format(&Rfc3339).unwrap()),
     };
     vec![

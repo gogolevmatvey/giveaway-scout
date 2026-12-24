@@ -18,6 +18,17 @@ beforeAll(async () => {
 afterAll(() => vi.unstubAllGlobals());
 
 it.each([
+  ["ru", "Страны магазинов", "Страна магазина Steam", "Получить на странице The Holiday Express"],
+  ["en", "Store countries", "Steam store country", "Claim on the page for The Holiday Express"],
+] as const)("names store countries and the claim page separately from the game title in %s", (lng, heading, steam, claim) => {
+  const t = instance.getFixedT(lng);
+  expect(t("storeCountries")).toBe(heading);
+  expect(t("steamCountry")).toBe(steam);
+  expect(t("epicGamesCountry")).toContain("Epic Games");
+  expect(t("claimOnPage", { title: "The Holiday Express" })).toBe(claim);
+});
+
+it.each([
   ["ru", "Мобильные игры", "Мобильные устройства", "Дата и время", "Формат даты", "Формат времени", "Пример"],
   ["en", "Mobile games", "Mobile", "Date and time", "Date format", "Time format", "Example"],
 ] as const)("labels mobile notifications and date and time options in %s", (lng, games, mobile, title, date, time, example) => {
@@ -29,6 +40,29 @@ it.each([
   expect(t("dateFormat")).toBe(date);
   expect(t("timeFormat")).toBe(time);
   expect(t("dateTimeExample")).toBe(example);
+});
+
+it.each([
+  ["ru", "Дополнения (DLC)", "игровую библиотеку", "Фильтры магазинов действуют."],
+  ["en", "Downloadable content (DLC)", "game library", "Store filters still apply."],
+] as const)("uses matching mobile and DLC notification labels and store hints in %s", (lng, dlc, library, hint) => {
+  const t = instance.getFixedT(lng);
+  expect(t("dlcNotifications")).toBe(dlc);
+  expect(t("dlcNotificationsHint")).toContain(library);
+  for (const key of ["dlcNotificationsHint", "mobileGamesNotificationsHint"]) {
+    expect(t(key)).toContain(hint);
+  }
+});
+
+it.each([
+  ["epicGamesStore", "epicCatalogUnavailable", "каталоге Epic Games Store", "Epic Games Store catalog"],
+  ["epicGamesStore", "epicCatalogRegionUnverified", "выбранной стране", "selected country"],
+  ["gamerPower", "dlcFeedUnavailable", "раздачи дополнений", "DLC giveaways"],
+  ["freeSteamKeys", "dlcFeedUnavailable", "раздачи дополнений", "DLC giveaways"],
+] as const)("identifies the affected %s feed for %s", (source, code, ru, en) => {
+  const failure: SourceFailure = { source, reason: { code }, message: "RAW_DIAGNOSTIC" };
+  expect(sourceFailureText(failure, instance.getFixedT("ru"))).toContain(ru);
+  expect(sourceFailureText(failure, instance.getFixedT("en"))).toContain(en);
 });
 
 it.each([

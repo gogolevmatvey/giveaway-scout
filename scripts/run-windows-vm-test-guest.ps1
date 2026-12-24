@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RunDirectory,
-    [Parameter(Mandatory)][ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe')][string]$Suite,
+    [Parameter(Mandatory)][ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe', 'GpuiUi')][string]$Suite,
     [ValidateSet('auto', 'ru', 'en')][string]$Language = 'auto',
     [switch]$HistoryFocusOnly,
     [switch]$NotificationTitlesOnly,
@@ -34,6 +34,7 @@ if (-not (Test-Path -LiteralPath $RunDirectory -PathType Container) -or $RunDire
 $statusPath = Join-Path $RunDirectory 'run.json'
 if (Test-Path -LiteralPath $statusPath) { throw 'This VM test run directory has already been used.' }
 $reportDirectory = switch ($Suite) {
+    'GpuiUi' { 'reports/gpui' }
     'NativeUi' { 'reports/native' }
     'InstallerUi' { 'artifacts/installer-ui' }
     'PreviewDiagnostics' { 'reports/preview' }
@@ -202,8 +203,13 @@ try {
     $env:TMP = $temp
 
     Assert-GuestDesktop
-    if ($Suite -ne 'FanaticalProbe') { $dotnet = Require-BundleFile 'tools/dotnet/dotnet.exe' }
-    if ($Suite -eq 'FanaticalProbe') {
+    if ($Suite -notin 'FanaticalProbe', 'GpuiUi') { $dotnet = Require-BundleFile 'tools/dotnet/dotnet.exe' }
+    if ($Suite -eq 'GpuiUi') {
+        $workDirectory = $RunDirectory
+        $executable = Join-Path $PSHOME 'powershell.exe'
+        $entry = Require-BundleFile 'measure-guest.ps1'
+        $arguments = @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $entry),'-RunDirectory',('"{0}"' -f $RunDirectory))
+    } elseif ($Suite -eq 'FanaticalProbe') {
         $executable = Require-BundleFile 'fanatical_probe.exe'
         $workDirectory = $RunDirectory
         $env:GIVEAWAY_SCOUT_VM_PROBE = Split-Path -Leaf $RunDirectory

@@ -1,8 +1,18 @@
+use std::borrow::Cow;
+
 use rusqlite::{Transaction, params};
 
 use crate::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource, StorageError};
 
-pub(super) fn display_title(item: &GiveawayItem) -> &str {
+pub(super) fn display_title(item: &GiveawayItem) -> Cow<'_, str> {
+    if item.is_dlc
+        && matches!(
+            item.source,
+            GiveawaySource::FreeSteamKeys | GiveawaySource::GamerPower
+        )
+    {
+        return dlc_title(item);
+    }
     let title = notification_title(item.source, item.kind, item.store, &item.title);
     if item.source == GiveawaySource::GamerPower
         && item.mobile_platforms.is_mobile()
@@ -18,9 +28,58 @@ pub(super) fn display_title(item: &GiveawayItem) -> &str {
                 " Giveaway",
             ],
         )
-        .unwrap_or(title);
+        .unwrap_or(title)
+        .into();
     }
-    title
+    title.into()
+}
+
+fn dlc_title(item: &GiveawayItem) -> Cow<'_, str> {
+    let mut name = item.title.as_str();
+    if item.source == GiveawaySource::GamerPower {
+        let platform: &[&str] = match item.store {
+            GameStore::Steam => &[" (Steam)", " Steam", " Steam Keys"],
+            GameStore::EpicGames => &[
+                " (Epic Games)",
+                " (Epic Games Store)",
+                " Epic Games Store",
+                " Epic Games",
+            ],
+            GameStore::Gog => &[" (GOG)", " (GOG.com)", " GOG", " GOG.com"],
+            GameStore::Unknown => &[],
+        };
+        let claim = strip_giveaway_suffix(name, &[" Giveaway"]).unwrap_or(name);
+        let without_key = strip_giveaway_suffix(claim, &[" Key"]).unwrap_or(claim);
+        let without_dlc =
+            strip_giveaway_suffix(without_key, &[" DLC", " (DLC)"]).unwrap_or(without_key);
+        // Preserve the last word of a real title such as "The Key".
+        name = strip_giveaway_suffix(without_dlc, platform).unwrap_or(claim);
+        if item.mobile_platforms.is_mobile() {
+            name = strip_giveaway_suffix(
+                name,
+                &[
+                    " (Mobile)",
+                    " (Android)",
+                    " (iOS)",
+                    " (Android, iOS)",
+                    " (iOS, Android)",
+                ],
+            )
+            .unwrap_or(name);
+        }
+    }
+    name = strip_giveaway_suffix(name, &[" DLC", " (DLC)"]).unwrap_or(name);
+
+    // Both feeds use a colon or a spaced dash between the game and add-on.
+    // Keep the original in campaign_members and don't change internal hyphens.
+    if !name.contains(": ") {
+        for separator in [" - ", " – ", " — "] {
+            if let Some((game, addon)) = name.split_once(separator) {
+                return format!("{game}: {addon}").into();
+            }
+        }
+    }
+    name.into()
 }
 
 pub(super) fn notification_title(

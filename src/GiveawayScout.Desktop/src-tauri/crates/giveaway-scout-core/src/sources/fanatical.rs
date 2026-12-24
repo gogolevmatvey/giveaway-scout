@@ -33,6 +33,7 @@ pub fn fanatical_giveaway(
     Ok(Some(GiveawayItem {
         source: GiveawaySource::Fanatical,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         source_id: format!("{slug}:{deadline}"),
         title,
         url,

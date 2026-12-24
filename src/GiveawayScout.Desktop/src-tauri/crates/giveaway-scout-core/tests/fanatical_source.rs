@@ -75,6 +75,7 @@ fn v24_upgrade_enables_fanatical_only_on_windows_and_keeps_intervals_and_history
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     };
     db.process_discovered_items(&[old], &[GiveawaySource::FreeSteamKeys])
@@ -96,8 +97,14 @@ fn v24_upgrade_enables_fanatical_only_on_windows_and_keeps_intervals_and_history
     assert_eq!(db.settings().unwrap(), settings);
     assert_eq!(db.notifications().unwrap(), history);
     assert!(!db.source_tracking_initialized(SOURCE).unwrap());
-    assert_eq!(settings.fanatical_enabled, cfg!(windows));
-    assert_eq!(settings.allows_source(SOURCE), cfg!(windows));
+    assert_eq!(
+        settings.fanatical_enabled,
+        cfg!(any(windows, target_os = "linux"))
+    );
+    assert_eq!(
+        settings.allows_source(SOURCE),
+        cfg!(any(windows, target_os = "linux"))
+    );
     assert_eq!(settings.check_interval_for(SOURCE), 60);
     for interval in [5, 1440] {
         settings.fanatical_enabled = true;
@@ -109,17 +116,23 @@ fn v24_upgrade_enables_fanatical_only_on_windows_and_keeps_intervals_and_history
     drop(db);
     let db = Database::open(&path).unwrap();
     assert_eq!(db.settings().unwrap(), settings);
-    assert_eq!(settings.allows_source(SOURCE), cfg!(windows));
+    assert_eq!(
+        settings.allows_source(SOURCE),
+        cfg!(any(windows, target_os = "linux"))
+    );
     let status = db
         .source_statuses()
         .unwrap()
         .into_iter()
         .find(|s| s.source == SOURCE)
         .unwrap();
-    assert_eq!(status.phase == SourcePhase::Disabled, !cfg!(windows));
+    assert_eq!(
+        status.phase == SourcePhase::Disabled,
+        !cfg!(any(windows, target_os = "linux"))
+    );
     assert_eq!(db.notifications().unwrap(), history);
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let mut db = db;
         // An invalid batch cannot consume the silent baseline on upgrade.
@@ -146,20 +159,26 @@ fn v24_upgrade_enables_fanatical_only_on_windows_and_keeps_intervals_and_history
 fn fresh_profile_uses_the_platform_default_and_initial_sync_choice() {
     let mut db = Database::open_in_memory().unwrap();
     let mut settings = db.settings().unwrap();
-    assert_eq!(settings.fanatical_enabled, cfg!(windows));
+    assert_eq!(
+        settings.fanatical_enabled,
+        cfg!(any(windows, target_os = "linux"))
+    );
     settings.fanatical_enabled = false;
     db.update_settings(&settings).unwrap();
-    settings.fanatical_enabled = cfg!(windows);
+    settings.fanatical_enabled = cfg!(any(windows, target_os = "linux"));
     db.update_settings(&settings).unwrap();
     settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
     db.update_settings(&settings).unwrap();
     let result = db
         .process_discovered_items(&[offer("letter-quest")], &[SOURCE])
         .unwrap();
-    assert_eq!(result.new_items.len(), usize::from(cfg!(windows)));
+    assert_eq!(
+        result.new_items.len(),
+        usize::from(cfg!(any(windows, target_os = "linux")))
+    );
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn v24_upgrade_before_initial_setup_keeps_the_first_fanatical_check_silent() {
     let directory = tempfile::tempdir().unwrap();
@@ -184,7 +203,7 @@ fn v24_upgrade_before_initial_setup_keeps_the_first_fanatical_check_silent() {
     assert!(db.source_tracking_initialized(SOURCE).unwrap());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn enabling_later_is_silent_and_delivery_obeys_both_switches() {
     let mut db = Database::open_in_memory().unwrap();

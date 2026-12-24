@@ -207,11 +207,22 @@ impl MonitorSnapshot {
 
 #[tauri::command]
 fn get_app_state(app: AppHandle) -> AppState {
+    let development = development_profile(&app.config().identifier, tauri::is_dev());
+    // Let UI fixtures exercise the installed controls. The system integration
+    // still uses the real development profile and never writes an autostart entry.
+    #[cfg(feature = "ui-tests")]
+    let development =
+        development && std::env::var("GIVEAWAY_SCOUT_UI_INSTALLED").as_deref() != Ok("1");
+    #[cfg(not(feature = "ui-tests"))]
+    let cli_autostart_available = giveaway_scout_platform::cli_autostart_available();
+    #[cfg(feature = "ui-tests")]
+    let cli_autostart_available = std::env::var("GIVEAWAY_SCOUT_UI_CLI").as_deref() == Ok("1");
     AppState::new(
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
-        development_profile(&app.config().identifier, tauri::is_dev()),
+        development,
+        cli_autostart_available,
     )
 }
 
@@ -269,7 +280,15 @@ fn get_default_settings(storage: tauri::State<'_, StorageState>) -> Result<AppSe
             .filter(|country| giveaway_scout_core::models::valid_epic_games_country(country))
             .or(ui_tests::epic_games_region().as_deref()),
     );
-    Ok(defaults)
+    #[cfg(feature = "ui-tests")]
+    let defaults = AppSettings {
+        steam_country: ui_tests::epic_games_region(),
+        ..defaults
+    };
+    Ok(AppSettings {
+        steam_country: saved.steam_country.or(defaults.steam_country),
+        ..defaults
+    })
 }
 
 #[tauri::command]
@@ -895,18 +914,22 @@ fn notification_request(
                 "Open giveaway list"
             },
         ),
-        None if notification.mobile_platforms.is_mobile() => {
+        None if notification.mobile_platforms.is_mobile()
+            || notification.claim_page_title.is_some() =>
+        {
             (notification.title.clone(), action_label)
         }
         None => (format!("{prefix}: {}", notification.title), action_label),
     };
 
+    let action = match notification.claim_page_title.as_deref() {
+        Some(page) if language == "ru" => format!("Получить на странице {page}"),
+        Some(page) => format!("Claim on the page for {page}"),
+        None => format!("{link_label}: {}", notification.url),
+    };
     NotificationRequest {
         title,
-        body: format!(
-            "{platform_label}: {platform}\n{source_label}: {source}\n{link_label}: {}",
-            notification.url
-        ),
+        body: format!("{platform_label}: {platform}\n{source_label}: {source}\n{action}"),
         action_label: action_label.to_owned(),
         play_sound,
     }
@@ -1429,6 +1452,7 @@ mod tests {
                             kind,
                             store,
                             mobile_platforms: Default::default(),
+                            is_dlc: false,
                             details: None,
                         }],
                         &GiveawaySource::ALL,
@@ -1460,11 +1484,13 @@ mod tests {
         let record = giveaway_scout_core::NotificationRecord {
             store: giveaway_scout_core::GameStore::Steam,
             id: "fsk-test".into(),
+            claim_page_title: None,
             tracking_key: Some("FreeSteamKeys:258".into()),
             campaign_id: None,
             origin_source: None,
             origin_name: None,
             mobile_platforms: Default::default(),
+            is_dlc: false,
             detected_sources: vec![GiveawaySource::FreeSteamKeys],
             source: "freeSteamKeys".into(),
             kind: "giveaway".into(),
@@ -1484,6 +1510,18 @@ mod tests {
             assert!(request.body.contains(&record.url));
             assert!(request.title.contains("Sorcerer Adventure"));
             assert!(request.play_sound);
+        }
+        let package = giveaway_scout_core::NotificationRecord {
+            claim_page_title: Some("Snow ride".into()),
+            ..record.clone()
+        };
+        for (locale, line) in [
+            ("ru", "Получить на странице Snow ride"),
+            ("en", "Claim on the page for Snow ride"),
+        ] {
+            let toast = super::notification_request(&package, locale, false);
+            assert_eq!(toast.title, record.title);
+            assert!(toast.body.lines().any(|text| text == line));
         }
         let direct = giveaway_scout_core::NotificationRecord {
             source: "fanatical".into(),
@@ -1543,11 +1581,13 @@ mod tests {
         let record = giveaway_scout_core::NotificationRecord {
             store: giveaway_scout_core::GameStore::Steam,
             id: "hidden-toast".into(),
+            claim_page_title: None,
             tracking_key: Some("GamesForFarm:hidden18:episode".into()),
             campaign_id: None,
             origin_source: None,
             origin_name: None,
             mobile_platforms: Default::default(),
+            is_dlc: false,
             detected_sources: vec![GiveawaySource::GamesForFarm],
             source: "gamesForFarm".into(),
             kind: "raffle".into(),

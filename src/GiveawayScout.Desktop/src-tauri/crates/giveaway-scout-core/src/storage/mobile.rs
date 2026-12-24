@@ -50,6 +50,7 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), StorageError> {
                 kind: GiveawayKind::Giveaway,
                 store: GameStore::EpicGames,
                 mobile_platforms: MobilePlatforms::Mobile,
+                is_dlc: false,
                 details: None,
             };
             Ok((row.get::<_, String>(0)?, item))
@@ -81,12 +82,17 @@ pub(super) fn resolve<'a>(
     }
     if item.mobile_platforms == MobilePlatforms::StoreOnly {
         // A missing list of devices is not evidence that PC has been added.
+        let mobile_key = GiveawayItem {
+            mobile_platforms: MobilePlatforms::Mobile,
+            ..item.clone()
+        }
+        .tracking_key();
         let known = tx
             .query_row(
                 "SELECT mobile_platforms FROM campaign_members
-                 WHERE tracking_key='GamerPower:mobile:' || ?1 AND url=?2
-                   AND NOT EXISTS (SELECT 1 FROM campaign_members WHERE tracking_key='GamerPower:' || ?1)",
-                params![item.source_id, item.url],
+                 WHERE tracking_key=?1 AND url=?2
+                   AND NOT EXISTS (SELECT 1 FROM campaign_members WHERE tracking_key=?3)",
+                params![mobile_key, item.url, item.tracking_key()],
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
@@ -97,6 +103,10 @@ pub(super) fn resolve<'a>(
                 .unwrap_or_default(),
             ..item.clone()
         }));
+    }
+    // Legacy profiles could only have game notifications.
+    if item.is_dlc {
+        return Ok(Cow::Borrowed(item));
     }
     let previous = tx
         .query_row(

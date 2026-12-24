@@ -30,6 +30,7 @@ fn offer(
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: Some(end.format(&Rfc3339).unwrap()),
     }
 }
@@ -54,6 +55,7 @@ fn gamer_power(id: &str, slug: &str, title: &str) -> GiveawayItem {
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     }
 }
@@ -67,6 +69,7 @@ fn givee(id: u32) -> GiveawayItem {
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     }
 }
@@ -76,6 +79,349 @@ fn discover(database: &mut Database, item: &GiveawayItem) -> Vec<GiveawayItem> {
         .process_discovered_items(std::slice::from_ref(item), &[item.source])
         .unwrap()
         .new_items
+}
+
+fn deliver(database: &mut Database, item: &GiveawayItem) -> String {
+    assert_eq!(discover(database, item).len(), 1);
+    let id = database
+        .notifications()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.tracking_key.as_ref() == Some(&item.tracking_key()))
+        .unwrap()
+        .id;
+    assert!(database.record_notification_delivered(&id).unwrap());
+    id
+}
+
+#[test]
+fn foreign_evidence_unifies_only_delivered_history_and_keeps_both_activation_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.db");
+    let mut db = Database::open(&path).unwrap();
+    configure(&db, "RU");
+    let first = givee(41);
+    let second = gamer_power("50", "strange-antiquities", TITLE);
+    let proof = active_offer("promo", "strange-antiquities", TITLE);
+    let evidence = std::slice::from_ref(&proof);
+    let first_id = deliver(&mut db, &first);
+    assert_eq!(discover(&mut db, &second).len(), 1);
+    let second_id = db.pending_notifications().unwrap()[0].id.clone();
+    assert!(db.epic_history_lookup().unwrap().is_none());
+    assert_eq!(db.reconcile_epic_history(evidence).unwrap(), 0);
+    db.record_notification_delivered(&second_id).unwrap();
+    db.mark_notification_read(&second_id).unwrap();
+
+    db.cache_redirect(&first.url, Some(&first.url), None)
+        .unwrap();
+    assert_eq!(db.epic_history_lookup().unwrap().unwrap().len(), 2);
+    db.cache_epic_product_link(
+        &first.url,
+        "https://store.epicgames.com/fr-FR/p/strange-antiquities/?ref=test",
+    )
+    .unwrap();
+    assert_eq!(
+        db.epic_history_lookup().unwrap().unwrap(),
+        vec![second.url.clone()]
+    );
+    assert_eq!(db.reconcile_epic_history(evidence).unwrap(), 0);
+    db.cache_epic_product_link(&second.url, EPIC).unwrap();
+    assert_eq!(db.reconcile_epic_history(&[]).unwrap(), 0);
+    assert_eq!(db.reconcile_epic_history(evidence).unwrap(), 1);
+    drop(db);
+
+    let mut db = Database::open(&path).unwrap();
+    assert!(discover(&mut db, &second).is_empty());
+    assert!(discover(&mut db, &first).is_empty());
+    let localized = GiveawayItem {
+        url: first.url.replace("/en/", "/ru/"),
+        ..first.clone()
+    };
+    assert!(discover(&mut db, &localized).is_empty());
+    assert!(db.epic_history_lookup().unwrap().is_none());
+    assert_eq!(db.reconcile_epic_history(evidence).unwrap(), 0);
+    let records = db.notifications().unwrap();
+    assert_eq!(records.len(), 1);
+    let anchor = &records[0];
+    assert_eq!(anchor.id, first_id);
+    assert_eq!(anchor.url, first.url);
+    assert_eq!(anchor.origin_source, Some(first.source));
+    assert_eq!(anchor.expires_at_utc, None);
+    assert_eq!(anchor.detected_sources, [first.source, second.source]);
+    assert!(anchor.read_at_utc.is_some());
+    let alias = db.notification(&second_id).unwrap().unwrap();
+    assert_eq!(alias.campaign_id, anchor.campaign_id);
+    assert_eq!(alias.read_at_utc, anchor.read_at_utc);
+    assert_eq!(alias.delivery_state, "delivered");
+    assert!(db.pending_notifications().unwrap().is_empty());
+    drop(db);
+    let campaign: String = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT campaign_id FROM campaign_members WHERE tracking_key=?1 AND url=?2",
+            params![localized.tracking_key(), localized.url],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(Some(campaign), anchor.campaign_id);
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(
+        db.settings().unwrap().epic_games_country.as_deref(),
+        Some("RU")
+    );
+
+    // Only the subsequent check for the configured country may promote the pair.
+    assert!(discover(&mut db, &proof).is_empty());
+    let records = db.notifications().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].id, first_id);
+    assert_eq!(records[0].url, EPIC);
+    assert_eq!(records[0].expires_at_utc, proof.details);
+    assert_eq!(records[0].detected_sources.len(), 3);
+    assert!(db.pending_notifications().unwrap().is_empty());
+}
+
+#[test]
+fn stored_period_from_another_country_matches_verified_links_even_with_different_titles() {
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db, "RO");
+    let proof = active_offer("promo", "strange-antiquities", TITLE);
+    deliver(&mut db, &proof);
+    configure(&db, "RU");
+    let translated = gamer_power("44", "translated", "Translated title");
+    let original = givee(240);
+    db.cache_epic_product_link(&translated.url, EPIC).unwrap();
+    deliver(&mut db, &translated);
+    deliver(&mut db, &original);
+    assert_eq!(
+        db.epic_history_lookup().unwrap(),
+        Some(vec![original.url.clone()])
+    );
+    db.cache_epic_product_link(&original.url, EPIC).unwrap();
+    assert_eq!(db.epic_history_lookup().unwrap(), Some(vec![]));
+    let other = active_offer("other", "strange-antiquities", TITLE);
+    let overlap = GiveawayItem {
+        details: Some(
+            (OffsetDateTime::now_utc() + Duration::days(1))
+                .format(&Rfc3339)
+                .unwrap(),
+        ),
+        ..other
+    };
+    assert_eq!(db.reconcile_epic_history(&[overlap]).unwrap(), 0);
+    assert_eq!(db.reconcile_epic_history(&[]).unwrap(), 1);
+    let records = db.notifications().unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].origin_source, Some(GiveawaySource::GamerPower));
+    assert!(records[0].read_at_utc.is_none());
+    assert_eq!(
+        records[1].origin_source,
+        Some(GiveawaySource::EpicGamesStore)
+    );
+}
+
+#[test]
+fn history_requires_a_unique_pair_and_one_unambiguous_pc_game_promotion() {
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db, "RU");
+    let first = givee(40);
+    let second = gamer_power("40", "strange-antiquities", TITLE);
+    let proof = active_offer("promo", "strange-antiquities", TITLE);
+    deliver(&mut db, &first);
+    deliver(&mut db, &second);
+    db.cache_epic_product_link(&first.url, EPIC).unwrap();
+    db.cache_epic_product_link(&second.url, "https://store.epicgames.com/p/other")
+        .unwrap();
+    assert!(db.epic_history_lookup().unwrap().is_none());
+    assert_eq!(
+        db.reconcile_epic_history(std::slice::from_ref(&proof))
+            .unwrap(),
+        0
+    );
+    db.cache_epic_product_link(&second.url, EPIC).unwrap();
+    for invalid in [
+        GiveawayItem {
+            kind: GiveawayKind::Raffle,
+            ..proof.clone()
+        },
+        GiveawayItem {
+            is_dlc: true,
+            ..proof.clone()
+        },
+        GiveawayItem {
+            mobile_platforms: giveaway_scout_core::MobilePlatforms::Android,
+            ..proof.clone()
+        },
+        GiveawayItem {
+            details: None,
+            ..proof.clone()
+        },
+        GiveawayItem {
+            source: GiveawaySource::GamerPower,
+            ..proof.clone()
+        },
+    ] {
+        assert_eq!(db.reconcile_epic_history(&[invalid]).unwrap(), 0);
+    }
+    let third = givee(41);
+    db.cache_epic_product_link(&third.url, EPIC).unwrap();
+    deliver(&mut db, &third);
+    assert_eq!(db.reconcile_epic_history(&[proof]).unwrap(), 0);
+    assert_eq!(db.notifications().unwrap().len(), 3);
+}
+
+#[test]
+fn history_excludes_raffles_phone_offers_and_dlc_even_when_delivered() {
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db, "RU");
+    let mut settings = db.settings().unwrap();
+    settings.mobile_games_notifications_enabled = true;
+    settings.dlc_notifications_enabled = true;
+    db.update_settings(&settings).unwrap();
+    let first = givee(41);
+    let proof = active_offer("promo", "strange-antiquities", TITLE);
+    deliver(&mut db, &first);
+    db.cache_epic_product_link(&first.url, EPIC).unwrap();
+    for item in [
+        GiveawayItem {
+            kind: GiveawayKind::Raffle,
+            ..gamer_power("11", "raffle", TITLE)
+        },
+        GiveawayItem {
+            is_dlc: true,
+            ..gamer_power("12", "dlc", TITLE)
+        },
+        GiveawayItem {
+            mobile_platforms: giveaway_scout_core::MobilePlatforms::Android,
+            ..gamer_power("13", "phone", TITLE)
+        },
+    ] {
+        deliver(&mut db, &item);
+        assert!(db.epic_history_lookup().unwrap().is_none());
+        db.cache_epic_product_link(&item.url, EPIC).unwrap();
+        assert!(db.epic_history_lookup().unwrap().is_none());
+        assert_eq!(
+            db.reconcile_epic_history(std::slice::from_ref(&proof))
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(db.notifications().unwrap().len(), 4);
+}
+
+#[test]
+fn historical_lookup_limits_requests_and_respects_the_redirect_retry_time() {
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db, "RU");
+    let second = gamer_power("50", "strange-antiquities", TITLE);
+    deliver(&mut db, &second);
+    db.cache_epic_product_link(&second.url, EPIC).unwrap();
+    for i in 1..=12 {
+        deliver(&mut db, &givee(i));
+    }
+    let links = db.epic_history_lookup().unwrap().unwrap();
+    assert_eq!(links.len(), 10);
+    assert_eq!(links[0], givee(12).url);
+    for url in &links {
+        db.cache_redirect(url, None, Some("2999-01-01T00:00:00Z"))
+            .unwrap();
+    }
+    assert_eq!(
+        db.epic_history_lookup().unwrap().unwrap(),
+        vec![givee(2).url, givee(1).url]
+    );
+}
+
+#[test]
+fn historical_window_uses_each_first_seen_including_start_but_excluding_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.db");
+    let mut db = Database::open(&path).unwrap();
+    configure(&db, "RU");
+    let first = givee(41);
+    let second = gamer_power("50", "strange-antiquities", TITLE);
+    for item in [&first, &second] {
+        db.cache_epic_product_link(&item.url, EPIC).unwrap();
+        deliver(&mut db, item);
+    }
+    drop(db);
+    let start = OffsetDateTime::from_unix_timestamp(1_797_868_800).unwrap();
+    let end = start + Duration::days(1);
+    let conn = Connection::open(&path).unwrap();
+    for (item, seen) in [(&first, start), (&second, end)] {
+        conn.execute(
+            "UPDATE tracked_giveaways SET first_seen_utc=?1 WHERE tracking_key=?2",
+            params![seen.format(&Rfc3339).unwrap(), item.tracking_key()],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let db = Database::open(&path).unwrap();
+    let a = offer("a", "strange-antiquities", TITLE, start, end);
+    let b = offer(
+        "b",
+        "strange-antiquities",
+        TITLE,
+        end,
+        end + Duration::days(2),
+    );
+    assert_eq!(db.reconcile_epic_history(&[a, b]).unwrap(), 0);
+    let valid = offer(
+        "c",
+        "strange-antiquities",
+        TITLE,
+        start,
+        end + Duration::seconds(1),
+    );
+    assert_eq!(
+        db.reconcile_epic_history(&[valid.clone(), valid]).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn a_pending_redirect_or_an_empty_epic_target_prevents_title_only_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.db");
+    let mut db = Database::open(&path).unwrap();
+    configure(&db, "RU");
+    let first = givee(41);
+    let second = gamer_power("50", "strange-antiquities", TITLE);
+    let proof = active_offer("promo", "strange-antiquities", TITLE);
+    deliver(&mut db, &first);
+    drop(db);
+    // A waiting post has been tracked but has no notification yet.
+    let fixture = Connection::open(&path).unwrap();
+    fixture
+        .execute_batch(
+            "DELETE FROM notification_campaigns;
+        UPDATE campaigns SET anchor_history_id=NULL; DELETE FROM notification_history;",
+        )
+        .unwrap();
+    fixture
+        .execute(
+            "INSERT INTO origin_waits(tracking_key,target_source,target_key,epic_country)
+            VALUES(?1,'epicGamesStore','','RU')",
+            [first.tracking_key()],
+        )
+        .unwrap();
+    drop(fixture);
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(discover(&mut db, &proof).len(), 1);
+    assert_eq!(
+        db.notifications().unwrap()[0].detected_sources,
+        [proof.source]
+    );
+    db.cache_redirect(&second.url, None, Some("2999-01-01T00:00:00Z"))
+        .unwrap();
+    assert_eq!(discover(&mut db, &second).len(), 1);
+    assert_eq!(db.notifications().unwrap().len(), 2);
+    for item in [&first, &second] {
+        db.cache_epic_product_link(&item.url, EPIC).unwrap();
+        assert!(discover(&mut db, item).is_empty());
+    }
+    assert_eq!(db.notifications().unwrap().len(), 1);
+    assert_eq!(db.notifications().unwrap()[0].detected_sources.len(), 3);
 }
 
 #[test]
@@ -288,6 +634,7 @@ fn confirmed_wrapper_aliases_survive_epic_canonicalization_and_retargeting() {
             kind: GiveawayKind::Giveaway,
             store: GameStore::Steam,
             mobile_platforms: Default::default(),
+            is_dlc: false,
             details: None,
         };
         database

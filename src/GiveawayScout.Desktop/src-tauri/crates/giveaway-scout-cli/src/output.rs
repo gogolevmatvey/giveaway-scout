@@ -90,6 +90,15 @@ pub fn notification(
             one_line(source),
         )
         .map_err(|error| error.to_string())?;
+        if let Some(page) = &record.claim_page_title {
+            writeln!(
+                writer,
+                "{} {}",
+                text(format.ru, "Получить на странице", "Claim on the page for"),
+                one_line(page)
+            )
+            .map_err(|error| error.to_string())?;
+        }
         if let Some(expiry) = &record.expires_at_utc {
             writeln!(
                 writer,
@@ -155,6 +164,7 @@ pub fn write_diagnostic(writer: &mut impl Write, message: fmt::Arguments<'_>) ->
     writeln!(writer, "{}", one_line(&message.to_string()))
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 pub fn safe_notes(value: &str) -> String {
     value
         .chars()
@@ -290,6 +300,7 @@ mod tests {
                     kind: GiveawayKind::Giveaway,
                     store: GameStore::Steam,
                     mobile_platforms: Default::default(),
+                    is_dlc: false,
                     details: None,
                 }],
                 &[GiveawaySource::GiveeClub],

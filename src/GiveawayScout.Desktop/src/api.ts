@@ -44,6 +44,7 @@ export interface AppState {
   platform: string;
   architecture: string;
   isDevelopment: boolean;
+  cliAutostartAvailable: boolean;
 }
 
 export const logLevelKeys = ["error", "warn", "info", "debug"] as const;
@@ -63,12 +64,14 @@ export interface AppSettings {
   gamerPowerEnabled: boolean;
   epicGamesStoreEnabled: boolean;
   epicGamesCountry: string | null;
+  steamCountry: string | null;
   steamDbEnabled: boolean;
   fanaticalEnabled: boolean;
   steamNotificationsEnabled: boolean;
   epicGamesNotificationsEnabled: boolean;
   gogNotificationsEnabled: boolean;
   mobileGamesNotificationsEnabled: boolean;
+  dlcNotificationsEnabled: boolean;
   notificationSoundEnabled: boolean;
   startAtLogin: boolean;
   autostartTarget: "gui" | "cli";
@@ -178,6 +181,7 @@ export interface GiveawayItem {
   kind: "giveaway" | "raffle";
   store: "steam" | "epicGames" | "gog" | "unknown";
   mobilePlatforms?: "none" | "android" | "ios" | "both" | "mobile";
+  isDlc: boolean;
   details: string | null;
 }
 
@@ -186,6 +190,7 @@ export interface SourceFailure {
   message: string;
   reason:
     | { code: "unknown" | "timeout" | "connection" | "invalidFeed" | "zerosConnectionLimit" }
+    | { code: "epicCatalogUnavailable" | "epicCatalogRegionUnverified" | "dlcFeedUnavailable" }
     | { code: "http"; status: number };
 }
 
@@ -200,6 +205,7 @@ export interface MonitoringOutcome {
 export interface NotificationRecord {
   store: GiveawayItem["store"];
   mobilePlatforms?: GiveawayItem["mobilePlatforms"];
+  isDlc: boolean;
   id: string;
   trackingKey: string | null;
   source: string;
@@ -212,6 +218,7 @@ export interface NotificationRecord {
   url: string;
   receivedAtUtc: string;
   expiresAtUtc?: string | null;
+  claimPageTitle?: string | null;
   readAtUtc: string | null;
   deliveryState: string;
   deliveryAttempts: number;

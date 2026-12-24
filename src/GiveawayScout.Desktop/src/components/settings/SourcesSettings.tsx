@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import type { AppSettings, GiveawaySource } from "../../api";
-import { epicGamesCountryOptions } from "../../epic-games-country";
+import { storeCountryOptions } from "../../store-country";
 import { orderedSources } from "../../source-display-order";
 import { isIntegerInRange, type SourceIntervalDraft } from "../../settings-draft";
 import { Select } from "../Select";
@@ -29,10 +29,34 @@ export function SourcesSettings({
   settingsDraft, intervalValues, epicCountryIsValid, onDraftChange, onIntervalChange,
 }: SourcesSettingsProps) {
   const { t, i18n } = useTranslation();
-  const epicCountries = useMemo(() => epicGamesCountryOptions(i18n.language), [i18n.language]);
+  const countries = useMemo(() => [
+    { value: "", label: t("storeCountryPlaceholder") }, ...storeCountryOptions(i18n.language),
+  ], [t, i18n.language]);
   return (
     <section className="settings-panel" role="tabpanel" id="settings-panel-sources"
       aria-labelledby="settings-tab-sources" hidden={hidden}>
+      {!editingOrder && (
+        <div className="settings-group setting-card-block" role="group" aria-labelledby="store-countries-heading">
+          <h3 id="store-countries-heading" className="setting-card-heading">{t("storeCountries")}</h3>
+          <div className="store-countries">
+            <div>
+              <label htmlFor="steam-country">Steam</label>
+              <Select id="steam-country" label={t("steamCountry")} options={countries}
+                value={settingsDraft.steamCountry ?? ""}
+                onValueChange={country => onDraftChange({ steamCountry: country || null })} />
+            </div>
+            <div>
+              <label htmlFor={epicGamesCountryId}>Epic Games Store</label>
+              <Select id={epicGamesCountryId} label={t("epicGamesCountry")} options={countries}
+                value={settingsDraft.epicGamesCountry ?? ""}
+                onValueChange={country => onDraftChange({ epicGamesCountry: country || null })}
+                invalid={!epicCountryIsValid}
+                describedBy={!epicCountryIsValid ? "epic-country-required" : undefined} />
+              {!epicCountryIsValid && <p id="epic-country-required" className="setting-error">{t("epicGamesCountryRequired")}</p>}
+            </div>
+          </div>
+        </div>
+      )}
       <fieldset className="settings-group source-interval-settings">
         <legend>{t("sourcesAndIntervals")}</legend>
         {editingOrder ? (
@@ -69,16 +93,6 @@ export function SourcesSettings({
                       <a className="setting-hint" href="https://www.gamerpower.com/" target="_blank" rel="noopener noreferrer">
                         {t("gamerPowerAttribution")}
                       </a>
-                    </div>}
-                    {source === "epicGamesStore" && <div className="source-setting-note epic-country-setting">
-                      <label className="setting-hint" htmlFor={epicGamesCountryId}>{t("epicGamesCountry")}</label>
-                      <Select id={epicGamesCountryId} label={t("epicGamesCountry")}
-                        value={settingsDraft.epicGamesCountry ?? ""}
-                        options={[{ value: "", label: t("epicGamesCountryPlaceholder") }, ...epicCountries]}
-                        onValueChange={country => onDraftChange({ epicGamesCountry: country || null })}
-                        invalid={!epicCountryIsValid}
-                        describedBy={!epicCountryIsValid ? "epic-country-required" : undefined} />
-                      {!epicCountryIsValid && <p id="epic-country-required" className="setting-error">{t("epicGamesCountryRequired")}</p>}
                     </div>}
                     <small id={`check-interval-${source}-hint`} className="setting-error" hidden={valid}>
                       {t("intervalError")}

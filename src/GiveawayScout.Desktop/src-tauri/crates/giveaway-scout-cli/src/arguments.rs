@@ -8,15 +8,15 @@ Usage: giveaway-scout-cli [--json] [--data-dir PATH] COMMAND
 
 Commands:
   check [--initial-sync silent|notify-current]   Check enabled sources once
-  watch [--initial-sync silent|notify-current]   Monitor until Ctrl+C
+  watch [--initial-sync silent|notify-current]   Monitor until stopped
   history [--search TEXT] [--source SOURCE] [--store STORE] [--unread]
   read ID                                      Show a record and mark it read
   read --all                                   Mark the entire history read
   open ID                                      Open its URL and mark it read
   config show                                  Show all settings
   config set KEY VALUE                         Update a setting
-  update check                                 Check for a new release
-  update install                               Verify and launch the signed setup
+  update check                                 Check for a Windows release or show APT status
+  update install                               Verify and launch the signed Windows setup
 
 Global options:
   --json             JSONL for check/watch; JSON for other commands
@@ -32,6 +32,8 @@ Examples:
   giveaway-scout-cli open 123e4567-e89b-42d3-a456-426614174000
   giveaway-scout-cli config set sourceCheckIntervals.giveeClub 30
   giveaway-scout-cli config set mobileGamesNotificationsEnabled true
+  giveaway-scout-cli config set dlcNotificationsEnabled true
+  giveaway-scout-cli config set steamCountry RU
   giveaway-scout-cli config set dateFormat dmy
   giveaway-scout-cli config set timeFormat h24
   giveaway-scout-cli config set logLevels.debug false
@@ -42,9 +44,14 @@ Copy the full record ID from history or a console notification.
 read marks a record after successful output; open after the browser launcher succeeds.
 read --all affects the entire history and accepts no filters.
 Source names: freeSteamKeys, giveeClub, gamesForFarm, zeros, gamerPower, epicGamesStore, steamDb, fanatical
-Fanatical is enabled by default on Windows and requires WebView2.
+Fanatical is enabled by default on Windows and Ubuntu.
+Fanatical and the extended Epic search require WebView2 (Windows) or giveaway-scout-wpe (Ubuntu).
+On Ubuntu, use APT for package updates. Enable the optional user service with
+systemctl --user enable --now giveaway-scout.service after setting up your profile.
+Stop it before opening the desktop application or using another command on this profile.
 Use config set fanaticalEnabled false to disable it.
 Set epicGamesCountry to your Epic store country (e.g. US) before enabling epicGamesStoreEnabled.
+Set steamCountry to your Steam store country for SteamDB and Steam package checks.
 GamerPower data provided by https://www.gamerpower.com/
 Stores: steam, epicGames, gog, unknown
 Text output uses local time with dateFormat (dmy, mdy, ymd) and timeFormat (h24, h12).

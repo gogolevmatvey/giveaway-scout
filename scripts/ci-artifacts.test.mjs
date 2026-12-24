@@ -5,11 +5,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { binaryTarget, onlyPackage, pinnedNodeVersion, requireHost, requireRunner, requireVersions, targets } from './ci-artifacts.mjs';
+import {
+  binaryTarget, onlyPackage, pinnedNodeVersion, requireHost, requirePackagingTarget, requireRunner,
+  requireVersions, targets, ubuntuCandidateVersion, ubuntuPackages,
+} from './ci-artifacts.mjs';
 
-test('exactly the five planned native targets are supported',()=>{
-  assert.equal(Object.keys(targets).length,5);
-  for (const [id,target] of Object.entries(targets)) assert.equal(requireHost(id,target.platform,target.arch),target);
+test('Windows and Ubuntu support x64 candidates and compile-only ARM64',()=>{
+  assert.deepEqual(Object.keys(targets),['windows-x86_64','windows-aarch64','linux-x86_64','linux-aarch64']);
+  for (const [id,target] of Object.entries(targets)) {
+    assert.equal(requireHost(id,target.platform,target.arch),target);
+    if (target.arch === 'x64') requirePackagingTarget(id);
+    else assert.throws(()=>requirePackagingTarget(id));
+  }
+  assert.throws(()=>requirePackagingTarget('darwin-aarch64'));
 });
 test('emulation, wrong OS and unknown targets are rejected',()=>{
   assert.throws(()=>requireHost('windows-aarch64','win32','x64'));
@@ -34,9 +42,9 @@ test('native Windows architecture is read from PE, not the filename',()=>{
     assert.equal(binaryTarget(bytes),id);
   }
 });
-test('macOS requires ARM64 Mach-O; malformed binaries do not pass',()=>{
+test('macOS and malformed binaries do not pass',()=>{
   const bytes=Buffer.alloc(64); bytes.writeUInt32LE(0xfeedfacf,0); bytes.writeUInt32LE(0x100000c,4);
-  assert.equal(binaryTarget(bytes),'darwin-aarch64');
+  assert.throws(()=>binaryTarget(bytes));
   assert.throws(()=>binaryTarget(Buffer.from('not an executable')));
   const truncated=Buffer.alloc(64); truncated.write('MZ'); truncated.writeUInt32LE(10000,0x3c);
   assert.throws(()=>binaryTarget(truncated));
@@ -45,17 +53,82 @@ test('CI and the HTTPS update fixture use the project tool versions',()=>{
   const read=file=>fs.readFileSync(new URL(file,import.meta.url),'utf8');
   const workflow=read('../.github/workflows/desktop-candidate.yml');
   const pkg=JSON.parse(read('../src/GiveawayScout.Desktop/package.json'));
+  const toolchain=read('../src/GiveawayScout.Desktop/rust-toolchain.toml');
+  const rust=toolchain.match(/^channel\s*=\s*"([^"]+)"$/m)[1];
+  assert.equal(workflow.match(/^  RUST_VERSION: (\S+)$/m)?.[1],rust);
+  assert.ok(workflow.includes('RUSTUP_TOOLCHAIN: '+rust+'-'));
   assert.equal(workflow.match(/^  NODE_VERSION: (\S+)$/m)?.[1],pinnedNodeVersion);
   assert.equal('pnpm@'+workflow.match(/^  PNPM_VERSION: (\S+)$/m)?.[1],pkg.packageManager);
   const fixture=read('./initialize-update-test-vm.ps1');
   assert.equal(fixture.match(/\$nodeVersion -cne '([^']+)'/)?.[1],pinnedNodeVersion);
 });
+test('CI builds GPUI for NSIS and Ubuntu DEBs, with no packaging on ARM64',()=>{
+  const workflow=fs.readFileSync(new URL('../.github/workflows/desktop-candidate.yml',import.meta.url),'utf8');
+  assert.doesNotMatch(workflow,/macos-|apple-darwin|tauri build|AppImage/i);
+  assert.match(workflow,/x64: ubuntu-26\.04\b/);
+  assert.match(workflow,/cargo check --locked -p giveaway-scout-gpui -p giveaway-scout-cli/);
+  assert.match(workflow,/cargo build --locked --release -p giveaway-scout-gpui -p giveaway-scout-cli/);
+  assert.match(workflow,/tauri bundle --bundles nsis --no-binary-patching .*components-bundle\.conf\.json/);
+  assert.match(workflow,/scripts\/linux\/build\.py/);
+  assert.match(workflow,/version="\$\(node scripts\/ci-artifacts\.mjs deb-version\)"/);
+  assert.match(workflow,/--version "\$version" --output "\$CARGO_TARGET_DIR\/release\/bundle\/deb"/);
+  for (const step of workflow.split(/^      - /m).slice(1)) {
+    if (/inputs\.build_packages|upload-artifact@/.test(step)) {
+      assert.match(step,/if: inputs\.build_packages .*matrix\.machine == 'x86_64'/);
+    }
+  }
+});
 test('app/tool versions must be pinned and consistent',()=>{
   const pkg={version:'0.1.0',packageManager:'pnpm@12.30.1'};
   const cargo='version = "0.1.0"\nrust-version = "1.99.1"\n'; const toolchain='channel = "1.100.1"\n';
-  assert.equal(requireVersions(pkg,{version:'0.1.0'},cargo,toolchain).rust,'1.100.1');
-  assert.throws(()=>requireVersions(pkg,{version:'0.2.0'},cargo,toolchain));
-  assert.throws(()=>requireVersions({...pkg,packageManager:'pnpm@latest'},{version:'0.1.0'},cargo,toolchain));
+  const config={version:'0.1.0'}, stale='version = "0.0.5"';
+  assert.equal(requireVersions(pkg,config,cargo,toolchain,cargo,cargo).rust,'1.100.1');
+  assert.throws(()=>requireVersions(pkg,{version:'0.2.0'},cargo,toolchain,cargo,cargo));
+  assert.throws(()=>requireVersions(pkg,config,cargo,toolchain,stale,cargo),/GPUI/);
+  assert.throws(()=>requireVersions(pkg,config,cargo,toolchain,cargo,stale),/CLI/);
+  assert.throws(()=>requireVersions({...pkg,packageManager:'pnpm@latest'},config,cargo,toolchain,cargo,cargo));
+});
+test('Ubuntu CI package versions distinguish new runs and retries',()=>{
+  const env={GITHUB_RUN_NUMBER:'42',GITHUB_RUN_ATTEMPT:'2'};
+  assert.equal(ubuntuCandidateVersion('1.5.0',env),'1.5.0~test.42.2');
+  for (const key of Object.keys(env)) {
+    for (const value of [undefined,'','0','01','-1','1.2','1/2','1\n']) {
+      assert.throws(()=>ubuntuCandidateVersion('1.5.0',{...env,[key]:value}),new RegExp(key));
+    }
+  }
+  assert.throws(()=>ubuntuCandidateVersion('1.5.0~test1',env));
+  const script=fileURLToPath(new URL('./ci-artifacts.mjs',import.meta.url));
+  const app=JSON.parse(fs.readFileSync(new URL('../src/GiveawayScout.Desktop/package.json',import.meta.url)));
+  const result=spawnSync(process.execPath,[script,'deb-version'],{env:{...process.env,...env},encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(result.stdout.trim(),app.version+'~test.42.2');
+});
+test('Ubuntu candidates require matching DEBs and archive, with an independent WPE version',()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'giveaway-scout-debs-'));
+  try {
+    const version='1.5.0~test.42.2';
+    const gui=path.join(root,`giveaway-scout_${version}_amd64.deb`);
+    const cli=path.join(root,`giveaway-scout-cli_${version}_amd64.deb`);
+    fs.writeFileSync(gui,'fixture');
+    assert.throws(()=>ubuntuPackages(root,version));
+    fs.writeFileSync(cli,'fixture');
+    assert.deepEqual(ubuntuPackages(root,version),[gui,cli]);
+    assert.throws(()=>ubuntuPackages(root,'1.5.0'));
+    assert.throws(()=>ubuntuPackages(root,'1.5.0~test.42.1'));
+    const wizard=path.join(root,`giveaway-scout_${version}_amd64.tar.xz`);
+    const wpe=path.join(root,'giveaway-scout-wpe_2.54.6-1_amd64.deb');
+    assert.throws(()=>ubuntuPackages(root,version,{wizard:true}));
+    fs.writeFileSync(wizard,'fixture');
+    assert.deepEqual(ubuntuPackages(root,version,{wizard:true}),[gui,cli,wizard]);
+    assert.throws(()=>ubuntuPackages(root,version,{wizard:true,wpe:true}));
+    fs.writeFileSync(wpe,'fixture');
+    assert.throws(()=>ubuntuPackages(root,version,{wizard:true}));
+    assert.deepEqual(ubuntuPackages(root,version,{wizard:true,wpe:true}),[gui,cli,wpe,wizard]);
+    fs.unlinkSync(wpe);
+    fs.unlinkSync(wizard);
+    fs.writeFileSync(path.join(root,`giveaway-scout_${version}_arm64.deb`),'fixture');
+    assert.throws(()=>ubuntuPackages(root,version));
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
 });
 test('artifact allowlist rejects absent and ambiguous package outputs',()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'giveaway-scout-ci-test-'));

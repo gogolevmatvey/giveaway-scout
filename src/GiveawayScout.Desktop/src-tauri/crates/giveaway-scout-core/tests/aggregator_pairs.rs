@@ -35,6 +35,7 @@ fn pair(destination: &str) -> [GiveawayItem; 2] {
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
         mobile_platforms: MobilePlatforms::None,
+        is_dlc: false,
         details: None,
     };
     let second = GiveawayItem {
@@ -204,6 +205,7 @@ fn same_app_cannot_hide_a_different_edition_raffle_or_mobile_offer() {
         },
         GiveawayItem {
             mobile_platforms: MobilePlatforms::Android,
+            is_dlc: false,
             title: fsk.title.clone(),
             ..gp.clone()
         },

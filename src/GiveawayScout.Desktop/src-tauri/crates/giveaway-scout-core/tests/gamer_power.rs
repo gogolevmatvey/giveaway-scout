@@ -1,6 +1,8 @@
 use giveaway_scout_core::{
     GameStore, GiveawayKind, GiveawaySource, MobilePlatforms, SourceParseError,
-    sources::{GAMER_POWER_FEED_URL, parse_gamer_power},
+    sources::{
+        GAMER_POWER_DLC_FEED_URL, GAMER_POWER_FEED_URL, parse_gamer_power, parse_gamer_power_dlc,
+    },
 };
 use serde_json::{Value, json};
 
@@ -242,4 +244,135 @@ fn validates_ids_and_status_and_preserves_distinct_offers_for_the_same_game() {
     let mut unknown = offer(3, "Unknown Status", "Steam");
     unknown["status"] = json!("Unexpected");
     assert!(parse_gamer_power(&json!([unknown]).to_string()).is_err());
+}
+
+fn dlc(id: u64, title: &str, platforms: &str, instructions: &str) -> Value {
+    let mut row = offer(id, title, platforms);
+    row["type"] = json!("DLC");
+    row["instructions"] = json!(instructions);
+    row
+}
+
+#[test]
+fn loot_feed_accepts_library_dlc_including_cosmetics_and_keeps_device_information() {
+    assert_eq!(
+        GAMER_POWER_DLC_FEED_URL,
+        "https://www.gamerpower.com/api/giveaways?type=loot"
+    );
+    let rows = json!([
+        offer(9, "Full game", "Steam"),
+        dlc(
+            3891,
+            "Train Simulator Classic: The Holiday Express (Steam) DLC Giveaway",
+            "PC, Steam",
+            "Click \"Add to Library\" to claim it for free."
+        ),
+        dlc(
+            3892,
+            "Train Sim World 7: Metrolink Holiday Train Pack (Steam) Giveaway",
+            "PC, Steam",
+            "Click \"Add to Library\"."
+        ),
+        dlc(
+            3488,
+            "Deadswitch Combat: Weapons Skins Steam Key Giveaway",
+            "PC, Steam",
+            "Choose Activate a Product on Steam."
+        ),
+        dlc(
+            4,
+            "Expansion",
+            "Epic Games Store, Android, iOS",
+            "Add to your Epic library."
+        ),
+        dlc(5, "Outfit", "PC, GOG.com", "Claim the DLC on GOG."),
+        dlc(6, "Outfit", "Android", "Claim the add-on on Google Play.")
+    ])
+    .to_string();
+    let games = parse_gamer_power(&rows).unwrap();
+    assert_eq!(games.len(), 1);
+    assert!(!games[0].is_dlc);
+    let items = parse_gamer_power_dlc(&rows).unwrap();
+    assert_eq!(items.len(), 6);
+    assert!(
+        items
+            .iter()
+            .all(|item| item.is_dlc && item.kind == GiveawayKind::Giveaway)
+    );
+    assert_eq!(items[0].source_id, "3891");
+    assert_eq!(items[0].store, GameStore::Steam);
+    assert_eq!(items[1].source_id, "3892");
+    assert_eq!(items[2].source_id, "3488");
+    assert_eq!(items[3].store, GameStore::EpicGames);
+    assert_eq!(items[3].mobile_platforms, MobilePlatforms::Both);
+    assert_eq!(items[4].store, GameStore::Gog);
+    assert_eq!(items[5].store, GameStore::Unknown);
+    assert_eq!(items[5].mobile_platforms, MobilePlatforms::Android);
+}
+
+#[test]
+fn loot_tag_or_store_alone_do_not_make_a_reward_a_library_dlc() {
+    let mut expired = dlc(1, "Expired", "Steam", "Click Add to Library.");
+    expired["status"] = json!("Expired");
+    let mut currency = dlc(
+        1498,
+        "Free Points Key Giveaway",
+        "PC, Steam",
+        "Use your Steam key.",
+    );
+    currency["description"] = json!("1,000 Thunder Points (in-game currency).");
+    let rows = json!([
+        expired,
+        currency,
+        dlc(
+            3482,
+            "Endless Space 2 - Untold Tales DLC (Steam) Giveaway",
+            "PC, Steam",
+            "Link your Steam account to get it on Steam."
+        ),
+        dlc(
+            3704,
+            "Kit Steam Key Giveaway",
+            "Steam",
+            "Connect one account to your AMD account."
+        ),
+        dlc(
+            157,
+            "Gift Pack Steam Key Giveaway",
+            "PC, Steam, Android, iOS",
+            "Redeem the key inside the game."
+        ),
+        dlc(
+            42,
+            "Skin Giveaway",
+            "Steam",
+            "Download on Steam and redeem this key in-game."
+        ),
+        dlc(
+            3373,
+            "Gift Pack Key Giveaway",
+            "PC, Epic Games Store",
+            "Follow the giveaway instructions to redeem your key."
+        ),
+        dlc(
+            3890,
+            "Epic Extras (Epic Games) Giveaway",
+            "PC, Epic Games Store",
+            "Free on the Epic Games Store. Games with free add-ons: Game 1, Game 2."
+        ),
+        dlc(
+            12,
+            "Unspecified reward",
+            "Steam",
+            "Requires the base game on Steam."
+        ),
+        dlc(7, "Bonus DLC", "PC", "Add to Library."),
+        dlc(8, "Trial Steam DLC", "Steam", "Add to Library."),
+        dlc(9, "18+ DLC", "Steam", "Add to Library."),
+        dlc(10, "Gift", "Steam, GOG", "Add to Library.")
+    ]);
+    assert!(parse_gamer_power_dlc(&rows.to_string()).unwrap().is_empty());
+    let mut invalid = dlc(11, "Invalid", "Steam", "Add to Library.");
+    invalid["open_giveaway_url"] = json!("https://example.com/open/offer-11");
+    assert!(parse_gamer_power_dlc(&json!([invalid]).to_string()).is_err());
 }

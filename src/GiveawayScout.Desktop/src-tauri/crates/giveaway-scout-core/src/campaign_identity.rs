@@ -4,6 +4,7 @@ use crate::GiveawaySource;
 
 pub(crate) const GAMES_FOR_FARM_HOST: &str = "give.gamesforfarm.com";
 pub(crate) const LEGACY_GAMES_FOR_FARM_HOST: &str = "freeanywhere.net";
+pub(crate) const ALIENWARE_GIVEAWAY_PREFIX: &str = "alienwareArena:giveaway:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CampaignIdentity {
@@ -76,6 +77,18 @@ pub fn known_destination(value: &str) -> Option<CampaignIdentity> {
             };
             (format!("gleam:{code}"), None, "Gleam")
         }
+        _ if matches!(
+            url.host_str(),
+            Some("www.alienwarearena.com" | "na.alienwarearena.com" | "eu.alienwarearena.com")
+        ) =>
+        {
+            let id = alienware_giveaway_id(&url)?;
+            (
+                format!("{ALIENWARE_GIVEAWAY_PREFIX}{id}"),
+                None,
+                "Alienware Arena",
+            )
+        }
         LEGACY_GAMES_FOR_FARM_HOST | GAMES_FOR_FARM_HOST | "gamesforfarm.com" => {
             let (kind, id) = games_for_farm_campaign(&url)?;
             (
@@ -109,6 +122,24 @@ fn is_web_campaign_address(url: &Url) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
         && url.port().is_none()
+}
+
+// Alienware also uses /ucf/show/ for ordinary forum posts. Only the giveaway
+// board identifies a distribution, and its numeric ID is shared across regions.
+fn alienware_giveaway_id(url: &Url) -> Option<u64> {
+    if url.scheme() != "https" || url.query().is_some() {
+        return None;
+    }
+    let (id, rest) = url.path().strip_prefix("/ucf/show/")?.split_once('/')?;
+    let slug = rest.strip_prefix("boards/contest-and-giveaways-global/Giveaway/")?;
+    let slug = slug.strip_suffix('/').unwrap_or(slug);
+    if slug.is_empty()
+        || !slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        || !slug.bytes().any(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    numeric_identifier(id)
 }
 
 fn games_for_farm_campaign(url: &Url) -> Option<(&str, u64)> {

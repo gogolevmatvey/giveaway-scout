@@ -7,7 +7,10 @@ fn reset_defaults_prioritize_the_saved_epic_country() {
     assert!(settings.epic_games_store_enabled);
     assert!(settings.gamer_power_enabled);
     assert!(settings.steam_db_enabled);
-    assert_eq!(settings.fanatical_enabled, cfg!(windows));
+    assert_eq!(
+        settings.fanatical_enabled,
+        cfg!(any(windows, target_os = "linux"))
+    );
     assert_eq!(settings.source_check_intervals.fanatical, 60);
     assert_eq!(
         settings.log_levels,
@@ -67,6 +70,28 @@ fn profile_lock_excludes_another_owner_and_releases_on_drop() {
     assert!(ProfileGuard::acquire(different.path()).is_ok());
     drop(guard);
     assert!(ProfileGuard::acquire(directory.path()).is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn profile_lock_is_released_even_if_a_child_is_between_fork_and_exec() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = ProfileGuard::acquire(directory.path()).unwrap();
+    // dup and fork both share the open file description. Keep the extra
+    // descriptor live to reproduce the short pre-exec interval deterministically.
+    let inherited = owner._file.try_clone().unwrap();
+    assert!(matches!(
+        ProfileGuard::acquire(directory.path()),
+        Err(PlatformError::ProfileBusy(_))
+    ));
+    drop(owner);
+    let next = ProfileGuard::acquire(directory.path()).unwrap();
+    drop(inherited);
+    assert!(matches!(
+        ProfileGuard::acquire(directory.path()),
+        Err(PlatformError::ProfileBusy(_))
+    ));
+    drop(next);
 }
 
 #[test]
@@ -209,6 +234,25 @@ fn removing_selected_component_disables_autostart_and_preserves_target() {
             assert_eq!(removed.autostart_target, target);
         }
     }
+}
+
+#[test]
+fn desktop_autostart_choice_requires_both_components_in_the_same_installation() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let gui = target_executable(dir, AutostartTarget::Gui);
+    let cli = target_executable(dir, AutostartTarget::Cli);
+    let both = Some(GUI_COMPONENT | CLI_COMPONENT);
+    std::fs::write(&gui, b"fixture").unwrap();
+    assert!(!has_autostart_choice(dir, None));
+    assert!(!has_autostart_choice(dir, both));
+    std::fs::write(&cli, b"fixture").unwrap();
+    assert!(!has_autostart_choice(dir, Some(GUI_COMPONENT)));
+    assert!(!has_autostart_choice(dir, Some(CLI_COMPONENT)));
+    assert!(has_autostart_choice(dir, both));
+    assert!(has_autostart_choice(dir, None));
+    std::fs::remove_file(cli).unwrap();
+    assert!(!has_autostart_choice(dir, both));
 }
 
 #[test]

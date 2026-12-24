@@ -141,6 +141,20 @@ fn matches_history(record: &NotificationRecord, filters: &HistoryFilters) -> boo
                 .contains(&filters.search.trim().to_lowercase()))
 }
 
+async fn stop_signal() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    tokio::signal::ctrl_c().await
+}
+
 async fn monitor(
     profile: Profile,
     json_output: bool,
@@ -172,6 +186,34 @@ async fn monitor(
     }
     initialize_logging(&profile, &settings)?;
     let ru = output::russian(&settings);
+    #[cfg(target_os = "linux")]
+    if settings.steam_country.is_none() || settings.epic_games_country.is_none() {
+        diagnostic!(
+            "{}",
+            output::text(
+                ru,
+                "Для региональных проверок укажите страны магазинов, например config set steamCountry RU и config set epicGamesCountry RU. Для Epic включите config set epicGamesStoreEnabled true.",
+                "Set store countries for regional checks, e.g. config set steamCountry US and config set epicGamesCountry US. Enable Epic with config set epicGamesStoreEnabled true."
+            )
+        );
+    }
+    if (settings.fanatical_enabled || settings.epic_games_store_enabled)
+        && !giveaway_scout_runtime::browser_available()
+    {
+        let component = if cfg!(windows) {
+            "WebView2"
+        } else {
+            "giveaway-scout-wpe"
+        };
+        diagnostic!(
+            "{} {component}",
+            output::text(
+                ru,
+                "Для Fanatical и расширенного поиска Epic установите",
+                "Fanatical and extended Epic search require"
+            )
+        );
+    }
     let output_failed = Arc::new(AtomicBool::new(false));
     let sink_failed = output_failed.clone();
     let sink = Arc::new(move |record: &NotificationRecord, settings: &AppSettings| {
@@ -229,7 +271,7 @@ async fn monitor(
     );
     let signal_runtime = runtime.clone();
     let signal = tokio::spawn(async move {
-        match tokio::signal::ctrl_c().await {
+        match stop_signal().await {
             Ok(()) => {
                 signal_runtime.request_shutdown();
                 // A downstream pipe can stay open without consuming stdout.
@@ -245,7 +287,7 @@ async fn monitor(
                 }
             }
             Err(error) => {
-                log::error!("Ctrl+C handler is unavailable: {error}");
+                log::error!("Shutdown signal handler is unavailable: {error}");
                 signal_runtime.request_shutdown();
             }
         }
@@ -304,6 +346,26 @@ fn profile_directory(arguments: &Arguments) -> Result<PathBuf> {
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn update(arguments: &Arguments, install: bool) -> Result<u8> {
+    const GUIDE: &str = "Ubuntu manages updates via APT. Use sudo apt update and sudo apt install --only-upgrade giveaway-scout-cli, or install a newer .deb.";
+    if install {
+        return Err(Failure::usage(GUIDE));
+    }
+    if arguments.json {
+        output::json(&json!({
+            "currentVersion": env!("CARGO_PKG_VERSION"),
+            "status": "managedByApt",
+            "package": "giveaway-scout-cli",
+        }))
+        .map_err(Failure::execution)?;
+    } else {
+        print_line(GUIDE)?;
+    }
+    Ok(0)
+}
+
+#[cfg(not(target_os = "linux"))]
 async fn update(arguments: &Arguments, install: bool) -> Result<u8> {
     let config = giveaway_scout_updater::COMPILED_CONFIG.ok_or_else(|| {
         Failure::execution(
@@ -522,7 +584,7 @@ async fn execute(arguments: Arguments) -> Result<u8> {
             let next = settings::changed(&previous, &key, &value).map_err(Failure::usage)?;
             if arguments.data_dir.is_some() && next.start_at_login {
                 return Err(Failure::usage(
-                    "Windows autostart uses the default profile; configure it without --data-dir",
+                    "Autostart uses the default profile; configure it without --data-dir",
                 ));
             }
             giveaway_scout_platform::update_settings(
@@ -583,7 +645,7 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "linux")))]
 mod tests {
     #[test]
     fn update_handoff_never_restarts_gui_or_forwards_cli_arguments() {

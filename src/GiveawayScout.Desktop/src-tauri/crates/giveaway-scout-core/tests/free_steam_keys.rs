@@ -1,4 +1,7 @@
-use giveaway_scout_core::{GameStore, GiveawayKind, GiveawaySource, parse_free_steam_keys};
+use giveaway_scout_core::{
+    GameStore, GiveawayKind, GiveawaySource, parse_free_steam_keys,
+    sources::{FREE_STEAM_KEYS_DLC_FEED_URL, parse_free_steam_keys_dlc},
+};
 use serde_json::{Value, json};
 
 const CAPTURED_FEED: &str = include_str!("fixtures/json/free-steam-keys.json");
@@ -166,4 +169,91 @@ fn repeated_identical_ids_are_deduplicated_and_conflicting_ids_reject_the_feed()
     let mut changed = row();
     changed["status"] = json!("Expired");
     assert!(parse(vec![row(), changed]).is_err());
+}
+
+#[test]
+fn dlc_feed_accepts_library_claims_and_steam_keys_without_promoting_them_to_games() {
+    assert_eq!(
+        FREE_STEAM_KEYS_DLC_FEED_URL,
+        "https://www.freesteamkeys.com/api/giveaways?type=dlc&sort=date"
+    );
+    let rows = json!([
+        row(),
+        {
+            "id": 295, "type": "DLC", "status": "Active",
+            "title": "Train Simulator Classic - The Holiday Express",
+            "redemption": "Steam Activation",
+            "description": "Base game is included. Sign in to Steam and click Add to Library.",
+            "giveaway_url": "https://www.freesteamkeys.com/open/train-simulator-classic-the-holiday-express"
+        },
+        {
+            "id": 15, "type": "DLC", "status": "Active",
+            "title": "Deadswitch Combat: Weapon Skins Bundle",
+            "redemption": "Steam Key",
+            "giveaway_url": "https://www.freesteamkeys.com/open/deadswitch-combat-weapon-skins-bundle"
+        },
+        {
+            "id": 296, "type": "DLC", "status": "Active",
+            "title": "Train Sim World 7: Metrolink Holiday Train Pack",
+            "url": "https://store.steampowered.com/app/4680240/"
+        }
+    ]).to_string();
+    let games = parse_free_steam_keys(&rows).unwrap();
+    assert_eq!(games.len(), 1);
+    assert!(!games[0].is_dlc);
+    let items = parse_free_steam_keys_dlc(&rows).unwrap();
+    assert_eq!(items.len(), 3);
+    assert!(
+        items
+            .iter()
+            .all(|item| item.is_dlc && item.store == GameStore::Steam)
+    );
+    assert_eq!(
+        items[0].title,
+        "Train Simulator Classic - The Holiday Express"
+    );
+    assert_eq!(items[0].source_id, "295");
+    assert!(
+        items[0]
+            .url
+            .ends_with("/train-simulator-classic-the-holiday-express")
+    );
+    assert_eq!(items[1].source_id, "15");
+    assert_eq!(items[2].source_id, "296");
+}
+
+#[test]
+fn dlc_feed_skips_expired_ambiguous_and_account_linked_rewards() {
+    let mut dlc = row();
+    dlc["type"] = json!("DLC");
+    dlc["title"] = json!("Skin Pack");
+    for (redemption, description) in [
+        (
+            "Steam Activation",
+            "A story DLC featuring new narrative events.",
+        ),
+        ("Steam Key", "Link your Steam account to claim this DLC."),
+        ("Steam Key", "Redeem the key inside the game."),
+        ("Steam Key", "Bonus in-game currency."),
+        ("In-Game Code", "A new pack."),
+    ] {
+        dlc["redemption"] = json!(redemption);
+        dlc["description"] = json!(description);
+        assert!(
+            parse_free_steam_keys_dlc(&json!([dlc]).to_string())
+                .unwrap()
+                .is_empty(),
+            "{description}"
+        );
+    }
+    dlc["redemption"] = json!("Steam Key");
+    dlc["status"] = json!("Expired");
+    assert!(
+        parse_free_steam_keys_dlc(&json!([dlc]).to_string())
+            .unwrap()
+            .is_empty()
+    );
+    dlc["status"] = json!("Active");
+    dlc["giveaway_url"] = json!("file:///tmp/offer");
+    assert!(parse_free_steam_keys_dlc(&json!([dlc]).to_string()).is_err());
 }

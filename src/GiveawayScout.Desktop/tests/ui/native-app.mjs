@@ -36,7 +36,7 @@ export async function createProfile() {
 }
 
 export async function setScenario(root, scenario) {
-  if(!['baseline','newGiveaway','sourceFailure','gamesForFarmFailure','gamesForFarmEmpty','gamesForFarmInvalidFeed','gamesForFarmHiddenAdult','gamesForFarmTurtle','gamesForFarmTurtleArchived','zerosGiveaway','zerosConnectionLimit','orderFirst','orderSecond','freeSteamKeysGiveaway','freeSteamKeysFailure','crossSourceGiveaway','gamerPowerGiveaways','mobileSkipped','mobileEnabled','epicGamesStoreGiveaways','epicStoreOverlap','steamDbGiveaways','slowGivee','notificationTitles','steamPairs','fanaticalGamerPower','fanaticalOverlap','fanaticalDirect','fanaticalAll','fanaticalFailure','largeHistory','largeHistoryNew'].includes(scenario)) throw new Error('Unknown scenario');
+  if(!['baseline','newGiveaway','sourceFailure','gamesForFarmFailure','gamesForFarmEmpty','gamesForFarmInvalidFeed','gamesForFarmHiddenAdult','gamesForFarmTurtle','gamesForFarmTurtleArchived','zerosGiveaway','zerosConnectionLimit','orderFirst','orderSecond','freeSteamKeysGiveaway','freeSteamKeysFailure','crossSourceGiveaway','gamerPowerGiveaways','mobileSkipped','mobileEnabled','dlcGiveaway','epicGamesStoreGiveaways','epicStoreOverlap','steamDbGiveaways','slowGivee','notificationTitles','steamPairs','fanaticalGamerPower','fanaticalOverlap','fanaticalDirect','fanaticalAll','fanaticalFailure','fanaticalTimeout','fanaticalConnection','largeHistory','largeHistoryNew'].includes(scenario)) throw new Error('Unknown scenario');
   const pending = path.join(root,'scenario.next.json');
   await fs.writeFile(pending,JSON.stringify(scenario));
   await fs.rename(pending,path.join(root,'scenario.json'));
@@ -82,13 +82,14 @@ export async function connectWhenWindowReady(connect, assertAlive, timeoutMs = 1
   }
 }
 
-export async function launchApp(root, {unconfigured=false,epicGamesRegion,offerStartupSetup=false} = {}) {
+export async function launchApp(root, {unconfigured=false,epicGamesRegion,offerStartupSetup=false,cliAvailable=true,installed=false} = {}) {
   const executable = await verifiedArtifact();
   const port = await freePort();
   const startedAt = Date.now();
   const child = spawn(executable,[],{
-    env:{...process.env,GIVEAWAY_SCOUT_UI_ROOT:root,GIVEAWAY_SCOUT_UI_UNCONFIGURED:unconfigured?'1':'0',
-      GIVEAWAY_SCOUT_UI_EPIC_GAMES_REGION:epicGamesRegion??'',GIVEAWAY_SCOUT_UI_OFFER_STARTUP_SETUP:offerStartupSetup?'1':'0',
+    env:{...process.env,GIVEAWAY_SCOUT_UI_CLI:cliAvailable?'1':'0',GIVEAWAY_SCOUT_UI_ROOT:root,GIVEAWAY_SCOUT_UI_UNCONFIGURED:unconfigured?'1':'0',
+        GIVEAWAY_SCOUT_UI_INSTALLED:installed?'1':'0',
+        GIVEAWAY_SCOUT_UI_EPIC_GAMES_REGION:epicGamesRegion??'',GIVEAWAY_SCOUT_UI_OFFER_STARTUP_SETUP:offerStartupSetup?'1':'0',
       TAURI_WEBDRIVER_PORT:String(port),WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--force-renderer-accessibility'},
     stdio:['ignore','pipe','pipe'],windowsHide:true,
   });

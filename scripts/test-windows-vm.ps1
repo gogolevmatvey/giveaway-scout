@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe')][string]$Suite = 'NativeUi',
+    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe', 'GpuiUi')][string]$Suite = 'NativeUi',
     [string]$Setup,
     [ValidateSet('auto', 'ru', 'en')][string]$Language = 'auto',
     [PSCredential]$Credential,
@@ -127,6 +127,7 @@ try {
     $prepare = @{ StageDirectory = $stageDirectory; Suite = $Suite }
     if ($Setup) { $prepare.Setup = $Setup }
     & (Join-Path $PSScriptRoot 'prepare-windows-vm-test.ps1') @prepare
+    if ($Suite -eq 'GpuiUi') { $gpuiHash = (Get-FileHash -LiteralPath (Join-Path $stageDirectory 'giveaway-scout.exe')).Hash }
     if ($Suite -eq 'FanaticalProbe') {
         $probeHash = (Get-FileHash -LiteralPath (Join-Path $stageDirectory 'fanatical_probe.exe') -Algorithm SHA256).Hash
     }
@@ -272,6 +273,7 @@ if ($result.state -ne 'succeeded' -or $result.exitCode -ne 0) {
     throw "Windows UI test failed in '$vmName' (exit $($result.exitCode)). $($result.message)"
 }
 $proof = switch ($Suite) {
+    'GpuiUi' { 'reports\gpui\result.json' }
     'NativeUi' { 'reports\native\junit.xml' }
     'InstallerUi' { 'artifacts\installer-ui\acceptance.json' }
     'PreviewDiagnostics' { 'reports\preview\diagnostic.json' }
@@ -333,5 +335,20 @@ function Confirm-FanaticalProbe($Receipt, $RunId, $ProbeHash) {
 if ($Suite -eq 'FanaticalProbe') {
     $receipt = Get-Content -LiteralPath (Join-Path $runDirectory $proof) -Raw -Encoding UTF8 | ConvertFrom-Json
     Write-Host (Confirm-FanaticalProbe $receipt $runId $probeHash)
+}
+if ($Suite -eq 'GpuiUi') {
+    $directory = Join-Path $runDirectory 'reports\gpui'
+    $receipt = Get-Content -LiteralPath (Join-Path $directory 'result.json') -Raw | ConvertFrom-Json
+    $expected = $gpuiHash
+    if ($receipt.id -cne $runId -or $receipt.hash -cne $expected -or !$receipt.complete -or
+        @($receipt.shots).Count -ne 216 -or @($receipt.shots.file | Sort-Object -Unique).Count -ne 216) {
+        throw 'GPUI receipt incomplete or mismatched'
+    }
+    foreach ($shot in $receipt.shots) {
+        if ($shot.file -cnotmatch '^(en|ru)-(1100x740|960x600|760x600)-[a-z-]+\.png$' -or
+            (Get-FileHash -LiteralPath (Join-Path $directory $shot.file)).Hash -cne $shot.sha256) {
+            throw 'Invalid GPUI image or checksum'
+        }
+    }
 }
 Write-Host "PASS: $Suite in $vmName. Results: $runDirectory"

@@ -14,12 +14,12 @@ import tempfile
 import time
 
 PROJECT = Path(__file__).resolve().parent.parent
-TAURI = PROJECT / "src" / "GiveawayScout.Desktop" / "src-tauri"
+WORKSPACE = PROJECT / "src" / "GiveawayScout.Desktop" / "src-tauri"
 APP = "com.giveawayscout.desktop.activationtest"
 OBJECT = "/com/giveawayscout/desktop/activationtest"
-SENDER = "linux_notifications::tests::persistent_dbus_fixture"
-RECEIVER = "linux_activation::tests::dbus_activation_fixture"
-POLICY = "linux_notifications::tests::sound_policy_fixture"
+SENDER = "shell::linux_notifications::tests::persistent_dbus_fixture"
+RECEIVER = "shell::linux_activation::tests::dbus_activation_fixture"
+POLICY = "shell::linux_notifications::tests::sound_policy_fixture"
 ID = "550e8400-e29b-41d4-a716-446655440000"
 GTK = "org.gtk.Notifications"
 XML = """<node><interface name="org.gtk.Notifications">
@@ -33,16 +33,16 @@ LOCK_XML = """<node><interface name="org.gnome.ScreenSaver">
 
 def build_test_binary():
     build = subprocess.run(
-        ["cargo", "test", "--locked", "--workspace", "--no-run", "--message-format=json"],
-        cwd=TAURI, check=True, text=True, stdout=subprocess.PIPE,
+        ["cargo", "test", "--locked", "-p", "giveaway-scout-gpui", "--bin", "giveaway-scout", "--no-run", "--message-format=json"],
+        cwd=WORKSPACE, check=True, text=True, stdout=subprocess.PIPE,
     )
     for line in build.stdout.splitlines():
         artifact = json.loads(line)
         if (artifact.get("reason") == "compiler-artifact"
-                and artifact.get("target", {}).get("name") == "giveaway_scout_lib"
+                and artifact.get("target", {}).get("name") == "giveaway-scout"
                 and artifact.get("executable")):
             return artifact["executable"]
-    raise RuntimeError("Cargo did not report the library test executable")
+    raise RuntimeError("Cargo did not report the GPUI test executable")
 
 
 def private_session(binary):
@@ -143,9 +143,10 @@ def private_session(binary):
     own(GTK)
     gtk_info = Gio.DBusNodeInfo.new_for_xml(XML)
     lock_info = Gio.DBusNodeInfo.new_for_xml(LOCK_XML)
-    gtk_registration = connection.register_object("/org/gtk/Notifications", gtk_info.interfaces[0], add_notification, None, None)
+    register_object = getattr(connection, "register_object_with_closures2", connection.register_object)
+    gtk_registration = register_object("/org/gtk/Notifications", gtk_info.interfaces[0], add_notification, None, None)
     own("org.gnome.ScreenSaver")
-    lock_registration = connection.register_object("/org/gnome/ScreenSaver", lock_info.interfaces[0], screen_saver, None, None)
+    lock_registration = register_object("/org/gnome/ScreenSaver", lock_info.interfaces[0], screen_saver, None, None)
     try:
         for current_case in ("rejected", "timeout", "uuid", "repeat", "show"):
             run_fixture(SENDER, {"GIVEAWAY_SCOUT_PERSISTENT_CASE": current_case})

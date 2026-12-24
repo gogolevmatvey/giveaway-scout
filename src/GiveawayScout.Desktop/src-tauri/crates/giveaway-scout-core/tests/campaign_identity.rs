@@ -35,6 +35,44 @@ fn fanatical_game_pages_identify_a_product_but_never_a_giveaway_period() {
 }
 
 #[test]
+fn alienware_requires_a_concrete_giveaway_post_on_a_known_https_host() {
+    let path = "/ucf/show/2176307/boards/contest-and-giveaways-global/Giveaway/everwind-exclusive-aw-51-game-pack-key-giveaway";
+    for host in [
+        "www.alienwarearena.com",
+        "na.alienwarearena.com",
+        "eu.alienwarearena.com",
+    ] {
+        let url = format!("https://{host}{path}");
+        let identity = known_destination(&format!("{url}#claim")).unwrap();
+        assert_eq!(identity.key, "alienwareArena:giveaway:2176307");
+        assert_eq!(identity.origin_source, None);
+        assert_eq!(identity.origin_name.as_deref(), Some("Alienware Arena"));
+        assert_eq!(identity.url, url);
+    }
+    let url = format!("https://www.alienwarearena.com{path}");
+    for address in [
+        format!("http://www.alienwarearena.com{path}"),
+        format!("https://user@www.alienwarearena.com{path}"),
+        format!("https://www.alienwarearena.com:8080{path}"),
+        format!("https://www.alienwarearena.com.example.org{path}"),
+        format!("https://www.na.alienwarearena.com{path}"),
+        format!("https://unverified.alienwarearena.com{path}"),
+        format!("{url}?redirect=elsewhere"),
+        format!("{url}/other"),
+        format!("{url}%2Fother"),
+        url.replace("2176307", "0"),
+        url.replace("2176307", "2176307a"),
+        url.replace("/show/", "/show//"),
+        url.replace("/Giveaway/", "/ForumPost/"),
+        url.replace("contest-and-giveaways-global", "general"),
+        "https://www.alienwarearena.com/ucf/show/2176307/".into(),
+        "https://www.alienwarearena.com/ucf/show/2176307/boards/contest-and-giveaways-global/Giveaway/".into(),
+    ] {
+        assert!(known_destination(&address).is_none(), "{address}");
+    }
+}
+
+#[test]
 fn givee_languages_and_formatting_share_the_event_number() {
     let addresses = [
         "https://givee.club/event/42",

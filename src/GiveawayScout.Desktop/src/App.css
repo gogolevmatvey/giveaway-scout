@@ -769,6 +769,10 @@ h2 {
   color: #a3acbe;
 }
 
+#settings-panel-notifications .check-setting-details small {
+  text-wrap: pretty;
+}
+
 .input-setting {
   display: flex;
   align-items: center;
@@ -1042,7 +1046,7 @@ h2 {
 }
 
 .first-launch-startup,
-.first-launch-epic {
+.first-launch-stores {
   display: grid;
   gap: 10px;
   min-width: 0;
@@ -1053,6 +1057,7 @@ h2 {
 }
 
 .first-launch-startup h3,
+.first-launch-stores h3,
 .first-launch-notifications h3 {
   margin: 0;
   font-size: 13px;
@@ -1139,28 +1144,34 @@ h2 {
   font-weight: 700;
 }
 
-.first-launch-epic-heading {
+.first-launch-store {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   align-items: center;
-  font-weight: 700;
+  gap: 8px;
+  min-height: 32px;
+  font-size: 12px;
 }
 
-.first-launch-epic-region {
+.first-launch-store label { font-weight: 600; cursor: pointer; }
+.first-launch-store button {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   min-height: 32px;
+  text-align: left;
+  overflow-wrap: anywhere;
 }
-
-.first-launch-epic-hint,
+.first-launch-store button svg { flex: none; }
+.first-launch-store p,
 .first-launch-country-empty {
   margin: 0;
   color: #b6bfd1;
   font-size: 12px;
   line-height: 1.4;
 }
-
-.first-launch-epic-region button { flex: none; }
 
 .first-launch-country-picker {
   display: grid;
@@ -1265,6 +1276,7 @@ h2 {
 }
 
 .first-launch-startup input:focus-visible,
+.first-launch-store button:focus-visible,
 .first-launch-actions button:focus-visible,
 .first-launch-country-search:focus-visible {
   outline: 2px solid #9aabff;
@@ -1752,15 +1764,17 @@ body:has(.settings-backdrop) { overflow: hidden; }
   font-weight: 750;
 }
 
-.date-time-formats {
+.date-time-formats,
+.store-countries {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  align-items: start;
   gap: 12px;
   font-size: 12px;
 }
 
-.date-time-formats > div { display: grid; min-width: 0; gap: 6px; }
-.date-time-formats label { font-weight: 600; cursor: pointer; }
+:is(.date-time-formats, .store-countries) > div { display: grid; min-width: 0; gap: 6px; }
+:is(.date-time-formats, .store-countries) label { font-weight: 600; cursor: pointer; }
 .date-time-example { display: flex; flex-wrap: wrap; gap: 4px 8px; }
 .date-time-example output { color: #d8deeb; font-variant-numeric: tabular-nums; }
 
@@ -1906,8 +1920,7 @@ body:has(.settings-backdrop) { overflow: hidden; }
 }
 
 .source-setting-note a { color: #c7d0ff; }
-.epic-country-setting .app-select { min-width: 0; }
-.epic-country-setting .app-select-trigger[aria-invalid="true"] { border-color: #d96a73; }
+.store-countries .app-select-trigger[aria-invalid="true"] { border-color: #d96a73; }
 
 .source-interval-settings > .source-setting + .source-setting {
   margin-top: 0;

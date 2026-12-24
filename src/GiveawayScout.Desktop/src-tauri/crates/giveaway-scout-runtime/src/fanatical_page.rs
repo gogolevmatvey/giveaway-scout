@@ -1,26 +1,27 @@
 //! Fanatical renders its live giveaway block after the initial HTML response.
 //! Only a confirmed offer on the exact product page can supply a deadline.
-#[cfg(windows)]
-mod webview;
+#[cfg(any(windows, target_os = "linux"))]
+use crate::isolated_webview as webview;
 
-#[cfg(any(windows, test))]
-use giveaway_scout_core::GiveawayItem;
-#[cfg(any(windows, test))]
-use std::collections::{HashSet, VecDeque};
-#[cfg(any(windows, test))]
+use giveaway_scout_core::{GiveawayItem, GiveawaySource, SourceFailure, SourceFailureReason};
+#[cfg(any(windows, target_os = "linux", test))]
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
+#[cfg(any(windows, target_os = "linux", test))]
 use time::{
     OffsetDateTime, PrimitiveDateTime, format_description, format_description::well_known::Rfc3339,
 };
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 use tokio::time::{Duration, Instant, timeout_at};
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 const OFFER_SCRIPT: &str = include_str!("fanatical_page/offer.js");
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) async fn lookup(slug: &str) -> Option<String> {
     let url = format!("https://www.fanatical.com/en/game/{slug}");
-    if giveaway_scout_core::fanatical_game_slug(&url).as_deref() != Some(slug) {
+    if giveaway_scout_core::fanatical_game_slug(&url).as_deref() != Some(slug)
+        || !webview::available()
+    {
         return None;
     }
     // Keep redirect checks on their own budget, including the browser queue.
@@ -31,12 +32,12 @@ pub(crate) async fn lookup(slug: &str) -> Option<String> {
     parse_offer(&raw, OffsetDateTime::now_utc())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) async fn lookup(_slug: &str) -> Option<String> {
     None
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn parse_offer(raw: &str, now: OffsetDateTime) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Offer {
@@ -113,12 +114,41 @@ fn parse_offer(raw: &str, now: OffsetDateTime) -> Option<String> {
     end.format(&Rfc3339).ok()
 }
 
-#[cfg(not(windows))]
-pub async fn check() -> Result<Vec<giveaway_scout_core::GiveawayItem>, String> {
-    Err("Fanatical requires Windows WebView2".into())
+fn failure(reason: SourceFailureReason, message: impl Into<String>) -> SourceFailure {
+    SourceFailure {
+        source: GiveawaySource::Fanatical,
+        message: message.into(),
+        reason,
+    }
 }
 
-#[cfg(any(windows, test))]
+// A partial scan can confirm both active and sold-out offers. An empty scan
+// with an error must never be treated as a successful silent baseline.
+type Scan = (Vec<GiveawayItem>, Option<SourceFailure>, Vec<String>);
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) async fn scan_catalogue() -> Scan {
+    (
+        Vec::new(),
+        Some(failure(
+            SourceFailureReason::Unknown,
+            "Fanatical is unavailable on this platform",
+        )),
+        Vec::new(),
+    )
+}
+
+#[cfg(feature = "fanatical-diagnostics")]
+pub async fn check() -> Result<Vec<GiveawayItem>, String> {
+    // The VM probe requires two complete scans, including both sort orders.
+    let (items, error, _) = scan_catalogue().await;
+    match error {
+        Some(error) => Err(error.message),
+        None => Ok(items),
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
 fn candidates(raw: &str, expected_order: &str) -> Result<Vec<String>, String> {
     #[derive(serde::Deserialize)]
     struct Catalogue {
@@ -147,89 +177,131 @@ fn candidates(raw: &str, expected_order: &str) -> Result<Vec<String>, String> {
     Ok(catalogue.free)
 }
 
-#[cfg(any(windows, test))]
-#[derive(Debug)]
-enum ReadFailure {
-    Temporary,
-    Permanent,
-    OutOfTime,
-}
-
-#[cfg(windows)]
-pub async fn check() -> Result<Vec<GiveawayItem>, String> {
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) async fn scan_catalogue() -> Scan {
+    if !webview::available() {
+        let reader = if cfg!(windows) {
+            "Microsoft Edge WebView2 Runtime"
+        } else {
+            "giveaway-scout-wpe"
+        };
+        return (
+            Vec::new(),
+            Some(failure(
+                SourceFailureReason::Unknown,
+                format!("Install {reader} to check Fanatical"),
+            )),
+            Vec::new(),
+        );
+    }
     // Leave time to return verified items before the runtime's 90 s limit.
     let deadline = Instant::now() + Duration::from_secs(88);
     discover(deadline, |url, script, end| async move {
-        webview::read(url, script, end).await.map_err(|error| {
-            if error.is_transient() {
-                ReadFailure::Temporary
-            } else {
-                ReadFailure::Permanent
-            }
-        })
+        webview::read(url, script, end)
+            .await
+            .map_err(webview::ReadError::reason)
     })
     .await
 }
 
-#[cfg(any(windows, test))]
-async fn discover<F>(
-    deadline: Instant,
-    mut read: impl FnMut(String, String, Instant) -> F,
-) -> Result<Vec<GiveawayItem>, String>
+#[cfg(any(windows, target_os = "linux", test))]
+fn temporary(reason: &SourceFailureReason) -> bool {
+    matches!(
+        reason,
+        SourceFailureReason::Timeout | SourceFailureReason::Connection
+    )
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn record_failure(current: &mut Option<SourceFailure>, error: SourceFailure) {
+    log::debug!("Fanatical scan error={:?} {}", error.reason, error.message);
+    // A later malformed product must not cancel the shorter retry interval.
+    if current.is_none() || temporary(&error.reason) {
+        *current = Some(error);
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+async fn discover<F>(deadline: Instant, mut read: impl FnMut(String, String, Instant) -> F) -> Scan
 where
-    F: Future<Output = Result<String, ReadFailure>>,
+    F: Future<Output = Result<String, SourceFailureReason>>,
 {
-    let mut fetch = async |url, script| {
-        if Instant::now() >= deadline {
-            return Err(ReadFailure::OutOfTime);
-        }
-        timeout_at(deadline, read(url, script, deadline))
-            .await
-            .unwrap_or(Err(ReadFailure::OutOfTime))
-    };
-    let mut seen = HashSet::new();
-    let mut products = Vec::new();
-    let mut failure = None;
-    for order in ["Top Discount", "Price: Low to High"] {
-        let script = include_str!("fanatical_page/catalog.js").replace("__ORDER__", order);
-        let result = fetch("https://www.fanatical.com/en/all-games".into(), script)
-            .await
-            .map_err(|_| "Fanatical catalogue unavailable".to_owned())
-            .and_then(|raw| candidates(&raw, order));
-        match result {
-            Ok(slugs) => {
-                log::debug!("Fanatical order={order} candidates={}", slugs.len());
-                for slug in slugs {
-                    if seen.insert(slug.clone()) {
-                        products.push((slug, None));
-                    }
-                }
-            }
-            Err(message) => {
-                log::debug!("Fanatical order={order} error={message}");
-                failure = Some(message);
-            }
-        }
+    const ORDERS: [&str; 2] = ["Top Discount", "Price: Low to High"];
+    enum Page {
+        Catalogue(usize),
+        Product(String),
     }
 
-    // Keep catalogue order even if a product succeeds only on its second try.
-    // All first attempts precede retries, including candidates from the other sort.
-    let mut queue: VecDeque<_> = (0..products.len()).map(|index| (index, false)).collect();
-    while let Some((index, retry)) = queue.pop_front() {
-        let (slug, page) = &mut products[index];
-        let url = format!("https://www.fanatical.com/en/game/{slug}");
-        match fetch(url, OFFER_SCRIPT.into()).await {
-            Ok(raw) => *page = Some(raw),
-            Err(ReadFailure::Temporary) if !retry => {
-                log::debug!("Fanatical temporarily unavailable product queued for retry");
-                queue.push_back((index, true));
+    // Read each sort once and verify known products before retrying a failed
+    // sort. New candidates from a retry still receive their own first attempt.
+    let mut pending: VecDeque<_> = (0..ORDERS.len()).map(Page::Catalogue).collect();
+    let mut retries = VecDeque::new();
+    let mut catalogues = [Vec::new(), Vec::new()];
+    let mut pages = HashMap::new();
+    let mut error = None;
+    while let Some((page, retry)) = pending
+        .pop_front()
+        .map(|page| (page, false))
+        .or_else(|| retries.pop_front().map(|page| (page, true)))
+    {
+        if Instant::now() >= deadline {
+            error = Some(failure(
+                SourceFailureReason::Timeout,
+                "Fanatical scan timed out",
+            ));
+            break;
+        }
+        let (url, script, label) = match &page {
+            Page::Catalogue(index) => (
+                "https://www.fanatical.com/en/all-games".to_owned(),
+                include_str!("fanatical_page/catalog.js").replace("__ORDER__", ORDERS[*index]),
+                ORDERS[*index],
+            ),
+            Page::Product(slug) => (
+                format!("https://www.fanatical.com/en/game/{slug}"),
+                OFFER_SCRIPT.to_owned(),
+                "product",
+            ),
+        };
+        let raw = match timeout_at(deadline, read(url, script, deadline)).await {
+            Ok(Ok(raw)) => raw,
+            Ok(Err(reason)) if !retry && temporary(&reason) => {
+                log::debug!("Fanatical page={label} error={reason:?} queued for retry");
+                retries.push_back(page);
+                continue;
             }
-            Err(ReadFailure::OutOfTime) => {
-                failure = Some("Fanatical product verification timed out".into());
-                break;
+            Ok(Err(reason)) => {
+                let message = format!("Fanatical {label} failed: {reason:?}");
+                record_failure(&mut error, failure(reason, message));
+                continue;
             }
             Err(_) => {
-                failure = Some("Fanatical offer unavailable".into());
+                error = Some(failure(
+                    SourceFailureReason::Timeout,
+                    "Fanatical scan timed out",
+                ));
+                break;
+            }
+        };
+        match page {
+            Page::Catalogue(index) => match candidates(&raw, label) {
+                Ok(slugs) => {
+                    log::debug!("Fanatical order={label} candidates={}", slugs.len());
+                    for slug in &slugs {
+                        if let Entry::Vacant(slot) = pages.entry(slug.clone()) {
+                            slot.insert(None);
+                            pending.push_back(Page::Product(slug.clone()));
+                        }
+                    }
+                    catalogues[index] = slugs;
+                }
+                Err(message) => record_failure(
+                    &mut error,
+                    failure(SourceFailureReason::InvalidFeed, message),
+                ),
+            },
+            Page::Product(slug) => {
+                pages.insert(slug, Some(raw));
             }
         }
     }
@@ -237,42 +309,50 @@ where
     // Use the time at the end of the scan so a promotion that ended during
     // another product's retry cannot invalidate the whole batch in storage.
     let now = OffsetDateTime::now_utc();
+    let count = pages.len();
     let mut items = Vec::new();
-    for (slug, page) in products {
-        let Some(raw) = page else { continue };
+    let mut sold_out = Vec::new();
+    for slug in catalogues.into_iter().flatten() {
+        let Some(Some(raw)) = pages.remove(&slug) else {
+            continue;
+        };
         match product(&slug, &raw, now) {
-            Ok(Some(item)) => items.push(item),
-            Ok(None) => (),
-            Err(message) => failure = Some(message),
+            Ok(Product::Active(item)) => items.push(item),
+            Ok(Product::SoldOut) => sold_out.push(slug),
+            Ok(Product::Unrelated) => (),
+            Err(message) => record_failure(
+                &mut error,
+                failure(SourceFailureReason::InvalidFeed, message),
+            ),
         }
     }
-    log::debug!("Fanatical products={} verified={}", seen.len(), items.len());
-    // Report partial success only when we can return a confirmed giveaway.
-    // An inconclusive empty scan must never initialize the silent baseline.
-    if let Some(message) = failure {
-        if items.is_empty() {
-            return Err(message);
-        }
-        log::warn!("Fanatical: incomplete scan: {message}");
-    }
-    Ok(items)
+    log::debug!("Fanatical products={count} verified={}", items.len());
+    (items, error, sold_out)
 }
 
-#[cfg(any(windows, test))]
-fn product(slug: &str, raw: &str, now: OffsetDateTime) -> Result<Option<GiveawayItem>, String> {
+#[cfg(any(windows, target_os = "linux", test))]
+enum Product {
+    Active(GiveawayItem),
+    SoldOut,
+    Unrelated,
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn product(slug: &str, raw: &str, now: OffsetDateTime) -> Result<Product, String> {
     let data: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| "Invalid Fanatical game page")?;
     if data["unrelated"] == true {
-        return Ok(None);
+        return Ok(Product::Unrelated);
     }
     let end = parse_offer(raw, now).ok_or("Could not verify Fanatical giveaway")?;
     if end == "sold_out" {
-        return Ok(None);
+        return Ok(Product::SoldOut);
     }
     let title = data["title"]
         .as_str()
         .ok_or("Missing Fanatical game title")?;
     giveaway_scout_core::sources::fanatical_giveaway(slug, title, &end, now)
+        .map(|item| item.map_or(Product::SoldOut, Product::Active))
         .map_err(|_| "Invalid Fanatical giveaway".to_owned())
 }
 
@@ -322,8 +402,8 @@ mod tests {
     }
 
     async fn scan(
-        pages: impl IntoIterator<Item = (&'static str, Result<String, ReadFailure>)>,
-    ) -> Result<Vec<GiveawayItem>, String> {
+        pages: impl IntoIterator<Item = (&'static str, Result<String, SourceFailureReason>)>,
+    ) -> Scan {
         let mut pages = pages.into_iter();
         let deadline = Instant::now() + Duration::from_secs(88);
         let result = discover(deadline, |url, script, limit| {
@@ -347,16 +427,16 @@ mod tests {
     async fn unique_products_from_both_sorts_precede_a_single_temporary_retry() {
         let first = catalogue("Top Discount", &["slow", "breathedge", "slow"]);
         let second = catalogue("Price: Low to High", &["breathedge", "paid"]);
-        let items = scan([
+        let (items, error, _) = scan([
             ("Top Discount", Ok(first)),
             ("Price: Low to High", Ok(second)),
-            ("slow", Err(ReadFailure::Temporary)),
+            ("slow", Err(SourceFailureReason::Timeout)),
             ("breathedge", Ok(active())),
             ("paid", Ok(r#"{"unrelated":true}"#.into())),
-            ("slow", Err(ReadFailure::Temporary)),
+            ("slow", Err(SourceFailureReason::Timeout)),
         ])
-        .await
-        .unwrap();
+        .await;
+        assert_eq!(error.unwrap().reason, SourceFailureReason::Timeout);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].source_id, "breathedge:2099-12-15T14:00:00Z");
     }
@@ -365,15 +445,15 @@ mod tests {
     async fn successful_retry_preserves_distinct_products_and_catalogue_priority() {
         let first = catalogue("Top Discount", &["first", "breathedge"]);
         let second = catalogue("Price: Low to High", &["breathedge", "first"]);
-        let items = scan([
+        let (items, error, _) = scan([
             ("Top Discount", Ok(first)),
             ("Price: Low to High", Ok(second)),
-            ("first", Err(ReadFailure::Temporary)),
+            ("first", Err(SourceFailureReason::Connection)),
             ("breathedge", Ok(active())),
             ("first", Ok(active())),
         ])
-        .await
-        .unwrap();
+        .await;
+        assert_eq!(error, None);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].source_id, "first:2099-12-15T14:00:00Z");
         assert_eq!(items[1].source_id, "breathedge:2099-12-15T14:00:00Z");
@@ -383,67 +463,172 @@ mod tests {
     async fn only_fully_verified_negative_results_initialize_an_empty_baseline() {
         let first = catalogue("Top Discount", &["sold-out", "paid"]);
         let second = catalogue("Price: Low to High", &["paid"]);
-        let items = scan([
+        let (items, error, sold_out) = scan([
             ("Top Discount", Ok(first)),
             ("Price: Low to High", Ok(second)),
-            ("sold-out", Err(ReadFailure::Temporary)),
+            ("sold-out", Err(SourceFailureReason::Timeout)),
             ("paid", Ok(r#"{"unrelated":true}"#.into())),
             (
                 "sold-out",
                 Ok(r#"{"steam":true,"text":"All keys have been claimed!"}"#.into()),
             ),
         ])
-        .await
-        .unwrap();
+        .await;
+        assert_eq!(error, None);
+        assert_eq!(sold_out, ["sold-out"]);
         assert!(items.is_empty());
 
-        for error in [Err(ReadFailure::Permanent), Ok("{}".into())] {
-            let result = scan([
+        for (page, expected) in [
+            (
+                Err(SourceFailureReason::Unknown),
+                SourceFailureReason::Unknown,
+            ),
+            (Ok("{}".into()), SourceFailureReason::InvalidFeed),
+        ] {
+            let (items, error, sold_out) = scan([
                 ("Top Discount", Ok(catalogue("Top Discount", &["unknown"]))),
                 (
                     "Price: Low to High",
                     Ok(catalogue("Price: Low to High", &[])),
                 ),
-                ("unknown", error),
+                ("unknown", page),
             ])
             .await;
-            assert!(result.is_err());
+            assert!(items.is_empty() && sold_out.is_empty());
+            assert_eq!(error.unwrap().reason, expected);
         }
     }
 
     #[tokio::test]
-    async fn an_incomplete_sort_or_exhausted_budget_keeps_only_confirmed_products() {
-        let empty = scan([
-            ("Top Discount", Err(ReadFailure::Temporary)),
-            (
-                "Price: Low to High",
-                Ok(catalogue("Price: Low to High", &[])),
-            ),
+    async fn each_sort_has_one_retry_and_new_products_keep_their_own_retry() {
+        let top = "Top Discount";
+        let low = "Price: Low to High";
+        let (items, error, _) = scan([
+            (top, Err(SourceFailureReason::Timeout)),
+            (low, Err(SourceFailureReason::Connection)),
+            (top, Ok(catalogue(top, &["first"]))),
+            ("first", Err(SourceFailureReason::Connection)),
+            (low, Ok(catalogue(low, &["first", "second"]))),
+            ("second", Ok(active())),
+            ("first", Ok(active())),
         ])
         .await;
-        assert!(empty.is_err());
-        let second = catalogue("Price: Low to High", &["breathedge", "slow", "unread"]);
-        let items = scan([
-            ("Top Discount", Err(ReadFailure::Temporary)),
-            ("Price: Low to High", Ok(second)),
-            ("breathedge", Ok(active())),
-            ("slow", Err(ReadFailure::OutOfTime)),
+        assert_eq!(error, None);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].source_id, "first:2099-12-15T14:00:00Z");
+        assert_eq!(items[1].source_id, "second:2099-12-15T14:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn retry_only_the_failed_sort_without_duplicate_product_requests() {
+        let top = "Top Discount";
+        let low = "Price: Low to High";
+        let (items, error, _) = scan([
+            (top, Err(SourceFailureReason::Timeout)),
+            (low, Ok(catalogue(low, &["second"]))),
+            ("second", Ok(active())),
+            (top, Ok(catalogue(top, &["first", "second"]))),
+            ("first", Ok(active())),
         ])
-        .await
-        .unwrap();
+        .await;
+        assert_eq!(error, None);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].source_id, "first:2099-12-15T14:00:00Z");
+        assert_eq!(items[1].source_id, "second:2099-12-15T14:00:00Z");
+
+        let (items, error, _) = scan([
+            (top, Ok(catalogue(top, &[]))),
+            (low, Err(SourceFailureReason::Connection)),
+            (low, Err(SourceFailureReason::Connection)),
+        ])
+        .await;
+        assert!(items.is_empty());
+        let error = error.unwrap();
+        assert_eq!(error.source, GiveawaySource::Fanatical);
+        assert_eq!(error.reason, SourceFailureReason::Connection);
+    }
+
+    #[tokio::test]
+    async fn malformed_or_unavailable_catalogue_is_not_retried() {
+        let top = "Top Discount";
+        let low = "Price: Low to High";
+        for (page, expected) in [
+            (
+                Err(SourceFailureReason::Unknown),
+                SourceFailureReason::Unknown,
+            ),
+            (Ok(catalogue(low, &[])), SourceFailureReason::InvalidFeed),
+        ] {
+            let (items, error, _) = scan([
+                (top, page),
+                (low, Ok(catalogue(low, &["breathedge"]))),
+                ("breathedge", Ok(active())),
+            ])
+            .await;
+            assert_eq!(items.len(), 1);
+            assert_eq!(error.unwrap().reason, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_timeout_survives_partial_success_and_invalid_product() {
+        let top = "Top Discount";
+        let low = "Price: Low to High";
+        let (items, error, sold_out) = scan([
+            (top, Err(SourceFailureReason::Timeout)),
+            (low, Ok(catalogue(low, &["breathedge", "bad", "gone"]))),
+            ("breathedge", Ok(active())),
+            ("bad", Ok("{}".into())),
+            (
+                "gone",
+                Ok(r#"{"steam":true,"text":"This giveaway has ended"}"#.into()),
+            ),
+            (top, Err(SourceFailureReason::Timeout)),
+        ])
+        .await;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "Breathedge");
+        assert_eq!(error.unwrap().reason, SourceFailureReason::Timeout);
+        assert_eq!(sold_out, ["gone"]);
+    }
+
+    #[tokio::test]
+    async fn exhausted_budget_preserves_confirmed_items_and_stops_before_retries() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut calls = 0;
+        let (items, error, _) = discover(deadline, |_, _, limit| {
+            assert_eq!(limit, deadline);
+            calls += 1;
+            let call = calls;
+            async move {
+                match call {
+                    1 => Err(SourceFailureReason::Connection),
+                    2 => Ok(catalogue(
+                        "Price: Low to High",
+                        &["breathedge", "slow", "unread"],
+                    )),
+                    3 => Ok(active()),
+                    4 => std::future::pending().await,
+                    _ => panic!("a new page started after the global timeout"),
+                }
+            }
+        })
+        .await;
+        assert_eq!(calls, 4);
+        assert_eq!(items.len(), 1);
+        assert_eq!(error.unwrap().reason, SourceFailureReason::Timeout);
     }
 
     #[tokio::test]
     async fn expired_budget_starts_no_browser() {
         let mut calls = 0;
-        let result = discover(Instant::now(), |_, _, _| {
+        let (items, error, _) = discover(Instant::now(), |_, _, _| {
             calls += 1;
-            std::future::ready(Err(ReadFailure::Temporary))
+            std::future::ready(Err(SourceFailureReason::Timeout))
         })
         .await;
-        assert!(result.is_err());
+        assert!(items.is_empty());
+        assert_eq!(error.unwrap().reason, SourceFailureReason::Timeout);
         assert_eq!(calls, 0);
     }
 
@@ -478,7 +663,10 @@ mod tests {
         let ended = r#"{"steam":true,"title":"Breathedge","text":"This giveaway is sold out"}"#;
         let now = OffsetDateTime::parse("2026-12-19T10:00:00Z", &Rfc3339).unwrap();
         assert_eq!(parse_offer(ended, now).as_deref(), Some("sold_out"));
-        assert_eq!(product("breathedge", ended, now).unwrap(), None);
+        assert!(matches!(
+            product("breathedge", ended, now),
+            Ok(Product::SoldOut)
+        ));
         assert_eq!(
             parse("All keys have been claimed!", true).as_deref(),
             Some("sold_out")

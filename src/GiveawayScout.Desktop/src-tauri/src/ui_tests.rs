@@ -9,12 +9,13 @@ use std::{
 };
 
 use giveaway_scout_core::sources::{
-    EPIC_GAMES_STORE_FEED_ENDPOINT, GAMER_POWER_FEED_URL, GAMES_FOR_FARM_FEED_URL,
-    STEAM_DB_FEED_URL, STEAM_DB_STORE_REGION_URL, ZEROS_FEED_URL, epic_games_store_feed_url,
+    EPIC_GAMES_STORE_FEED_ENDPOINT, FREE_STEAM_KEYS_DLC_FEED_URL, GAMER_POWER_DLC_FEED_URL,
+    GAMER_POWER_FEED_URL, GAMES_FOR_FARM_FEED_URL, STEAM_DB_FEED_URL, STEAM_DB_STORE_REGION_URL,
+    ZEROS_FEED_URL, epic_games_store_feed_url,
 };
 use giveaway_scout_core::{
     AppSettings, GameStore, GiveawayItem, GiveawayKind, GiveawaySource, InitialSyncMode,
-    PageFetchError, PageFetcher,
+    PageFetchError, PageFetcher, SourceFailure, SourceFailureReason,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
@@ -92,11 +93,14 @@ enum Scenario {
     SteamPairs,
     MobileSkipped,
     MobileEnabled,
+    DlcGiveaway,
     FanaticalGamerPower,
     FanaticalOverlap,
     FanaticalDirect,
     FanaticalAll,
     FanaticalFailure,
+    FanaticalTimeout,
+    FanaticalConnection,
     LargeHistory,
     LargeHistoryNew,
 }
@@ -126,8 +130,15 @@ pub(crate) fn fanatical_deadline(slug: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn fanatical_items() -> Result<Vec<GiveawayItem>, String> {
-    match read_scenario(&profile().root)? {
+pub(crate) fn fanatical_items() -> Result<Vec<GiveawayItem>, SourceFailure> {
+    let failure = |reason, message| SourceFailure {
+        source: GiveawaySource::Fanatical,
+        reason,
+        message,
+    };
+    let scenario = read_scenario(&profile().root)
+        .map_err(|message| failure(SourceFailureReason::Unknown, message))?;
+    match scenario {
         Scenario::FanaticalDirect | Scenario::FanaticalAll => Ok(vec![GiveawayItem {
             source: GiveawaySource::Fanatical,
             source_id: format!("{LETTER_QUEST_SLUG}:{LETTER_QUEST_END}"),
@@ -136,9 +147,21 @@ pub(crate) fn fanatical_items() -> Result<Vec<GiveawayItem>, String> {
             store: GameStore::Steam,
             kind: GiveawayKind::Giveaway,
             mobile_platforms: Default::default(),
+            is_dlc: false,
             details: Some(LETTER_QUEST_END.into()),
         }]),
-        Scenario::FanaticalFailure => Err("UI_TEST_FANATICAL_UNAVAILABLE".into()),
+        Scenario::FanaticalFailure => Err(failure(
+            SourceFailureReason::InvalidFeed,
+            "UI_TEST_FANATICAL_INVALID".into(),
+        )),
+        Scenario::FanaticalTimeout => Err(failure(
+            SourceFailureReason::Timeout,
+            "UI_TEST_FANATICAL_TIMEOUT".into(),
+        )),
+        Scenario::FanaticalConnection => Err(failure(
+            SourceFailureReason::Connection,
+            "UI_TEST_FANATICAL_CONNECTION".into(),
+        )),
         _ => Ok(Vec::new()),
     }
 }
@@ -579,6 +602,7 @@ pub(crate) fn seed_settings() -> AppSettings {
             Some(InitialSyncMode::Silent)
         },
         language_code: Some("en".into()),
+        steam_country: epic_games_region(),
         ..AppSettings::defaults_for_epic_country(epic_games_region().as_deref())
     }
 }
@@ -813,6 +837,15 @@ impl PageFetcher for UiPageFetcher {
                 }]}})
                 .to_string())
             }
+            GAMER_POWER_DLC_FEED_URL if matches!(scenario, Scenario::DlcGiveaway) => Ok(
+                serde_json::json!([{
+                    "id": 9989, "type": "DLC", "status": "Active", "title": "Cosmetic Pack",
+                    "platforms": "PC, Steam",
+                    "instructions": "Activate a Product on Steam to redeem your Steam key.",
+                    "open_giveaway_url": "https://www.gamerpower.com/open/cosmetic-pack"
+                }]).to_string(),
+            ),
+            FREE_STEAM_KEYS_DLC_FEED_URL | GAMER_POWER_DLC_FEED_URL => Ok("[]".into()),
             GAMER_POWER_FEED_URL
                 if matches!(
                     scenario,
@@ -1037,6 +1070,9 @@ impl PageFetcher for UiPageFetcher {
 /// leave the isolated test process or contact the live source.
 pub(crate) async fn resolve_redirect(url: &str) -> Result<String, String> {
     match url {
+        "https://www.gamerpower.com/open/cosmetic-pack" => {
+            Ok("https://store.steampowered.com/app/9989/Cosmetic_Pack/".into())
+        }
         LETTER_QUEST_GAMER_POWER | LETTER_QUEST_FREE_STEAM_KEYS => Ok(format!(
             "https://www.fanatical.com/en/game/{LETTER_QUEST_SLUG}"
         )),

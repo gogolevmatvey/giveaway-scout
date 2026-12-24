@@ -53,6 +53,7 @@ fn item(source: GiveawaySource, id: u32) -> GiveawayItem {
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     }
 }
@@ -77,7 +78,7 @@ fn downgrade_to_global_only_v4(path: &std::path::Path) {
 fn first_check_of_each_source_is_independent_and_later_new_games_notify_once() {
     for mode in [InitialSyncMode::Silent, InitialSyncMode::NotifyCurrent] {
         for first in GiveawaySource::ALL {
-            if first == GiveawaySource::Fanatical && !cfg!(windows) {
+            if first == GiveawaySource::Fanatical && !cfg!(any(windows, target_os = "linux")) {
                 continue;
             }
             let second = GiveawaySource::ALL
@@ -434,7 +435,7 @@ fn metadata_write_failure_rolls_back_items_notifications_and_all_baseline_flags(
 #[test]
 fn failed_new_source_does_not_gain_a_baseline_or_block_new_items_from_a_known_source() {
     for known in GiveawaySource::ALL {
-        if known == GiveawaySource::Fanatical && !cfg!(windows) {
+        if known == GiveawaySource::Fanatical && !cfg!(any(windows, target_os = "linux")) {
             continue;
         }
         let added = GiveawaySource::ALL

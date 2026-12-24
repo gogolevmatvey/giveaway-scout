@@ -14,8 +14,8 @@ from xml.sax.saxutils import escape
 
 
 PROJECT = Path(__file__).resolve().parent.parent
-TAURI = PROJECT / "src" / "GiveawayScout.Desktop" / "src-tauri"
-TEST = "notifications::tests::linux_dbus_round_trip"
+WORKSPACE = PROJECT / "src" / "GiveawayScout.Desktop" / "src-tauri"
+TEST = "backend::notifications::tests::linux_dbus_round_trip"
 CASES = (
     "default", "open", "dismissed", "expired", "unknown", "no-actions",
     "plain-body", "sound-on", "rejected", "capabilities-error",
@@ -48,16 +48,16 @@ XML = """
 
 def build_test_binary():
     result = subprocess.run(
-        ["cargo", "test", "--locked", "--workspace", "--no-run", "--message-format=json"],
-        cwd=TAURI, check=True, stdout=subprocess.PIPE, text=True,
+        ["cargo", "test", "--locked", "-p", "giveaway-scout-gpui", "--bin", "giveaway-scout", "--no-run", "--message-format=json"],
+        cwd=WORKSPACE, check=True, stdout=subprocess.PIPE, text=True,
     )
     for line in result.stdout.splitlines():
         artifact = json.loads(line)
         if (artifact.get("reason") == "compiler-artifact"
-                and artifact.get("target", {}).get("name") == "giveaway_scout_lib"
+                and artifact.get("target", {}).get("name") == "giveaway-scout"
                 and artifact.get("executable")):
             return artifact["executable"]
-    raise RuntimeError("Cargo did not report the Giveaway Scout library test binary")
+    raise RuntimeError("Cargo did not report the GPUI test executable")
 
 
 def private_session(binary):
@@ -120,7 +120,7 @@ def private_session(binary):
                     assert body == expected_body, body
                     expected_actions = [] if self.case in ("no-actions", "capabilities-error") else ["default", "Открыть", "open", "Открыть"]
                     assert actions == expected_actions, actions
-                    assert hints.get("desktop-entry") == "Giveaway Scout", hints
+                    assert hints.get("desktop-entry") == "com.giveawayscout.desktop", hints
                     assert hints.get("suppress-sound") is (self.case != "sound-on"), hints
                     assert ("sound-name" in hints) is (self.case == "sound-on"), hints
                     if self.case == "sound-on":
@@ -143,7 +143,8 @@ def private_session(binary):
 
     desktop = Desktop()
     info = Gio.DBusNodeInfo.new_for_xml(XML)
-    registration = connection.register_object(OBJECT, info.interfaces[0], desktop.method, None, None)
+    register_object = getattr(connection, "register_object_with_closures2", connection.register_object)
+    registration = register_object(OBJECT, info.interfaces[0], desktop.method, None, None)
     try:
         for generation, case in enumerate(CASES, start=1):
             desktop.case, desktop.generation = case, generation

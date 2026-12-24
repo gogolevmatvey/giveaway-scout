@@ -29,6 +29,53 @@ fn document(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn ubuntu_updates_are_managed_by_apt_without_opening_a_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("not-created");
+    let check = document(&cli(&profile, &["update", "check"]));
+    assert_eq!(check["status"], "managedByApt");
+    assert_eq!(check["package"], "giveaway-scout-cli");
+    let install = cli(&profile, &["update", "install"]);
+    assert_eq!(install.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&install.stderr).contains("APT"));
+    assert!(!profile.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ubuntu_uses_territory_only_when_creating_the_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let show = |profile: &str, locale: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_giveaway-scout-cli"))
+            .env("LC_ALL", locale)
+            .env("LANGUAGE", "en")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .args(["--json", "--data-dir"])
+            .arg(temp.path().join(profile))
+            .args(["config", "show"])
+            .output()
+            .unwrap();
+        document(&output)
+    };
+    let neutral = show("empty", "C.UTF-8");
+    assert!(neutral["steamCountry"].is_null());
+    assert!(neutral["epicGamesCountry"].is_null());
+    let selected = show("configured", "ru_RU.UTF-8");
+    assert_eq!(selected["steamCountry"], "RU");
+    assert_eq!(selected["epicGamesCountry"], "RU");
+    document(&cli(
+        &temp.path().join("configured"),
+        &["config", "set", "steamCountry", "FR"],
+    ));
+    let later = show("configured", "ro_RO.UTF-8");
+    assert_eq!(later["steamCountry"], "FR");
+    assert_eq!(later["epicGamesCountry"], "RU");
+}
+
 #[test]
 fn explicit_startup_choice_counts_even_when_the_setting_already_matches() {
     let directory = tempfile::tempdir().unwrap();
@@ -66,6 +113,7 @@ fn item(source: GiveawaySource, id: &str, store: GameStore, url: &str) -> Giveaw
         url: url.into(),
         kind: GiveawayKind::Giveaway,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     }
 }
@@ -218,6 +266,39 @@ fn settings_round_trip_utf8_nested_intervals_and_validation() {
 }
 
 #[test]
+fn dlc_setting_and_history_survive_cli_restarts() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let key = "dlcNotificationsEnabled";
+    assert_eq!(document(&cli(profile, &["config", "show"]))[key], false);
+    document(&cli(profile, &["config", "set", key, "true"]));
+    assert_eq!(document(&cli(profile, &["config", "show"]))[key], true);
+    let offer = GiveawayItem {
+        is_dlc: true,
+        ..item(
+            GiveawaySource::GamerPower,
+            "901",
+            GameStore::Steam,
+            "https://www.gamerpower.com/open/test-901-dlc-giveaway",
+        )
+    };
+    let record = discover(&mut notifying_database(profile), &offer);
+    assert!(record.is_dlc);
+    let output = Command::new(env!("CARGO_BIN_EXE_giveaway-scout-cli"))
+        .arg("--data-dir")
+        .arg(profile)
+        .arg("history")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Steam · DLC"));
+    document(&cli(profile, &["config", "set", key, "false"]));
+    let history = document(&cli(profile, &["history"]));
+    assert_eq!(history["items"][0]["isDlc"], true);
+    assert_eq!(history["items"][0]["deliveryState"], "suppressed");
+}
+
+#[test]
 fn mobile_and_local_time_preferences_reach_history_and_read_without_changing_json_dates() {
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path();
@@ -239,6 +320,7 @@ fn mobile_and_local_time_preferences_reach_history_and_read_without_changing_jso
     let offer = GiveawayItem {
         title: "The Dark Meadow (Mobile) Giveaway".into(),
         mobile_platforms: MobilePlatforms::Both,
+        is_dlc: false,
         ..item(
             GiveawaySource::GamerPower,
             "3889",
@@ -318,7 +400,10 @@ fn fanatical_uses_platform_defaults_and_keeps_user_choice_after_invalid_input() 
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path();
     let before = document(&cli(profile, &["config", "show"]));
-    assert_eq!(before["fanaticalEnabled"], cfg!(windows));
+    assert_eq!(
+        before["fanaticalEnabled"],
+        cfg!(any(windows, target_os = "linux"))
+    );
     assert_eq!(before["sourceCheckIntervals"]["fanatical"], 60);
     document(&cli(
         profile,
@@ -466,6 +551,7 @@ fn history_filters_match_origin_detectors_store_search_and_unread_without_delive
         url: format!("https://example.invalid/{}", store.storage_name()),
         kind: GiveawayKind::Giveaway,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     });
     database

@@ -57,7 +57,7 @@ export function verifyWindowsCliImports(bytes) {
     assert(terminator > name.start && terminator < name.end, 'Invalid CLI PE import name');
     const dll = bytes.toString('ascii', name.start, terminator);
     // Setup uses this same EXE before any prerequisites have been installed.
-    assert(!redistributableDll.test(dll), `CLI and installer helper require ${dll}. Build with a static Visual C++ runtime.`);
+    assert(!redistributableDll.test(dll), `The packaged executable requires ${dll}. Build with a static Visual C++ runtime.`);
   }
   throw new Error('Missing CLI PE import descriptor terminator');
 }
@@ -73,6 +73,9 @@ export function prepareWindowsComponents(targetDirectory = process.env.CARGO_TAR
   const executable = path.join(directory, 'release/giveaway-scout-cli.exe');
   assert(fs.lstatSync(executable).isFile(), 'Build the release CLI before packaging');
   verifyWindowsCliImports(fs.readFileSync(executable));
+  const desktop = path.join(directory, 'release/giveaway-scout.exe');
+  assert(fs.lstatSync(desktop).isFile(), 'Build the GPUI binary before packaging');
+  verifyWindowsCliImports(fs.readFileSync(desktop));
   const version = JSON.parse(fs.readFileSync(path.join(tauri, 'tauri.conf.json'), 'utf8')).version;
   assert.equal(execFileSync(executable, ['--version'], { encoding: 'utf8', windowsHide: true }).trim(),
     `giveaway-scout-cli ${version}`, 'CLI and setup versions differ');

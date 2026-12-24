@@ -75,6 +75,7 @@ pub fn parse_games_for_farm(html: &str) -> Result<Vec<GiveawayItem>, SourceParse
         items.push(GiveawayItem {
             source: GiveawaySource::GamesForFarm,
             mobile_platforms: Default::default(),
+            is_dlc: false,
             source_id: relative_url.to_owned(),
             // The icons in the feed describe participation tasks. Only the
             // product buttons on the detail page identify the store.
@@ -141,6 +142,7 @@ fn hidden_item(
     Some(GiveawayItem {
         source: GiveawaySource::GamesForFarm,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         source_id: format!(
             "{HIDDEN_GAMES_FOR_FARM_ID_PREFIX}{}:{app_id}",
             kind.storage_name()

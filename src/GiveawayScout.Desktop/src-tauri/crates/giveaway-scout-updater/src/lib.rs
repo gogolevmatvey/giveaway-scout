@@ -36,6 +36,8 @@ include!(concat!(env!("OUT_DIR"), "/release_config.rs"));
 pub struct UpdateCandidate {
     pub version: String,
     pub notes: String,
+    #[serde(skip)]
+    pub notes_by_language: BTreeMap<String, String>,
     pub url: Url,
     pub signature: String,
     pub filename: String,
@@ -52,6 +54,8 @@ struct Manifest {
     version: String,
     #[serde(default)]
     notes: String,
+    #[serde(default)]
+    notes_by_language: serde_json::Value,
     platforms: BTreeMap<String, Platform>,
 }
 
@@ -218,6 +222,18 @@ pub fn parse_manifest(
     Ok(Some(UpdateCandidate {
         version: manifest.version,
         notes: manifest.notes.chars().take(MAX_NOTES_CHARS).collect(),
+        notes_by_language: ["en", "ru"]
+            .into_iter()
+            .filter_map(|lang| {
+                let text = manifest.notes_by_language.get(lang)?.as_str()?.trim();
+                (!text.is_empty()).then(|| {
+                    (
+                        lang.to_owned(),
+                        text.chars().take(MAX_NOTES_CHARS).collect(),
+                    )
+                })
+            })
+            .collect(),
         url: target.url.clone(),
         signature: target.signature.clone(),
         filename,
@@ -227,6 +243,7 @@ pub fn parse_manifest(
 async fn bounded_response(
     mut response: reqwest::Response,
     limit: usize,
+    mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<Vec<u8>, String> {
     let declared_length = response
         .headers()
@@ -246,6 +263,7 @@ async fn bounded_response(
             return Err("Update response exceeds the size limit".to_owned());
         }
         bytes.extend_from_slice(&chunk);
+        progress(bytes.len() as u64, declared_length);
     }
     Ok(bytes)
 }
@@ -272,7 +290,7 @@ pub async fn check(
         return Ok(None);
     }
     parse_manifest(
-        &bounded_response(response, MAX_MANIFEST_BYTES).await?,
+        &bounded_response(response, MAX_MANIFEST_BYTES, |_, _| {}).await?,
         current_version,
     )
 }
@@ -280,6 +298,14 @@ pub async fn check(
 pub async fn download(
     config: UpdateConfig,
     candidate: &UpdateCandidate,
+) -> Result<Vec<u8>, String> {
+    download_with_progress(config, candidate, |_, _| {}).await
+}
+
+pub async fn download_with_progress(
+    config: UpdateConfig,
+    candidate: &UpdateCandidate,
+    progress: impl FnMut(u64, Option<u64>),
 ) -> Result<Vec<u8>, String> {
     if !secure_url(&candidate.url) {
         return Err("Update package requires HTTPS".to_owned());
@@ -294,7 +320,7 @@ pub async fn download(
         .map_err(|error| error.to_string())?
         .error_for_status()
         .map_err(|error| error.to_string())?;
-    let bytes = bounded_response(response, MAX_PACKAGE_BYTES).await?;
+    let bytes = bounded_response(response, MAX_PACKAGE_BYTES, progress).await?;
     verify_download(
         config.public_key,
         &candidate.signature,
@@ -596,11 +622,18 @@ mod tests {
                 .body(b"small".to_vec())
                 .unwrap(),
         );
-        assert!(bounded_response(response, 16).await.is_err());
+        assert!(bounded_response(response, 16, |_, _| {}).await.is_err());
         let response = reqwest::Response::from(http::Response::new(vec![b'x'; 17]));
-        assert!(bounded_response(response, 16).await.is_err());
+        assert!(bounded_response(response, 16, |_, _| {}).await.is_err());
         let response = reqwest::Response::from(http::Response::new(b"small".to_vec()));
-        assert_eq!(bounded_response(response, 16).await.unwrap(), b"small");
+        let mut received = 0;
+        assert_eq!(
+            bounded_response(response, 16, |n, _| received = n)
+                .await
+                .unwrap(),
+            b"small"
+        );
+        assert_eq!(received, 5);
         let error = client_policy(reqwest::Client::builder())
             .build()
             .unwrap()

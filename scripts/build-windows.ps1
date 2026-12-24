@@ -187,23 +187,16 @@ if (-not $SkipTests) {
         "--test", (Join-Path $PSScriptRoot "prepare-github-updates.test.mjs"), (Join-Path $PSScriptRoot "installer-config.test.mjs")
     ) -WorkingDirectory $desktopDirectory
     Write-Host "Running Rust tests..."
-    Invoke-CheckedProcess -FilePath $cargo -ProcessArguments @("test", "--workspace", "--locked") -WorkingDirectory $tauriDirectory
+    Invoke-CheckedProcess -FilePath $cargo -ProcessArguments @("test", "--workspace", "--exclude", "giveaway-scout", "--locked") -WorkingDirectory $tauriDirectory
 
-    Write-Host "Running frontend tests..."
-    Invoke-CheckedProcess -FilePath $node -ProcessArguments @(".\node_modules\vitest\vitest.mjs", "run") -WorkingDirectory $desktopDirectory
 }
-
-Write-Host "Building the frontend..."
-Invoke-CheckedProcess -FilePath $node -ProcessArguments @(".\node_modules\typescript\bin\tsc", "--noEmit") -WorkingDirectory $desktopDirectory
-Invoke-CheckedProcess -FilePath $node -ProcessArguments @(".\node_modules\typescript\bin\tsc", "--noEmit", "-p", "tsconfig.node.json") -WorkingDirectory $desktopDirectory
-Invoke-CheckedProcess -FilePath $node -ProcessArguments @(".\node_modules\vite\bin\vite.js", "build") -WorkingDirectory $desktopDirectory
 
 if ($CheckOnly) {
     Write-Host "Windows checks completed. Release files were not rebuilt."
     exit 0
 }
 
-Write-Host "Building the Windows console application..."
+Write-Host "Building the GPUI desktop application and CLI..."
 $previousReleaseConfig = $env:GIVEAWAY_SCOUT_RELEASE_CONFIG
 try {
     if ($UpdaterConfig) {
@@ -213,7 +206,7 @@ try {
         Remove-Item Env:GIVEAWAY_SCOUT_RELEASE_CONFIG -ErrorAction SilentlyContinue
     }
     Invoke-CheckedProcess -FilePath $cargo -ProcessArguments @(
-        "build", "-p", "giveaway-scout-cli", "--release", "--locked"
+        "build", "-p", "giveaway-scout-gpui", "-p", "giveaway-scout-cli", "--release", "--locked"
     ) -WorkingDirectory $tauriDirectory
 }
 finally {
@@ -230,14 +223,17 @@ Invoke-CheckedProcess -FilePath $node -ProcessArguments @(
 $componentsConfig = Join-Path $targetDirectory "components-bundle.conf.json"
 
 Write-Host "Building the NSIS component installer..."
-$tauriArguments = @(".\node_modules\@tauri-apps\cli\tauri.js", "build", "--bundles", "nsis", "--config", "src-tauri\build-windows.conf.json")
+$tauriArguments = @(".\node_modules\@tauri-apps\cli\tauri.js", "bundle", "--no-binary-patching", "--bundles", "nsis", "--config", "src-tauri\build-windows.conf.json")
 if ($UpdaterConfig) { $tauriArguments += @("--config", $UpdaterConfig) }
 if ($DeferUpdaterSigning) {
     $tauriArguments += @("--config", (Join-Path $tauriDirectory "build-deferred-signing.conf.json"))
 }
 $tauriArguments += @("--config", $componentsConfig)
-$tauriArguments += @("--", "--locked")
+$guiDigest = (Get-FileHash -LiteralPath $releaseExecutable -Algorithm SHA256).Hash
 Invoke-CheckedProcess -FilePath $node -ProcessArguments $tauriArguments -WorkingDirectory $desktopDirectory
+if ((Get-FileHash -LiteralPath $releaseExecutable -Algorithm SHA256).Hash -ne $guiDigest) {
+    throw "NSIS packaging unexpectedly changed the GPUI binary."
+}
 Invoke-CheckedProcess -FilePath $node -ProcessArguments @(
     (Join-Path $PSScriptRoot "check-installer-bundle.mjs")
 ) -WorkingDirectory $desktopDirectory

@@ -21,6 +21,7 @@ fn items() -> Vec<GiveawayItem> {
                 kind: GiveawayKind::Giveaway,
                 store,
                 mobile_platforms: Default::default(),
+                is_dlc: false,
                 details: None,
             })
         })

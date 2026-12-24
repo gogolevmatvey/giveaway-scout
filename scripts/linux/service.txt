@@ -1,0 +1,39 @@
+Giveaway Scout for Ubuntu 26.04 LTS
+
+To run the installer in a terminal, open the extracted directory and run
+python3 install.py --terminal
+For the graphical checklist, run python3 install.py on the desktop.
+Install giveaway-scout-wpe to check Fanatical and the extended Epic catalogue.
+Chromium is an optional fallback for unsupported pages.
+
+The console package includes a systemd user unit. It starts disabled.
+The desktop app and CLI share one profile. Stop the running monitor before
+switching interfaces, changing CLI settings or installing an update.
+Configure the correct store countries before starting the service, for example
+giveaway-scout-cli config set steamCountry US
+giveaway-scout-cli config set epicGamesCountry US
+giveaway-scout-cli config set epicGamesStoreEnabled true
+
+systemctl --user daemon-reload
+systemctl --user enable --now giveaway-scout.service
+journalctl --user -u giveaway-scout.service -f
+systemctl --user disable --now giveaway-scout.service
+
+For a server that must keep monitoring after logout, an administrator can opt
+in to systemd user lingering using loginctl enable-linger USERNAME. This affects
+all user services for that account. The installer does not change it.
+
+Giveaway Scout для Ubuntu 26.04 LTS
+
+Распакуйте архив и выполните python3 install.py. На сервере можно запустить
+python3 install.py --terminal. Для Fanatical и расширенного каталога Epic
+нужен giveaway-scout-wpe. Chromium используется для несовместимых страниц.
+
+Служба systemd устанавливается вместе с консолью и изначально выключена.
+Перед запуском проверьте настройки стран Steam и Epic командой
+giveaway-scout-cli config show. Подставьте свои страны в примеры выше.
+Для включения и остановки службы используйте команды systemctl выше.
+Пока один монитор использует профиль, остальные команды и приложение
+не могут открыть его. Перед сменой режима или обновлением остановите монитор.
+Чтобы служба продолжала работать после выхода из SSH, администратор может
+включить loginctl enable-linger ИМЯ_ПОЛЬЗОВАТЕЛЯ для всех служб этой учётной записи.

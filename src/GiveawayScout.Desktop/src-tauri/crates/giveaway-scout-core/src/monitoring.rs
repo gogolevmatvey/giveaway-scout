@@ -15,15 +15,16 @@ tokio::task_local! {
 }
 
 use crate::{
-    Database, GiveawayItem, GiveawaySource, StorageError, parse_free_steam_keys,
+    Database, FREE_STEAM_KEYS_DLC_FEED_URL, GAMER_POWER_DLC_FEED_URL, GiveawayItem, GiveawaySource,
+    StorageError, parse_free_steam_keys, parse_free_steam_keys_dlc, parse_gamer_power_dlc,
     parse_games_for_farm, parse_givee_club, parse_zeros,
     sources::{
         EPIC_GAMES_STORE_FEED_ENDPOINT, FREE_STEAM_KEYS_FEED_URL, GAMER_POWER_FEED_URL,
         GAMES_FOR_FARM_FEED_URL, GIVEE_CLUB_FEED_URL, STEAM_DB_FEED_URL, STEAM_DB_STORE_REGION_URL,
         ZEROS_FEED_URL, epic_games_store_feed_url, fetch_zeros, parse_epic_games_store,
-        parse_gamer_power, parse_steam_db_feed, parse_steam_db_store_page,
-        parse_steam_db_store_region,
+        parse_gamer_power, parse_steam_db_feed, parse_steam_db_offer, parse_steam_db_store_region,
     },
+    storage::FeedCoverage,
 };
 
 const MAX_FEED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -85,7 +86,9 @@ impl PageFetcher for HttpPageFetcher {
             // Leave retry timing to the next scheduled check for Zeros.
             return fetch_zeros(self.timeout).await;
         }
-        if url == GAMER_POWER_FEED_URL || crate::sources::games_for_farm_page_url(url).is_some() {
+        if matches!(url, GAMER_POWER_FEED_URL | GAMER_POWER_DLC_FEED_URL)
+            || crate::sources::games_for_farm_page_url(url).is_some()
+        {
             return self.get_http_text_with_redirects(url, false).await;
         }
         if url.starts_with(EPIC_GAMES_STORE_FEED_ENDPOINT)
@@ -255,7 +258,8 @@ fn should_retry_status(status: reqwest::StatusCode) -> bool {
 fn is_empty_free_steam_keys_response(url: &str, status: reqwest::StatusCode) -> bool {
     // This API documents 204 as an empty active list. An empty 200 response, or
     // an empty response from any other source, must still fail parsing.
-    url == FREE_STEAM_KEYS_FEED_URL && status == reqwest::StatusCode::NO_CONTENT
+    matches!(url, FREE_STEAM_KEYS_FEED_URL | FREE_STEAM_KEYS_DLC_FEED_URL)
+        && status == reqwest::StatusCode::NO_CONTENT
 }
 
 fn should_retry_error(error: &reqwest::Error) -> bool {
@@ -299,6 +303,9 @@ pub enum SourceFailureReason {
         status: u16,
     },
     InvalidFeed,
+    EpicCatalogUnavailable,
+    EpicCatalogRegionUnverified,
+    DlcFeedUnavailable,
     ZerosConnectionLimit,
 }
 
@@ -390,6 +397,9 @@ pub struct MonitoringOutcome {
     pub baseline_deferred: bool,
     pub new_items: Vec<GiveawayItem>,
     pub failures: Vec<SourceFailure>,
+    /// Scheduling hints from new, eligible links. Never part of CLI JSON.
+    #[serde(skip)]
+    pub confirmation_checks: Vec<GiveawaySource>,
 }
 
 pub async fn check_source(fetcher: &impl PageFetcher, source: GiveawaySource) -> SourceCheckResult {
@@ -407,12 +417,60 @@ pub async fn check_source_in_region(
     check_feed(fetcher, source, epic_country).await
 }
 
+/// Additional feeds have independent success markers. A failed request must
+/// never initialize a baseline or discard a healthy game feed.
+pub async fn check_dlc_feed(
+    fetcher: &impl PageFetcher,
+    source: GiveawaySource,
+) -> SourceCheckResult {
+    let response = match source {
+        GiveawaySource::FreeSteamKeys => {
+            fetch_parsed(
+                fetcher,
+                FREE_STEAM_KEYS_DLC_FEED_URL,
+                source,
+                parse_free_steam_keys_dlc,
+            )
+            .await
+        }
+        GiveawaySource::GamerPower => {
+            fetch_parsed(
+                fetcher,
+                GAMER_POWER_DLC_FEED_URL,
+                source,
+                parse_gamer_power_dlc,
+            )
+            .await
+        }
+        _ => return SourceCheckResult::default(),
+    };
+    let mut result = SourceCheckResult {
+        checked_sources: vec![source],
+        ..Default::default()
+    };
+    match response {
+        Ok(items) => result.items = items,
+        Err(mut failure) => {
+            failure.message = format!("DLC: {}", failure.message);
+            failure.reason = SourceFailureReason::DlcFeedUnavailable;
+            result.failures.push(failure);
+        }
+    }
+    result
+}
+
 async fn check_feed(
     fetcher: &impl PageFetcher,
     source: GiveawaySource,
     epic_country: Option<&str>,
 ) -> SourceCheckResult {
-    let parsed = source_items(fetcher, source, epic_country).await;
+    feed_result(source, source_items(fetcher, source, epic_country).await)
+}
+
+fn feed_result(
+    source: GiveawaySource,
+    parsed: Result<Vec<GiveawayItem>, SourceFailure>,
+) -> SourceCheckResult {
     let mut result = SourceCheckResult {
         checked_sources: vec![source],
         ..Default::default()
@@ -439,7 +497,7 @@ async fn source_items(
         GiveawaySource::Fanatical => {
             return Err(SourceFailure {
                 source,
-                message: "Fanatical checks require the Windows WebView2 runtime".into(),
+                message: "Fanatical checks require the isolated browser reader".into(),
                 reason: SourceFailureReason::Unknown,
             });
         }
@@ -455,36 +513,69 @@ async fn source_items(
             })
             .await;
         }
-        GiveawaySource::SteamDb => {
-            let candidates = fetch_parsed(fetcher, STEAM_DB_FEED_URL, source, |page| {
-                parse_steam_db_feed(page, OffsetDateTime::now_utc())
-            })
-            .await?;
-            if candidates.is_empty() {
-                return Ok(Vec::new());
-            }
-            let country = fetch_parsed(
+        GiveawaySource::SteamDb => return steam_db_items(fetcher, None).await,
+    };
+    fetch_parsed(fetcher, url, source, parse).await
+}
+
+/// Return verified game listings and DLC candidates for the selected Steam
+/// market. Only a separate package proof can promote a DLC to a game.
+pub async fn check_steam_db_with_dlc(
+    fetcher: &impl PageFetcher,
+    country: &str,
+) -> SourceCheckResult {
+    feed_result(
+        GiveawaySource::SteamDb,
+        steam_db_items(fetcher, Some(country)).await,
+    )
+}
+
+async fn steam_db_items(
+    fetcher: &impl PageFetcher,
+    country: Option<&str>,
+) -> Result<Vec<GiveawayItem>, SourceFailure> {
+    let source = GiveawaySource::SteamDb;
+    if country.is_some_and(|code| !crate::models::valid_store_country(code)) {
+        return Err(SourceFailure {
+            source,
+            message: "select a valid Steam country in settings".into(),
+            reason: SourceFailureReason::Unknown,
+        });
+    }
+    let candidates = fetch_parsed(fetcher, STEAM_DB_FEED_URL, source, |page| {
+        parse_steam_db_feed(page, OffsetDateTime::now_utc())
+    })
+    .await?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The legacy, game-only helper can still be used by callers without a
+    // settings profile. Never consult the IP-derived country for a user choice.
+    let include_dlc = country.is_some();
+    let country = match country {
+        Some(code) => code.to_owned(),
+        None => {
+            fetch_parsed(
                 fetcher,
                 STEAM_DB_STORE_REGION_URL,
                 source,
                 parse_steam_db_store_region,
             )
-            .await?;
-            let mut items = Vec::new();
-            for candidate in candidates {
-                let url = candidate.verification_url(&country);
-                if let Some(item) = fetch_parsed(fetcher, &url, source, |page| {
-                    parse_steam_db_store_page(&candidate, page, OffsetDateTime::now_utc())
-                })
-                .await?
-                {
-                    items.push(item);
-                }
-            }
-            return Ok(items);
+            .await?
         }
     };
-    fetch_parsed(fetcher, url, source, parse).await
+    let mut items = Vec::new();
+    for candidate in candidates {
+        let url = candidate.verification_url(&country);
+        if let Some(item) = fetch_parsed(fetcher, &url, source, |page| {
+            parse_steam_db_offer(&candidate, page, OffsetDateTime::now_utc(), include_dlc)
+        })
+        .await?
+        {
+            items.push(item);
+        }
+    }
+    Ok(items)
 }
 
 async fn fetch_parsed<T>(
@@ -547,7 +638,16 @@ pub fn apply_source_check_in_batch(
         return Ok(MonitoringOutcome::default());
     }
 
-    if !database.tracking_initialized()? && !source_result.failures.is_empty() {
+    // A partially loaded Fanatical catalogue can contain independently
+    // verified offers. Preserve those and still report the failed sort.
+    let partial = source_result.checked_sources == [GiveawaySource::Fanatical]
+        && !source_result.failures.is_empty()
+        && !source_result.items.is_empty()
+        && source_result
+            .items
+            .iter()
+            .all(|i| i.source == GiveawaySource::Fanatical);
+    if !database.tracking_initialized()? && !source_result.failures.is_empty() && !partial {
         return Ok(MonitoringOutcome {
             check_performed: true,
             is_initial_synchronization: true,
@@ -562,24 +662,65 @@ pub fn apply_source_check_in_batch(
         .iter()
         .copied()
         .filter(|source| {
-            !source_result
-                .failures
-                .iter()
-                .any(|failure| failure.source == *source)
+            partial
+                || !source_result
+                    .failures
+                    .iter()
+                    .any(|failure| failure.source == *source)
         })
         .collect();
+    let mut confirmation_checks = Vec::new();
     let discovery = database.process_discovered_items_in_batch(
         &source_result.items,
         &successful_sources,
         batch,
+        Some(&mut confirmation_checks),
+        if partial {
+            FeedCoverage::Partial
+        } else {
+            FeedCoverage::Primary
+        },
     )?;
     Ok(MonitoringOutcome {
         check_performed: true,
         is_initial_synchronization: discovery.is_initial_synchronization,
-        baseline_deferred: false,
+        baseline_deferred: partial
+            && !database.source_tracking_initialized(GiveawaySource::Fanatical)?,
         new_items: discovery.new_items,
         failures: source_result.failures,
+        confirmation_checks,
     })
+}
+
+/// Combine independently fetched feeds while retaining the existing source
+/// schedule. Process the weekly feed first when the offer also appears in browse.
+pub fn apply_source_feeds_in_batch(
+    database: &mut Database,
+    primary: SourceCheckResult,
+    extra: Option<SourceCheckResult>,
+    batch: u64,
+) -> Result<MonitoringOutcome, StorageError> {
+    let Some(extra) = extra else {
+        return apply_source_check_in_batch(database, primary, Some(batch));
+    };
+    if extra.checked_sources != primary.checked_sources || extra.checked_sources.len() != 1 {
+        return Err(StorageError::InvalidDiscoveryBatch);
+    }
+    let mut outcome = apply_source_check_in_batch(database, primary, Some(batch))?;
+    if !extra.failures.is_empty() {
+        outcome.failures.extend(extra.failures);
+        return Ok(outcome);
+    }
+    let source = extra.checked_sources[0];
+    let discovered = database.process_discovered_items_in_batch(
+        &extra.items,
+        &[source],
+        Some(batch),
+        Some(&mut outcome.confirmation_checks),
+        FeedCoverage::Supplement(source),
+    )?;
+    outcome.new_items.extend(discovered.new_items);
+    Ok(outcome)
 }
 
 #[cfg(test)]

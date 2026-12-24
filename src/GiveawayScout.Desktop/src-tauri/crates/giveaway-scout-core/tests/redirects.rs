@@ -138,12 +138,38 @@ async fn both_steam_feeds_resolve_the_same_fanatical_game_without_visiting_the_s
 }
 
 #[tokio::test]
+async fn both_feeds_recognize_alienware_giveaways_without_visiting_the_destination() {
+    let destination = "https://na.alienwarearena.com/ucf/show/2176307/boards/contest-and-giveaways-global/Giveaway/everwind-exclusive-aw-51-game-pack-key-giveaway";
+    for wrapper in [
+        "https://www.freesteamkeys.com/open/everwind-aw-51-pack",
+        "https://www.gamerpower.com/open/everwind-aw-51-pack-steam-key-giveaway",
+    ] {
+        let transport = ScriptedTransport::new(
+            [(wrapper.to_owned(), redirect(destination))],
+            Duration::ZERO,
+        );
+        let resolver = OriginResolver::with_transport(transport.clone());
+        assert_eq!(resolver.resolve(wrapper).await.unwrap(), destination);
+        assert_eq!(transport.calls(), [wrapper]);
+    }
+}
+
+#[tokio::test]
 async fn gamer_power_lookups_keep_the_wrapper_for_unsupported_destinations() {
     let wrapper = "https://www.gamerpower.com/open/call-of-juarez-gunslinger";
     let steam = "https://store.steampowered.com/app/204450/Call_of_Juarez_Gunslinger/";
     for (location, expected) in [
         (steam, steam),
         ("https://example.com/claim", wrapper),
+        (
+            "https://gleam.io/4cb3E/free-steam-keys-of-one-gun-guy",
+            wrapper,
+        ),
+        ("https://www.alienwarearena.com/ucf/show/2176307/", wrapper),
+        (
+            "https://na.alienwarearena.com/ucf/show/2176307/boards/general/Giveaway/other",
+            wrapper,
+        ),
         ("https://www.fanatical.com/en/deals", wrapper),
         ("https://fanatical.com.example.com/en/game/game", wrapper),
         ("http://fanatical.com/en/game/game", wrapper),

@@ -183,13 +183,21 @@ impl RedirectPipeline {
             let resolved = self.resolver.resolve_batch(due).await;
             self.store_results(generation, resolved);
         }
-        // Bound total foreground latency even if a feed contains many
-        // different Fanatical URLs or another check owns the browser.
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(18),
-            self.verify_fanatical(&listings, generation, false),
-        )
-        .await;
+        // The enabled catalogue verifies its own products. A competing page
+        // lookup cannot confirm discovery and may starve the shared WebView.
+        let catalogue_enabled = self
+            .database
+            .lock()
+            .ok()
+            .and_then(|db| db.settings().ok())
+            .is_some_and(|s| s.allows_source(GiveawaySource::Fanatical));
+        if !catalogue_enabled {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(18),
+                self.verify_fanatical(&listings, generation, false),
+            )
+            .await;
+        }
         let unresolved = match self.database.lock() {
             Ok(database) => urls.iter().filter(|url| !matches!(database.cached_redirect(url), Ok(Some(entry)) if entry.url.is_some())).count() as u64,
             Err(_) => urls.len() as u64,
@@ -234,7 +242,7 @@ impl RedirectPipeline {
         }
     }
 
-    pub(crate) async fn retry_fanatical(&self) -> Vec<String> {
+    pub(crate) async fn retry_fanatical(&self) -> (Vec<String>, Vec<GiveawaySource>) {
         let generation = self.generation.load(Ordering::Acquire);
         let due = self
             .database
@@ -261,7 +269,7 @@ impl RedirectPipeline {
                 })
                 .cloned()
                 .collect(),
-            Err(_) => return vec![],
+            Err(_) => return Default::default(),
         };
         if !unresolved.is_empty() {
             let results = self.resolver.resolve_batch(unresolved).await;
@@ -269,19 +277,21 @@ impl RedirectPipeline {
         }
         self.verify_fanatical(&urls, generation, true).await;
         let Ok(mut db) = self.database.lock() else {
-            return vec![];
+            return Default::default();
         };
         if self.generation.load(Ordering::Acquire) != generation {
-            return vec![];
+            return Default::default();
         }
         let mut released = vec![];
+        let mut checks = vec![];
         for job in due {
             match db.finish_fanatical_retry(&job.id) {
-                Ok(()) => released.push(job.id),
+                Ok(Some(target)) => checks.push(target),
+                Ok(None) => released.push(job.id),
                 Err(e) => log::warn!("could not finish Fanatical retry: {e}"),
             }
         }
-        released
+        (released, checks)
     }
 
     pub(crate) async fn enrich_history(&self) {
@@ -359,7 +369,7 @@ impl RedirectPipeline {
     }
 }
 
-fn retry_due(value: Option<&str>) -> bool {
+pub(crate) fn retry_due(value: Option<&str>) -> bool {
     value
         .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
         .is_none_or(|deadline| deadline <= OffsetDateTime::now_utc())

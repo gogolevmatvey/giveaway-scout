@@ -11,7 +11,7 @@ const scenarios=[
   ['notification-titles','native notification titles keep store and type in the history captions'],
   ['data-sizes','native saved data and download progress use decimal sizes in both languages'],
   ['log-levels','(?:native log levels .*|native Windows log rotation .*|restore defaults keeps the native profile .*)'],
-  ['display-preferences','native mobile filtering and independent date and time formats'],
+  ['display-preferences','(?:native mobile filtering and independent date and time formats|native DLC notifications and history|native first setup .*|native Steam package history and independent store countries|native Demonic Mahjong history after reopening)'],
 ];
 const selected=scenarios.filter(([name])=>args.includes(`--${name}-only`));
 const switches=scenarios.map(([name])=>`--${name}-only`);
@@ -53,6 +53,11 @@ run(process.execPath,[
   '--test-reporter=junit',`--test-reporter-destination=${path.join(report,'junit.xml')}`,
   'tests/ui/native.wdio.mjs',
 ],desktop,{...environment,GIVEAWAY_SCOUT_UI_REPORT:report,GIVEAWAY_SCOUT_DOTNET:dotnet});
-if (scenario && !fs.statSync(path.join(report,scenario[0],'result.json'),{throwIfNoEntry:false})?.isFile()) {
-  throw new Error(`The ${scenario[0]} test did not produce its measurements.`);
+if (scenario) {
+  const expected=scenario[0]==='display-preferences' ? [scenario[0],'dlc','steam-packages','epic-history'] : [scenario[0]];
+  for(const name of expected) {
+    if (!fs.statSync(path.join(report,name,'result.json'),{throwIfNoEntry:false})?.isFile()) {
+      throw new Error(`The ${name} test did not produce its measurements.`);
+    }
+  }
 }

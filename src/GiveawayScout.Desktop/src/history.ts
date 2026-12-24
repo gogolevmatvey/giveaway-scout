@@ -52,15 +52,16 @@ export function notificationStoreAndOrigin(
     ? mobilePlatform
     : mobileNames[notification.mobilePlatforms ?? "none"];
   const source = normalizeSource(notification.originSource ?? notification.source);
-  if (source === "epicGamesStore") return [sourceName(source), devices].filter(Boolean).join(" · ");
+  const dlc = notification.isDlc ? "DLC" : null;
+  if (source === "epicGamesStore") return [sourceName(source), devices, dlc].filter(Boolean).join(" · ");
 
   const platform = storeNames[notification.store] ?? (devices ? null : unknownPlatform);
   const origin = notificationOriginName(notification) ?? unknownSource;
-  return [platform, devices, origin].filter(Boolean).join(" · ");
+  return [platform, devices, dlc, origin].filter(Boolean).join(" · ");
 }
 
 export function notificationDetectorNames(notification: NotificationRecord): string | null {
   const origin = notification.originSource ?? normalizeSource(notificationOriginName(notification) ?? "");
-  if (origin && origin !== "fanatical") return null;
-  return detectedSources(notification).filter(source => source !== origin).map(sourceName).join(", ") || null;
+  if (origin) return null;
+  return detectedSources(notification).map(sourceName).join(", ") || null;
 }

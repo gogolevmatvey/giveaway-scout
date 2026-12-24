@@ -7,6 +7,7 @@ Requires Linux, an unprivileged user, cc, dpkg-deb, binutils, apt-utils and gnup
 """
 
 import argparse
+import base64
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 import gzip
@@ -81,7 +82,7 @@ class AptRepositoryTests(unittest.TestCase):
             "Section: utils\nPriority: optional\nDescription: Never an application release\n"
         )
         if include_app:
-            app = directory / "usr/bin/giveaway-scout"
+            app = directory / builder.EXECUTABLES.get(package, "usr/bin/giveaway-scout")
             app.parent.mkdir(parents=True)
             shutil.copyfile(binary or cls.elf, app)
             app.chmod(0o755)
@@ -202,6 +203,58 @@ class AptRepositoryTests(unittest.TestCase):
                 thread.join(timeout=5)
                 self.assertFalse(thread.is_alive())
 
+    def test_resolute_accepts_separate_components_with_independent_browser_version(self):
+        packages = [self.fixture]
+        for suffix, version in (("cli", "0.1.0"), ("wpe", "2.54.5-1")):
+            packages.append(self.make_deb(self.case / suffix, self.case / f"{suffix}.deb",
+                                          package=f"giveaway-scout-{suffix}", version=version))
+        repo = self.prepare(suite="resolute", deb=packages)
+        client = self.apt_environment(repo, suite="resolute")
+        self.apt(client, "update")
+        self.apt(client, "download", "giveaway-scout", "giveaway-scout-cli", "giveaway-scout-wpe")
+        self.assertCountEqual([builder.digest(p) for p in client[0].glob("*.deb")],
+                              [builder.digest(p) for p in packages])
+        status = client[0] / "status"
+        status.write_text(
+            "Package: giveaway-scout-cli\nStatus: install ok installed\nPriority: optional\n"
+            f"Section: utils\nArchitecture: {self.arch}\nVersion: 0.0.1\n"
+            "Maintainer: Test <fixture@example.invalid>\nDescription: Upgrade fixture\n\n"
+        )
+        report = self.apt(client, "--simulate", "upgrade")
+        self.assertIn("Inst giveaway-scout-cli [0.0.1] (0.1.0", report)
+        self.assertNotIn("Inst giveaway-scout-wpe", report)
+        self.assertNotIn("Inst giveaway-scout ", report)
+
+    def test_signed_notes_round_trip_only_for_gui_in_real_apt(self):
+        packages = [self.fixture]
+        for suffix in ("cli", "wpe"):
+            packages.append(self.make_deb(self.case / suffix, self.case / f"{suffix}.deb",
+                                          package=f"giveaway-scout-{suffix}"))
+        en, ru = self.case / "en.txt", self.case / "ru.txt"
+        en.write_bytes(b"New in Scout\n\nPackage: example\nVersion: 9\n")
+        ru.write_bytes(("Новое в Scout\n" + "я" * 19986).encode())
+        repo = self.prepare(suite="resolute", deb=packages, notes_en=en, notes_ru=ru)
+        client = self.apt_environment(repo, suite="resolute")
+        self.apt(client, "update")
+        record = self.apt(client, "show", "giveaway-scout=0.1.0", executable="apt-cache")
+        for lang, file in (("En", en), ("Ru", ru)):
+            encoded, = re.findall(rf"^X-Scout-Notes-{lang}: (\S+)$", record, re.MULTILINE | re.IGNORECASE)
+            self.assertEqual(base64.b64decode(encoded, validate=True), file.read_bytes())
+        for name in ("giveaway-scout-cli", "giveaway-scout-wpe"):
+            self.assertNotIn("x-scout-notes-", self.apt(client, "show", name, executable="apt-cache").lower())
+
+    def test_rejects_invalid_notes_or_missing_gui(self):
+        path = self.case / "notes"
+        for invalid in (b"\xff", b"\n", b"bad\0notes", b"x" * 20001):
+            path.write_bytes(invalid)
+            with self.assertRaises(ValueError):
+                self.prepare(notes_en=path)
+            self.assertFalse((self.case / "repository").exists())
+        path.write_text("A new version")
+        cli = self.make_deb(self.case / "cli", self.case / "cli.deb", package="giveaway-scout-cli")
+        with self.assertRaisesRegex(ValueError, "GUI package"):
+            self.prepare(deb=[cli], notes_en=path)
+
     def test_real_apt_accepts_the_separate_noble_suite(self):
         repository = self.prepare(suite="noble")
         client = self.apt_environment(repository, suite="noble")
@@ -236,9 +289,14 @@ class AptRepositoryTests(unittest.TestCase):
         self.assertRegex(error, r"Hash Sum mismatch|File has unexpected size|hash.*mismatch")
 
     def test_real_apt_rejects_modified_indexes_even_with_an_unchanged_release(self):
-        repository = self.prepare()
+        notes = self.case / "notes.txt"
+        notes.write_bytes(b"Original notes")
+        repository = self.prepare(notes_en=notes)
         binary = repository / f"dists/bookworm/main/binary-{self.arch}"
-        altered = b"Package: not-the-signed-package\nVersion: 9\nArchitecture: " + self.arch.encode() + b"\n\n"
+        original = (binary / "Packages").read_bytes()
+        altered = original.replace(base64.b64encode(notes.read_bytes()), base64.b64encode(b"Modified notes"))
+        self.assertNotEqual(altered, original)
+        self.assertEqual(len(altered), len(original))
         for path in binary.rglob("*"):
             if path.is_file():
                 # Mutate both conventional and by-hash variants; otherwise APT
@@ -312,6 +370,7 @@ class AptRepositoryTests(unittest.TestCase):
                 "Filename: pool/fixture.deb\nSize: 3\nSHA256: abc\n\n").encode()
         builder.validate_index(data, package)
         for changed in (data + b"SHA256: abc\n", data.replace(b"abc", b"changed"),
+                        data + b"x-scout-notes-en: SGVsbG8=\n",
                         data.replace(b"pool/fixture.deb", b"https://untrusted.invalid/package.deb")):
             with self.subTest(changed=changed):
                 with self.assertRaisesRegex(ValueError, "Generated package index"):
@@ -351,14 +410,19 @@ class AptRepositoryTests(unittest.TestCase):
 
     def test_command_line_builds_only_a_new_local_snapshot(self):
         output = self.case / "cli snapshot"
+        notes = self.case / "notes.txt"
+        notes.write_bytes(b"Release notes")
         result = subprocess.run([
             sys.executable, "-B", str(SCRIPT), "--deb", str(self.fixture), "--suite", "bookworm",
             "--output", str(output), "--gpg-home", str(self.home), "--signing-key", self.key,
-            "--epoch", str(self.epoch),
+            "--epoch", str(self.epoch), "--notes-en", str(notes),
         ], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Nothing was published, installed", result.stdout)
         self.assertTrue((output / "dists/bookworm/InRelease").is_file())
+        index = (output / f"dists/bookworm/main/binary-{self.arch}/Packages").read_bytes()
+        self.assertIn(b"X-Scout-Notes-En: " + base64.b64encode(notes.read_bytes()), index)
+        self.assertNotIn(b"X-Scout-Notes-Ru:", index)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,7 @@
-use std::collections::HashSet;
+pub(super) mod history;
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -20,6 +23,7 @@ CREATE INDEX IF NOT EXISTS idx_epic_wrapper_identity ON epic_wrapper_identities(
 
 struct Offer {
     tracking_key: String,
+    source_id: String,
     identity: CampaignIdentity,
     slug: String,
     title: String,
@@ -97,6 +101,7 @@ pub(in crate::storage) fn is_listing(item: &GiveawayItem) -> bool {
         item.source,
         GiveawaySource::GiveeClub | GiveawaySource::GamerPower
     ) && item.store == GameStore::EpicGames
+        && !item.is_dlc
         && !item.mobile_platforms.is_mobile()
         && item.kind == GiveawayKind::Giveaway
 }
@@ -270,6 +275,7 @@ fn offers(
         "SELECT m.tracking_key,m.source_id,m.title,m.url,c.expires_at_utc,c.epic_country
          FROM campaign_members m JOIN campaigns c ON c.id=m.campaign_id
          WHERE m.source='epicGamesStore' AND m.kind='giveaway' AND m.store='epicGames'
+           AND m.mobile_platforms='none' AND NOT m.is_dlc
            AND c.expires_at_utc IS NOT NULL AND (?1 IS NULL OR c.epic_country=?1)
            AND (?2 IS NULL OR c.id=?2)",
     )?;
@@ -292,6 +298,7 @@ fn offers(
         {
             offers.push(Offer {
                 tracking_key,
+                source_id,
                 identity,
                 slug,
                 title_key: title_key(&title),
@@ -304,6 +311,55 @@ fn offers(
         }
     }
     Ok(offers)
+}
+
+// A weekly vaulted card and the game's own catalogue entry can have
+// unrelated namespaces and offer IDs. Reuse the first observed ID across
+// polls and restarts only for the exact same product and promotion window.
+#[derive(Default)]
+pub(in crate::storage) struct PromotionIds(
+    HashMap<(String, OffsetDateTime, OffsetDateTime), String>,
+);
+
+impl PromotionIds {
+    pub(in crate::storage) fn load(
+        connection: &Connection,
+        country: &str,
+    ) -> Result<Self, StorageError> {
+        let mut ids = Self::default();
+        for offer in offers(connection, Some(country), None)? {
+            ids.0
+                .insert((offer.slug, offer.start, offer.end), offer.source_id);
+        }
+        Ok(ids)
+    }
+
+    pub(in crate::storage) fn resolve(&mut self, item: &mut Cow<'_, GiveawayItem>) {
+        if item.source != GiveawaySource::EpicGamesStore
+            || item.kind != GiveawayKind::Giveaway
+            || item.store != GameStore::EpicGames
+            || item.is_dlc
+            || item.mobile_platforms.is_mobile()
+        {
+            return;
+        }
+        if let Some(start) = starts_at(&item.source_id)
+            && let Some(slug) = product_slug(&item.url)
+            && let Some(end) = item
+                .details
+                .as_deref()
+                .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
+            && start < end
+        {
+            let id = self
+                .0
+                .entry((slug, start, end))
+                .or_insert_with(|| item.source_id.clone());
+            if *id != item.source_id {
+                item.to_mut().source_id.clone_from(id);
+            }
+        }
+    }
 }
 
 fn matching_offer<'a>(offers: &'a [Offer], listing: &Listing) -> Option<&'a Offer> {
@@ -329,6 +385,32 @@ fn matching_offer<'a>(offers: &'a [Offer], listing: &Listing) -> Option<&'a Offe
     });
     let first = matching.next()?;
     matching.next().is_none().then_some(first)
+}
+
+// An unresolved redirect is not evidence that a same-titled promotion is
+// the target. A failed lookup can be recorded before the wait is created.
+fn awaiting_product(
+    transaction: &Transaction<'_>,
+    tracking: &str,
+    listing: &Listing,
+) -> Result<bool, StorageError> {
+    if product_slug(&listing.url).is_some()
+        || listing
+            .resolved_url
+            .as_deref()
+            .and_then(product_slug)
+            .is_some()
+    {
+        return Ok(false);
+    }
+    Ok(transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM origin_waits WHERE tracking_key=?1
+            AND target_source='epicGamesStore' AND target_key='')
+         OR EXISTS(SELECT 1 FROM redirect_cache WHERE original_url=?2
+            AND resolved_url IS NULL AND retry_after_utc IS NOT NULL)",
+        params![tracking, listing.url],
+        |row| row.get(0),
+    )?)
 }
 
 fn canonicalize(
@@ -416,7 +498,10 @@ pub(in crate::storage) fn reconcile_listing(
         .optional()?;
     if let Some(listing) = listing {
         let offers = offers(transaction, Some(country), None)?;
-        if let Some(offer) = matching_offer(&offers, &listing) {
+        if let Some(offer) = matching_offer(&offers, &listing)
+            && !awaiting_product(transaction, &tracking_key, &listing)?
+            && history::permits_offer(transaction, &listing.campaign_id, offer)?
+        {
             let (id, _) = attach(transaction, &listing.campaign_id, offer)?;
             return Ok((id, false));
         }
@@ -448,7 +533,7 @@ pub(in crate::storage) fn reconcile_existing(
              LEFT JOIN tracked_giveaways t ON t.tracking_key=m.tracking_key
              LEFT JOIN redirect_cache r ON r.original_url=m.url
              WHERE m.source IN ('giveeClub','gamerPower') AND m.kind='giveaway'
-                   AND m.mobile_platforms='none'
+                   AND m.mobile_platforms='none' AND NOT m.is_dlc
                    AND m.store='epicGames' AND c.origin_source IS NOT 'epicGamesStore'",
         )?;
         statement
@@ -493,6 +578,8 @@ pub(in crate::storage) fn reconcile_existing(
             title,
         };
         if let Some(offer) = matching_offer(&offers, &listing)
+            && (country.is_none() || !awaiting_product(transaction, &tracking, &listing)?)
+            && history::permits_offer(transaction, &listing.campaign_id, offer)?
             && attach(transaction, &listing.campaign_id, offer)?.1
         {
             matched.insert(offer.tracking_key.clone());

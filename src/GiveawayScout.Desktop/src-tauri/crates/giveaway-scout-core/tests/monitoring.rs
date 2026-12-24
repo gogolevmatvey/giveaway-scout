@@ -36,7 +36,10 @@ async fn plain_http_cannot_mark_fanatical_as_successfully_checked() {
     assert!(result.items.is_empty());
     assert_eq!(result.failures.len(), 1);
     assert_eq!(result.failures[0].source, source);
-    assert!(result.failures[0].message.contains("WebView2"));
+    assert_eq!(
+        result.failures[0].message,
+        "Fanatical checks require the isolated browser reader"
+    );
     let mut db = Database::open_in_memory().unwrap();
     assert!(
         apply_source_check(&mut db, result)

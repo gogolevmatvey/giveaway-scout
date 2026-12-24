@@ -80,6 +80,18 @@ export function NotificationsSettings({
         </label>
         <label className="setting-card check-setting check-setting-details">
           <input
+            id="notifications-dlc"
+            checked={settingsDraft.dlcNotificationsEnabled}
+            onChange={(event) => onDraftChange({ dlcNotificationsEnabled: event.target.checked })}
+            type="checkbox"
+          />
+          <span>
+            <strong>{t("dlcNotifications")}</strong>
+            <small>{t("dlcNotificationsHint")}</small>
+          </span>
+        </label>
+        <label className="setting-card check-setting check-setting-details">
+          <input
             id="notifications-hidden-adult-gff"
             checked={settingsDraft.gamesForFarmAdultNotificationsEnabled}
             onChange={(event) => onDraftChange({ gamesForFarmAdultNotificationsEnabled: event.target.checked })}

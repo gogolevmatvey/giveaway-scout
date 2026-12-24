@@ -11,6 +11,11 @@ description = "Shared headless monitoring runtime for Giveaway Scout"
 fanatical-diagnostics = []
 
 [dependencies]
+flate2 = "1.1"
+futures-util = { version = "0.3", features = ["sink"] }
+prost = "0.12.6"
+steam-protos = { version = "=0.1.2", default-features = false }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 giveaway-scout-core = { path = "../giveaway-scout-core" }
 fern = "0.7.1"
 log = "0.4.35"
@@ -21,8 +26,14 @@ serde_json = "1.0.157"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 tokio = { version = "~1.53.4", features = ["macros", "rt", "sync", "time"] }
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+tokio = { version = "~1.53.4", features = ["process", "io-util"] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 tempfile = "3.27.0"
+
+[target.'cfg(windows)'.dependencies]
 webview2-com = "0.39.1"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_WindowsAndMessaging"] }
 

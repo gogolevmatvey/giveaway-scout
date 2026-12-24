@@ -55,6 +55,7 @@ pub(in crate::storage) fn is_listing(item: &GiveawayItem) -> bool {
         item.source,
         GiveawaySource::FreeSteamKeys | GiveawaySource::GamerPower
     ) && item.store == GameStore::Steam
+        && !item.is_dlc
         && !item.mobile_platforms.is_mobile()
         && item.kind == GiveawayKind::Giveaway
 }
@@ -163,7 +164,7 @@ pub(in crate::storage) fn reconcile_listing(
            AND s.steam_db_enabled
            AND ((m.source='freeSteamKeys' AND s.free_steam_keys_enabled)
                 OR (m.source='gamerPower' AND s.gamer_power_enabled))
-           AND m.kind='giveaway' AND m.store='steam' AND m.mobile_platforms='none' AND c.origin_source IS NOT 'steamDb'",
+           AND m.kind='giveaway' AND m.store='steam' AND m.mobile_platforms='none' AND NOT m.is_dlc AND c.origin_source IS NOT 'steamDb'",
             [tracking],
             |row| {
                 Ok((

@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import type { AppSettings, GiveawaySource } from "./api";
 import { intervalDraft, isIntegerInRange, settingsHaveChanges } from "./settings-draft";
-import { epicGamesCountryOptions, isEpicGamesCountry } from "./epic-games-country";
+import { storeCountryOptions, isStoreCountry } from "./store-country";
 import { orderedSources } from "./source-display-order";
 
 const baseline: AppSettings = {
@@ -10,9 +10,10 @@ const baseline: AppSettings = {
   httpTimeoutSeconds: 30, httpRetryCount: 2,
   giveeClubEnabled: true, gamesForFarmEnabled: true, zerosEnabled: false, freeSteamKeysEnabled: true,
   gamerPowerEnabled: false,
-  epicGamesStoreEnabled: false, epicGamesCountry: null, steamDbEnabled: false, fanaticalEnabled: true,
+  epicGamesStoreEnabled: false, epicGamesCountry: null, steamCountry: null, steamDbEnabled: false, fanaticalEnabled: true,
   gamesForFarmAdultNotificationsEnabled: false,
   mobileGamesNotificationsEnabled: false,
+  dlcNotificationsEnabled: false,
   dateFormat: "mdy", timeFormat: "h12",
   steamNotificationsEnabled: true, epicGamesNotificationsEnabled: true, gogNotificationsEnabled: true,
   notificationSoundEnabled: true, startAtLogin: false, autostartTarget: "gui", startInTray: true, keepRunningInTray: false,
@@ -65,7 +66,7 @@ it("defaults all source interval fields to one hour and preserves distinct saved
 it.each([
   "giveeClubEnabled", "gamesForFarmEnabled", "zerosEnabled", "freeSteamKeysEnabled", "steamNotificationsEnabled",
   "gamerPowerEnabled", "epicGamesStoreEnabled", "steamDbEnabled", "fanaticalEnabled",
-  "gamesForFarmAdultNotificationsEnabled", "mobileGamesNotificationsEnabled",
+  "gamesForFarmAdultNotificationsEnabled", "mobileGamesNotificationsEnabled", "dlcNotificationsEnabled",
   "epicGamesNotificationsEnabled", "gogNotificationsEnabled", "notificationSoundEnabled", "startAtLogin",
   "keepRunningInTray", "startInTray", "automaticUpdateChecks",
 ] as const)("detects and reverses changes to %s", key => {
@@ -90,13 +91,15 @@ it("compares all 16 log level selections by value and tracks each independent ch
   }
 });
 
-it("keeps the Epic country explicit and localizes its ISO options", () => {
+it("keeps store countries independent and localizes their ISO options", () => {
   expect(settingsHaveChanges(baseline, { ...baseline, epicGamesCountry: "US" }, numbers)).toBe(true);
-  expect(isEpicGamesCountry(null)).toBe(false);
-  expect(isEpicGamesCountry("ZZ")).toBe(false);
-  expect(epicGamesCountryOptions("en")).toHaveLength(249);
-  expect(epicGamesCountryOptions("en").find(option => option.value === "US")?.label).toBe("United States");
-  expect(epicGamesCountryOptions("ru").find(option => option.value === "US")?.label).not.toBe("United States");
+  expect(settingsHaveChanges(baseline, { ...baseline, steamCountry: "US" }, numbers)).toBe(true);
+  expect(isStoreCountry(null)).toBe(false);
+  expect(isStoreCountry("ZZ")).toBe(false);
+  expect(isStoreCountry("RU")).toBe(true);
+  expect(storeCountryOptions("en")).toHaveLength(249);
+  expect(storeCountryOptions("en").find(option => option.value === "US")?.label).toBe("United States");
+  expect(storeCountryOptions("ru").find(option => option.value === "US")?.label).not.toBe("United States");
 });
 
 it("detects language changes and does not modify the baseline", () => {

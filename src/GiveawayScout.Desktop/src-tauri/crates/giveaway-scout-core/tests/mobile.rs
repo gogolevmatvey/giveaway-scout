@@ -157,6 +157,7 @@ fn epic_offer() -> GiveawayItem {
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
         mobile_platforms: MobilePlatforms::None,
+        is_dlc: false,
         details: Some((now + Duration::days(1)).format(&Rfc3339).unwrap()),
     }
 }
@@ -234,6 +235,7 @@ fn fresh_devices_correct_an_unlabelled_legacy_offer_without_replaying_it() {
     let phone = named_offer(99, "Epic Games Store, Android", "Game X");
     let old = GiveawayItem {
         mobile_platforms: MobilePlatforms::None,
+        is_dlc: false,
         ..phone.clone()
     };
     assert_eq!(discover(&mut db, &old).len(), 1);
@@ -341,6 +343,7 @@ fn migration_separates_an_old_mobile_alias_without_suppressing_the_pc_card() {
     let phone = offer(3889, "Epic Games Store, Android, iOS");
     let legacy = GiveawayItem {
         mobile_platforms: MobilePlatforms::None,
+        is_dlc: false,
         ..phone.clone()
     };
     db.cache_epic_product_link(&legacy.url, &epic.url).unwrap();
@@ -368,6 +371,7 @@ fn migration_keeps_ids_read_status_and_silent_history_then_enriches_from_fresh_f
     let phone = offer(3889, "Epic Games Store, Android, iOS");
     let legacy = GiveawayItem {
         mobile_platforms: MobilePlatforms::None,
+        is_dlc: false,
         ..phone.clone()
     };
     let mut db = Database::open(&path).unwrap();
@@ -376,6 +380,7 @@ fn migration_keeps_ids_read_status_and_silent_history_then_enriches_from_fresh_f
     let pending_id = db.pending_notifications().unwrap().remove(0).id;
     let old = GiveawayItem {
         mobile_platforms: MobilePlatforms::None,
+        is_dlc: false,
         ..offer(2, "Epic Games Store")
     };
     assert_eq!(discover(&mut db, &old).len(), 1);

@@ -1,0 +1,41 @@
+query DiscountedGames($country: String!, $start: Int!, $count: Int!) {
+  Catalog {
+    searchStore(
+      category: "games/edition/base"
+      country: $country
+      allowCountries: $country
+      locale: "en-US"
+      count: $count
+      start: $start
+      onSale: true
+      sortBy: "currentPrice"
+      sortDir: "ASC"
+    ) {
+      paging { total }
+      elements {
+        id
+        namespace
+        title
+        offerType
+        countriesBlacklist
+        countriesWhitelist
+        productSlug
+        offerMappings { pageSlug pageType }
+        catalogNs { mappings { pageSlug pageType } }
+        price(country: $country) {
+          totalPrice { originalPrice discountPrice }
+          lineOffers { appliedRules { startDate endDate } }
+        }
+        promotions {
+          promotionalOffers {
+            promotionalOffers {
+              discountSetting { discountType discountPercentage }
+              startDate
+              endDate
+            }
+          }
+        }
+      }
+    }
+  }
+}

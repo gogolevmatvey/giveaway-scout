@@ -1,0 +1,18 @@
+[Unit]
+Description=Giveaway Scout console monitor
+Documentation=man:systemctl(1)
+ConditionFileIsExecutable=/usr/bin/giveaway-scout-cli
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/giveaway-scout-cli --json watch
+Restart=on-failure
+RestartPreventExitStatus=2 3
+SuccessExitStatus=130
+RestartSec=30s
+TimeoutStopSec=15s
+KillMode=mixed
+UMask=0077
+
+[Install]
+WantedBy=default.target

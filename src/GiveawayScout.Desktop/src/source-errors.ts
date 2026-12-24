@@ -8,6 +8,9 @@ export function sourceFailureText(failure: SourceFailure, t: TFunction): string 
     case "timeout": description = t("sourceErrorTimeout"); break;
     case "connection": description = t("sourceErrorConnection"); break;
     case "invalidFeed": description = t("sourceErrorInvalidFeed"); break;
+    case "epicCatalogUnavailable": description = t("sourceErrorEpicCatalogUnavailable"); break;
+    case "epicCatalogRegionUnverified": description = t("sourceErrorEpicCatalogRegionUnverified"); break;
+    case "dlcFeedUnavailable": description = t("sourceErrorDlcFeedUnavailable"); break;
     case "zerosConnectionLimit": description = t("sourceErrorZerosConnectionLimit"); break;
     case "http": {
       const status = failure.reason.status;

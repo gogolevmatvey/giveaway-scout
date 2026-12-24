@@ -104,13 +104,13 @@ const firstLaunchMode = mode => browser.$('[data-first-launch-mode="' + mode + '
 const startupControl = name => browser.$('#first-launch-' + name);
 const firstLaunchCountryOption = code => browser.$('#first-launch-country-list').$('[data-country="' + code + '"]');
 const startupSettings = async () => browser.execute(() => {
-  const {startAtLogin,autostartTarget,startInTray,keepRunningInTray,initialSyncMode,epicGamesCountry,epicGamesStoreEnabled}=window.__uiTest.settings;
-  return {startAtLogin,autostartTarget,startInTray,keepRunningInTray,initialSyncMode,epicGamesCountry,epicGamesStoreEnabled};
+  const {startAtLogin,autostartTarget,startInTray,keepRunningInTray,initialSyncMode,steamCountry,epicGamesCountry,epicGamesStoreEnabled}=window.__uiTest.settings;
+  return {startAtLogin,autostartTarget,startInTray,keepRunningInTray,initialSyncMode,steamCountry,epicGamesCountry,epicGamesStoreEnabled};
 });
 const firstLaunchWrites = async () => browser.execute(() => window.__uiTest.calls
   .filter(call=>call.command==='update_settings')
-  .map(({args:{settings:{startAtLogin,autostartTarget,startInTray,keepRunningInTray,initialSyncMode,epicGamesCountry,epicGamesStoreEnabled}}})=>
-    ({startAtLogin,autostartTarget,startInTray,keepRunningInTray,initialSyncMode,epicGamesCountry,epicGamesStoreEnabled})));
+  .map(({args:{settings:{startAtLogin,autostartTarget,startInTray,keepRunningInTray,initialSyncMode,steamCountry,epicGamesCountry,epicGamesStoreEnabled}}})=>
+    ({startAtLogin,autostartTarget,startInTray,keepRunningInTray,initialSyncMode,steamCountry,epicGamesCountry,epicGamesStoreEnabled})));
 
 async function firstLaunchCountryViewport() {
   return browser.execute(() => {
@@ -154,6 +154,7 @@ test('first launch saves Windows and detected Epic defaults and starts a silent 
   assert.equal(await browser.$('#first-launch-title').getText(),'First setup');
   assert.equal(await startupControl('epic-enabled').isSelected(),true);
   assert.equal(await startupControl('epic-country').getAttribute('data-value'),'DE');
+  assert.equal(await startupControl('steam-country').getAttribute('data-value'),'DE');
   assert.equal(await startupControl('start-at-login').isSelected(),true);
   assert.equal(await startupControl('window').isSelected(),true);
   assert.equal(await startupControl('close-hide').isSelected(),true);
@@ -178,7 +179,7 @@ test('first launch saves Windows and detected Epic defaults and starts a silent 
   await browser.keys('Enter');
   await browser.$(firstLaunchDialog).waitForExist({reverse:true});
   const expected={startAtLogin:true,autostartTarget:'gui',startInTray:false,keepRunningInTray:true,initialSyncMode:'silent',
-    epicGamesCountry:'DE',epicGamesStoreEnabled:true};
+    steamCountry:'DE',epicGamesCountry:'DE',epicGamesStoreEnabled:true};
   assert.deepEqual(await firstLaunchWrites(),[expected]);
   assert.deepEqual(await startupSettings(),expected);
   assert.equal(await browser.execute(()=>window.__uiTest.calls.some(call=>call.command==='check_now')),false,
@@ -199,6 +200,15 @@ test('first launch preserves the Windows and Epic drafts across a failed save',a
   await startupControl('start-at-login').click();
   assert.equal(await startupControl('tray').isEnabled(),true);
   assert.equal(await startupControl('tray').isSelected(),true);
+  const steam=startupControl('steam-country');
+  await steam.click();
+  await waitForSettingFocus('first-launch-country-search');
+  assert.equal(await startupControl('title').getText(),'Steam store country');
+  await search.setValue('ru');
+  await firstLaunchCountryOption('RU').click();
+  await waitForSettingFocus('first-launch-steam-country');
+  assert.equal(await steam.getAttribute('data-value'),'RU');
+  assert.equal(await epic.isSelected(),false);
   await epic.click();
   await waitForSettingFocus('first-launch-country-search');
   await search.setValue('jp');
@@ -218,7 +228,7 @@ test('first launch preserves the Windows and Epic drafts across a failed save',a
   await browser.waitUntil(()=>browser.execute(()=>typeof window.__uiTest.finishSettingsWrite==='function'));
   await browser.keys('Enter');
   const alternative={startAtLogin:true,autostartTarget:'gui',startInTray:true,keepRunningInTray:false,
-    initialSyncMode:'notifyCurrent',epicGamesCountry:'JP',epicGamesStoreEnabled:true};
+    initialSyncMode:'notifyCurrent',steamCountry:'RU',epicGamesCountry:'JP',epicGamesStoreEnabled:true};
   assert.deepEqual(await firstLaunchWrites(),[alternative],'a pending save disables both choices');
   await browser.execute(()=>{window.__uiTest.pauseSettingsWrite=false;window.__uiTest.finishSettingsWrite();});
   await browser.$(firstLaunchDialog).$('[role="alert"]').waitForDisplayed();
@@ -226,6 +236,8 @@ test('first launch preserves the Windows and Epic drafts across a failed save',a
   assert.equal(await startupControl('close-exit').isSelected(),true);
   assert.equal(await epic.isSelected(),true);
   assert.equal(await country.getAttribute('data-value'),'JP');
+  assert.equal(await steam.getAttribute('data-value'),'RU');
+  assert.equal((await startupSettings()).steamCountry,null);
   assert.equal((await startupSettings()).initialSyncMode,null);
   assert.equal((await startupSettings()).startAtLogin,false);
   assert.equal((await startupSettings()).epicGamesCountry,null);
@@ -267,7 +279,7 @@ test('first launch lets users skip Epic without a region and cancel country sele
   await dialog.waitForExist({reverse:true});
   assert.deepEqual(await firstLaunchWrites(),[
     {startAtLogin:false,autostartTarget:'gui',startInTray:false,keepRunningInTray:true,initialSyncMode:'silent',
-      epicGamesCountry:null,epicGamesStoreEnabled:false},
+      steamCountry:null,epicGamesCountry:null,epicGamesStoreEnabled:false},
   ]);
 });
 
@@ -306,6 +318,7 @@ test('an unfinished existing profile only chooses the first check mode and keeps
   await browser.$(firstLaunchDialog).waitForDisplayed();
   assert.equal(await startupControl('start-at-login').isExisting(),false);
   assert.equal(await startupControl('epic-country').isExisting(),false);
+  assert.equal(await startupControl('steam-country').isExisting(),false);
   assert.equal(await startupControl('epic-enabled').isExisting(),false);
   assert.equal(await firstLaunchMode('silent').isDisplayed(),true);
   const previous=await startupSettings();
@@ -431,6 +444,35 @@ test('first-launch controls are reachable on narrow and standard windows in Engl
     }
   } finally {await browser.setWindowSize(original.width,original.height);}
 },{timeout:90_000});
+
+test('GUI-only startup keeps a removed console preference until explicitly enabled',async()=>{
+  await browser.url(server.url+'?removedCli');
+  await browser.$('.header-button').waitForEnabled();
+  const original=await startupSettings();
+  assert.equal(original.autostartTarget,'cli');
+  const openApplication=async language=>{
+    await browser.$('.header-button').click();
+    await selectSettingsSection('application');
+    assert.equal(await browser.$('#autostart-target, #autostart-target-hint').isExisting(),false);
+    assert.deepEqual(await browser.execute(()=>Array.from(
+      document.querySelectorAll('#settings-panel-application .segmented-control button'),button=>button.lang)),['en','ru']);
+    assert.equal(await browser.$('#settings-panel-application button[lang="'+language+'"]').getAttribute('aria-pressed'),'true');
+    assert.equal(await browser.$('#start-at-login').isSelected(),false);
+    assert.equal(await browser.$('#start-at-login').isEnabled(),true);
+    assert.equal(await browser.$('#start-in-tray').isEnabled(),false);
+  };
+  await openApplication('en');
+  await browser.$('#settings-panel-application button[lang="ru"]').click();
+  await saveOrCloseSettings();
+  assert.deepEqual(await startupSettings(),original);
+  await openApplication('ru');
+  await browser.$('#start-at-login').scrollIntoView({block:'center'});
+  await browser.$('#start-at-login').click();
+  assert.equal(await browser.$('#start-in-tray').isEnabled(),true);
+  await browser.$('#start-in-tray').click();
+  await saveOrCloseSettings();
+  assert.deepEqual(await startupSettings(),{...original,startAtLogin:true,autostartTarget:'gui',startInTray:true});
+});
 
 test('autostart select supports keyboard and Escape before closing settings',async()=>{
   await browser.$('.header-button').click();
@@ -1715,6 +1757,55 @@ test('GamerPower records retain provider attribution and the store in history',a
   assert.equal(await details.getText(),'Steam · GamerPower · Giveaway');
 });
 
+test('Steam games on DLC pages keep a localized claim line and an independent store country',async()=>{
+  await browser.url(server.url+'?steamPackage');
+  const card=browser.$('[data-notification-id="steam-package"]');
+  await card.waitForDisplayed();
+  assert.equal(await card.$('strong').getText(),'Train Simulator Classic');
+  assert.equal(await card.$('small:not(.history-claim-page)').getText(),'Steam · GamerPower · Giveaway');
+  assert.equal(await card.$('.history-claim-page').getText(),'Claim on the page for The Holiday Express');
+  assert.equal(await card.$('.history-expiry').getAttribute('datetime'),'2027-01-04T18:00:00Z');
+  await browser.$('.header-button').click();
+  await selectSettingsSection('sources');
+  assert.equal(await browser.$('#source-enabled-steamDb').isSelected(),false);
+  await browser.$('#steam-country').click();
+  const option=browser.$('[role="option"][data-value="RU"]');
+  await option.scrollIntoView({block:'center'});
+  await option.click();
+  assert.equal(await browser.$('#epic-games-country').getAttribute('data-value'),'');
+  assert.equal((await startupSettings()).steamCountry,null);
+  await selectSettingsSection('application');
+  await browser.$('button=Русский').click();
+  await saveOrCloseSettings();
+  assert.equal((await startupSettings()).steamCountry,'RU');
+  assert.equal((await startupSettings()).epicGamesCountry,null);
+  assert.equal(await card.$('.history-claim-page').getText(),'Получить на странице The Holiday Express');
+  await clickCardArea('[data-notification-id="steam-package"] .history-claim-page');
+  await browser.waitUntil(()=>browser.execute(()=>window.__uiTest.calls.some(
+    call=>call.command==='open_notification'&&call.args.notificationId==='steam-package')));
+});
+
+test('DLC history remains labeled when the filter is off, and changing it does not enable mobile offers',async()=>{
+  await browser.url(server.url+'?gamerPower&dlc');
+  const details=browser.$('[data-notification-id="gamerpower-1"] small');
+  await details.waitForDisplayed();
+  assert.equal(await browser.$('.history-claim-page').isExisting(),false);
+  for(const enabled of [false,true]) {
+    assert.equal(await details.getText(),'Steam · DLC · GamerPower · Giveaway');
+    await browser.$('.header-button').click();
+    await selectSettingsSection('notifications');
+    const toggle=browser.$('#notifications-dlc');
+    await toggle.scrollIntoView({block:'center'});
+    assert.equal(await toggle.isSelected(),enabled);
+    await toggle.click();
+    assert.equal(await browser.$('#notifications-mobile-games').isSelected(),false);
+    assert.equal(await browser.execute(()=>window.__uiTest.settings.dlcNotificationsEnabled),enabled);
+    await saveOrCloseSettings();
+    assert.equal(await browser.execute(()=>window.__uiTest.settings.dlcNotificationsEnabled),!enabled);
+  }
+  assert.equal(await details.getText(),'Steam · DLC · GamerPower · Giveaway');
+});
+
 test('history shows a supported origin without detector attribution and keeps unread markers beside titles',async()=>{
   await browser.url(server.url+'?merged');
   await browser.$('[data-notification-id="merged-1"]').waitForDisplayed();
@@ -2231,6 +2322,7 @@ test('restore defaults repairs invalid drafts, supports retry and applies only o
     assert.equal(await browser.$('#source-enabled-'+source).isSelected(),true);
   }
   assert.equal(await browser.$('#epic-games-country').getAttribute('data-value'),'DE');
+  assert.equal(await browser.$('#steam-country').getAttribute('data-value'),'RU');
   for(const source of sourceIds) assert.equal(await browser.$(`#check-interval-${source}`).getValue(),'60');
   await selectSettingsSection('diagnostics');
   for(const key of ['error','warn','info','debug']) assert.equal(await browser.$('#log-level-'+key).isSelected(),true);
@@ -2258,7 +2350,7 @@ test('restore defaults repairs invalid drafts, supports retry and applies only o
     httpTimeoutSeconds:30,httpRetryCount:2,zerosEnabled:true,gamerPowerEnabled:true,steamDbEnabled:true,fanaticalEnabled:true,
     epicGamesCountry:'DE',epicGamesStoreEnabled:true,
     startAtLogin:false,startInTray:false,automaticUpdateChecks:true,gamesForFarmAdultNotificationsEnabled:true,
-    mobileGamesNotificationsEnabled:false,dateFormat:'mdy',timeFormat:'h12',
+    mobileGamesNotificationsEnabled:false,dlcNotificationsEnabled:false,dateFormat:'mdy',timeFormat:'h12',
     languageCode:await browser.execute(()=>navigator.language.toLowerCase().startsWith('ru')?'ru':'en'),
     logLevels:{error:true,warn:true,info:true,debug:true},
     logMaxFileSizeMb:5,logFileCount:3,logDirectory:null,

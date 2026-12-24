@@ -10,20 +10,27 @@ const exampleDateTime = new Date(2026, 11, 18, 18, 5);
 interface ApplicationSettingsProps {
   hidden: boolean;
   isDevelopment: boolean;
+  cliAutostartAvailable: boolean;
   settingsDraft: AppSettings;
   onDraftChange: (changes: Partial<AppSettings>) => void;
 }
 
-export function ApplicationSettings({ hidden, isDevelopment, settingsDraft, onDraftChange }: ApplicationSettingsProps) {
+export function ApplicationSettings({
+  hidden, isDevelopment, cliAutostartAvailable, settingsDraft, onDraftChange,
+}: ApplicationSettingsProps) {
   const { t } = useTranslation();
+  const startsGui = settingsDraft.startAtLogin && settingsDraft.autostartTarget === "gui";
+  const startsCli = settingsDraft.startAtLogin && settingsDraft.autostartTarget === "cli" && cliAutostartAvailable;
   return (
     <section className="settings-panel" role="tabpanel" id="settings-panel-application"
       aria-labelledby="settings-tab-application" hidden={hidden}>
       <div className="settings-group setting-card-block" role="group" aria-labelledby="language-heading">
         <h3 id="language-heading" className="setting-card-heading">{t("language")}</h3>
         <div className="segmented-control">
-          {(["ru", "en"] as const).map((language) => (
+          {(["en", "ru"] as const).map((language) => (
             <button
+              lang={language}
+              aria-pressed={settingsDraft.languageCode === language}
               className={settingsDraft.languageCode === language ? "active" : ""}
               key={language}
               onClick={() =>
@@ -83,9 +90,15 @@ export function ApplicationSettings({ hidden, isDevelopment, settingsDraft, onDr
         >
           <input
             id="start-at-login"
-            checked={settingsDraft.startAtLogin}
+            checked={startsGui || startsCli}
             disabled={isDevelopment}
-            onChange={event => onDraftChange({ startAtLogin: event.target.checked })}
+            onChange={event => {
+              const startAtLogin = event.target.checked;
+              // Keep a removed CLI preference until the user explicitly enables startup again.
+              onDraftChange(startAtLogin && !cliAutostartAvailable
+                ? { startAtLogin, autostartTarget: "gui" }
+                : { startAtLogin });
+            }}
             type="checkbox"
           />
           <span>
@@ -99,26 +112,28 @@ export function ApplicationSettings({ hidden, isDevelopment, settingsDraft, onDr
             </small>
           </span>
         </label>
-        <SettingCard controlId="autostart-target" title={t("autostartTarget")}
-          description={<small id="autostart-target-hint" className="setting-hint">{t("autostartTargetHint")}</small>}>
-          <Select<"gui" | "cli">
-            id="autostart-target"
-            label={t("autostartTarget")}
-            describedBy="autostart-target-hint"
-            disabled={isDevelopment}
-            value={settingsDraft.autostartTarget}
-            onValueChange={(autostartTarget) => onDraftChange({ autostartTarget })}
-            options={[
-              { value: "gui", label: t("autostartTargetGui") },
-              { value: "cli", label: t("autostartTargetCli") },
-            ]}
-          />
-        </SettingCard>
-        <label className={`setting-card check-setting check-setting-details ${!settingsDraft.startAtLogin || settingsDraft.autostartTarget === "cli" ? "disabled" : ""}`}>
+        {cliAutostartAvailable && (
+          <SettingCard controlId="autostart-target" title={t("autostartTarget")}
+            description={<small id="autostart-target-hint" className="setting-hint">{t("autostartTargetHint")}</small>}>
+            <Select<"gui" | "cli">
+              id="autostart-target"
+              label={t("autostartTarget")}
+              describedBy="autostart-target-hint"
+              disabled={isDevelopment}
+              value={settingsDraft.autostartTarget}
+              onValueChange={(autostartTarget) => onDraftChange({ autostartTarget })}
+              options={[
+                { value: "gui", label: t("autostartTargetGui") },
+                { value: "cli", label: t("autostartTargetCli") },
+              ]}
+            />
+          </SettingCard>
+        )}
+        <label className={`setting-card check-setting check-setting-details ${startsGui ? "" : "disabled"}`}>
           <input
             id="start-in-tray"
             checked={settingsDraft.startInTray}
-            disabled={!settingsDraft.startAtLogin || settingsDraft.autostartTarget === "cli"}
+            disabled={!startsGui}
             onChange={(event) => onDraftChange({ startInTray: event.target.checked })}
             type="checkbox"
           />

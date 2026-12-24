@@ -1,0 +1,113 @@
+Ubuntu 26.04 Desktop and Server acceptance
+
+For an existing test kit, set work to its absolute path and skip the build:
+
+    work=$(realpath ./ubuntu-26.04-amd64)
+    (cd "$work" && sha256sum --quiet -c SHA256SUMS)
+
+For new builds made with extracted Ubuntu XKB runtime packages, add
+--sysroot /absolute/path/to/sysroot to both build.py commands. The directory
+must contain the two runtime DEBs and their extracted usr/lib tree.
+
+Run the following from the project root on an Ubuntu 26.04 build machine.
+Use a fresh output directory and Linux x64 binaries. Required tools include
+python3, dpkg-dev, binutils, apt-utils, gnupg and gpgv. This procedure never
+needs production keys. Keep the two signed test repositories together.
+The private test key exists only while generating the two snapshots. Their
+indexes expire in three days.
+
+    bin="$HOME/.cache/giveaway-scout/target-linux-x64/release"
+    work=$(mktemp -d)
+    python3 -B scripts/linux/build.py --gui "$bin/giveaway-scout" --cli "$bin/giveaway-scout-cli" \
+        --version 1.5.0~test1 --output "$work/previous"
+    python3 -B scripts/linux/build.py --gui "$bin/giveaway-scout" --cli "$bin/giveaway-scout-cli" \
+        --version 1.5.0~test2 --output "$work/current" --previous "$work/previous" \
+        --wizard --local-test-repo
+    for role in desktop server; do
+        python3 -B scripts/linux/accept_vm.py --packages "$work/current" --role "$role"
+    done
+
+These two package revisions exercise APT transactions using the same build.
+For cross-version testing, pass real previous binaries to the first command and
+choose their correct Debian version. A successful package downgrade alone cannot
+prove compatibility with an earlier database schema. Never use a real profile.
+
+The wizard offers the desktop and console. Pass --wpe with an independently
+built giveaway-scout-wpe DEB to include it in the APT snapshot. The wizard
+leaves the installed browser untouched.
+
+To exercise the update banner in a disposable Ubuntu Desktop guest, add
+--apt-url http://127.0.0.1:18765/ --notes-en FILE --notes-ru FILE to the
+second build. The optional notes are UTF-8 text in the signed package index.
+The wizard then offers a separate repository configuration package with the
+public key for this test only. Start from a clean guest for each new test key.
+Do not install this repository on the host. A fresh wizard preselects it,
+while an upgrade respects an earlier opt-out. Removing the repository must
+leave installed application packages intact.
+
+Install the previous release GUI and the configuration DEB from the second
+wizard. Serve apt-test locally inside the guest using the following command.
+
+    python3 -m http.server 18765 --bind 127.0.0.1 --directory apt-test
+
+Run the installed release binary from a normal desktop user session with
+isolated HOME and XDG directories. A custom --data-dir, development build
+or UI test binary intentionally disables updates. Verify the prompt in both
+languages, dismissal for just that version, manual checks with automatic
+checks off and cancellation. Only confirmation may request authorization.
+Verify the new dpkg version, preserved profile and absence of another prompt
+after restart. Stop the test HTTP server and restore the guest checkpoint.
+To test the wizard interactively, extract the tar.xz in a clean VM and run
+python3 install.py --lang en
+or
+python3 install.py --terminal --lang ru
+
+The following SSH commands perform real installations on disposable guests.
+Use dedicated unprivileged test accounts with sudo, active systemd user managers
+and up-to-date Ubuntu package lists, with no installed Scout components.
+Verify the host keys and prepare a VM checkpoint before testing.
+Supply your existing SSH aliases in place of scout-desktop and scout-server.
+
+    for role in desktop server; do
+        guest="scout-$role"
+        remote=$(ssh -o StrictHostKeyChecking=yes "$guest" 'mktemp -d /tmp/scout-packages-XXXXXXXX') || break
+        [[ "$remote" =~ ^/tmp/scout-packages-[a-zA-Z0-9]{8}$ ]] || break
+        scp -o StrictHostKeyChecking=yes -r scripts/linux/accept_vm.py \
+            "$work/current/apt-before" "$work/current/apt-test" "$guest:$remote/" || break
+        ssh -o StrictHostKeyChecking=yes -t "$guest" \
+            "python3 -I -B '$remote/accept_vm.py' --role '$role' --packages '$remote' --install-in-vm" || break
+    done
+
+The script reads both signed snapshots with a private APT configuration
+before installing the verified local DEBs. No new keyring or repository is
+added to the guest system. Review dependency changes at each sudo prompt.
+The test installs the old package, upgrades, rolls back explicitly and upgrades
+again. The final package and its dependencies remain installed for manual tests.
+The desktop test checks the launcher and D-Bus service. Check the real desktop
+window, tray, notifications and activation in a graphical session afterwards.
+The server test checks the disabled user unit, isolated XDG profile, preserved
+countries, profile lock and SIGTERM shutdown. It starts the installed service
+with external sockets blocked. It never enables autostart or lingering.
+Save the results before restoring the disposable VM checkpoint.
+
+Existing test installation
+
+For a guest with an earlier revision of the same debug build, transfer the new
+accept_vm.py, apt-before and apt-test together as above. Close Scout first. The
+user service must already be stopped and disabled without custom overrides.
+For example, on a desktop guest with 1.5.0~test2 installed and the transferred
+files in the current directory, run the following command over interactive SSH.
+
+    python3 -I -B ./accept_vm.py --role desktop --packages . --install-in-vm --upgrade-from '1.5.0~test2'
+
+Use --role server on the CLI guest. For a complete local kit use --packages
+./current instead. The expected version must be older than the first test
+revision. Its installed executable must match that first revision byte for
+byte. The second test revision must contain a different executable. The check
+refuses other Scout components, active monitors and package removals. Each
+installed executable is compared with the SHA256 of the corresponding file
+from the verified DEB after each step.
+
+For a debug-to-release CLI test, both XDG locations point to one temporary
+database. This tests schema and settings continuity within that fixture. It
+does not move any existing profile between development and production.

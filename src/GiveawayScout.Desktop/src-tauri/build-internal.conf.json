@@ -1,7 +1,16 @@
 {
-  "build": { "beforeBuildCommand": "" },
+  "build": {
+    "beforeBuildCommand": ""
+  },
   "bundle": {
     "createUpdaterArtifacts": false,
-    "macOS": { "signingIdentity": "-" }
+    "windows": {
+      "nsis": {
+        "template": "installer/components.nsi"
+      },
+      "webviewInstallMode": {
+        "type": "skip"
+      }
+    }
   }
 }

@@ -3,11 +3,14 @@ use std::{collections::HashSet, sync::LazyLock};
 use scraper::{Html, Selector};
 use serde::Deserialize;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
-use url::Url;
 
-use crate::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource};
+use crate::{
+    GameStore, GiveawayItem, GiveawayKind, GiveawaySource,
+    steam_offers::{catalog_url, single_app},
+    steam_store_app_id,
+};
 
-use super::{SourceParseError, normalize_text};
+use super::SourceParseError;
 
 pub const STEAM_DB_FEED_URL: &str = "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=did%3Aplc%3A5rpt2nfpjlfmrncbbrgoucm5&filter=posts_no_replies&limit=60";
 pub const STEAM_DB_STORE_REGION_URL: &str = "https://store.steampowered.com/?l=english";
@@ -15,7 +18,6 @@ pub const STEAM_DB_STORE_REGION_URL: &str = "https://store.steampowered.com/?l=e
 const FEED: &str = "SteamDB";
 const AUTHOR: &str = "did:plc:5rpt2nfpjlfmrncbbrgoucm5";
 const STORE_HOST: &str = "store.steampowered.com";
-const STORE_ITEMS_URL: &str = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/";
 const MAX_ANNOUNCEMENT_AGE: Duration = Duration::days(30);
 static STORE_CONFIG: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse("#application_config[data-config]").expect("valid storefront config selector")
@@ -33,15 +35,7 @@ impl SteamDbCandidate {
     }
 
     pub fn verification_url(&self, country: &str) -> String {
-        let query = serde_json::json!({
-            "ids": [{ "appid": self.app_id }],
-            "context": { "language": "english", "country_code": country },
-            "data_request": { "include_all_purchase_options": true },
-        });
-        let mut url = Url::parse(STORE_ITEMS_URL).expect("valid Steam catalog endpoint");
-        url.query_pairs_mut()
-            .append_pair("input_json", &query.to_string());
-        url.into()
+        catalog_url(&[self.app_id], country)
     }
 }
 
@@ -105,64 +99,6 @@ struct StoreConfig {
     country: String,
 }
 
-#[derive(Deserialize)]
-struct StoreResponse {
-    response: StoreItems,
-}
-
-#[derive(Deserialize)]
-struct StoreItems {
-    store_items: Vec<StoreItem>,
-}
-
-#[derive(Deserialize)]
-struct StoreItem {
-    id: u64,
-    item_type: u32,
-    appid: Option<u64>,
-    success: u32,
-    visible: bool,
-    #[serde(rename = "type")]
-    app_type: Option<u32>,
-    name: Option<String>,
-    #[serde(
-        default,
-        rename = "unvailable_for_country_restriction",
-        alias = "unavailable_for_country_restriction"
-    )]
-    unavailable_for_country_restriction: bool,
-    #[serde(default)]
-    is_coming_soon: bool,
-    best_purchase_option: Option<PurchaseOption>,
-    #[serde(default)]
-    purchase_options: Vec<PurchaseOption>,
-}
-
-#[derive(Deserialize)]
-struct PurchaseOption {
-    packageid: Option<u64>,
-    #[serde(default)]
-    is_free_to_keep: bool,
-    free_to_keep_ends: Option<i64>,
-    final_price_in_cents: Option<StorePrice>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StorePrice {
-    Integer(i64),
-    Text(String),
-}
-
-impl StorePrice {
-    fn is_zero(&self) -> bool {
-        match self {
-            Self::Integer(price) => *price == 0,
-            Self::Text(price) => price == "0",
-        }
-    }
-}
-
 pub fn parse_steam_db_feed(
     page: &str,
     now: OffsetDateTime,
@@ -196,7 +132,8 @@ pub fn parse_steam_db_feed(
         candidates.extend(
             links
                 .chain(embedded_link)
-                .filter_map(steam_app_id)
+                .filter_map(steam_store_app_id)
+                .filter(|&id| u32::try_from(id).is_ok())
                 .map(|app_id| SteamDbCandidate {
                     app_id,
                     announced_at,
@@ -230,77 +167,29 @@ pub fn parse_steam_db_store_page(
     page: &str,
     now: OffsetDateTime,
 ) -> Result<Option<GiveawayItem>, SourceParseError> {
-    let reply: StoreResponse = serde_json::from_str(page)
-        .map_err(|error| invalid(format!("unexpected Steam catalog response: {error}")))?;
-    let [app] = reply.response.store_items.as_slice() else {
-        return Err(invalid("expected one Steam catalog item"));
+    parse_steam_db_offer(candidate, page, now, false)
+}
+
+pub(crate) fn parse_steam_db_offer(
+    candidate: &SteamDbCandidate,
+    page: &str,
+    now: OffsetDateTime,
+    include_dlc: bool,
+) -> Result<Option<GiveawayItem>, SourceParseError> {
+    let app = single_app(page)?;
+    let is_dlc = match app.available_type(candidate.app_id)? {
+        Some(0) => false,
+        Some(4) if include_dlc => true,
+        _ => return Ok(None),
     };
-    if app.item_type != 0 || app.id != candidate.app_id {
-        return Err(invalid("Steam catalog item did not match the announcement"));
-    }
-    if app.unavailable_for_country_restriction || (!app.visible && app.success == 15) {
-        return Ok(None);
-    }
-    if app.success != 1 || app.appid != Some(candidate.app_id) {
-        return Err(invalid("Steam did not return the announced application"));
-    }
-    if !app.visible || app.is_coming_soon {
-        return Ok(None);
-    }
-    let app_type = app
-        .app_type
-        .ok_or_else(|| invalid("Steam did not report an application type"))?;
-    if app_type != 0 {
-        return Ok(None);
-    }
-
-    let mut active = None;
-    for option in app
-        .purchase_options
-        .iter()
-        .chain(app.best_purchase_option.iter())
-    {
-        if !option.is_free_to_keep {
-            continue;
-        }
-        let deadline = option
-            .free_to_keep_ends
-            .and_then(|epoch| OffsetDateTime::from_unix_timestamp(epoch).ok())
-            .ok_or_else(|| invalid("Steam did not report a valid Free to Keep deadline"))?;
-        if deadline <= now {
-            continue;
-        }
-        if !option
-            .final_price_in_cents
-            .as_ref()
-            .is_some_and(StorePrice::is_zero)
-        {
-            return Err(invalid(
-                "Steam Free to Keep package does not have a zero price",
-            ));
-        }
-        let package_id = option
-            .packageid
-            .filter(|&id| id > 0)
-            .ok_or_else(|| invalid("Steam did not identify the Free to Keep package"))?;
-        let offer = (package_id, deadline);
-        if active.is_some_and(|previous| previous != offer) {
-            return Err(invalid("conflicting active Steam Free to Keep packages"));
-        }
-        active = Some(offer);
-    }
-
-    let Some((package_id, deadline)) = active else {
+    let Some((package_id, deadline)) = app.free_to_keep(now)? else {
         return Ok(None);
     };
-    let title = app
-        .name
-        .as_deref()
-        .and_then(|name| normalize_text(std::iter::once(name)))
-        .ok_or_else(|| invalid("Steam did not report a game title"))?;
+    let title = app.title()?;
     Ok(Some(GiveawayItem {
         source: GiveawaySource::SteamDb,
         mobile_platforms: Default::default(),
+        is_dlc,
         source_id: format!("{}:{package_id}", candidate.app_id),
         title,
         url: candidate.store_url(),
@@ -321,35 +210,8 @@ fn is_announcement(text: &str) -> bool {
         .trim()
         .to_ascii_lowercase();
     text.starts_with("new free to keep game giveaway on steam:")
+        || text.starts_with("new free to keep dlc giveaway on steam:")
         || text.contains(" is free to keep on steam")
-}
-
-fn steam_app_id(link: &str) -> Option<u64> {
-    let url = Url::parse(link).ok()?;
-    if url.scheme() != "https"
-        || url.host_str() != Some(STORE_HOST)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-    {
-        return None;
-    }
-    let mut path = url.path_segments()?;
-    if path.next()? != "app" {
-        return None;
-    }
-    positive_id(path.next()?)
-}
-
-fn positive_id(value: &str) -> Option<u64> {
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    value
-        .parse::<u32>()
-        .ok()
-        .filter(|&id| id > 0)
-        .map(u64::from)
 }
 
 fn invalid(message: impl Into<String>) -> SourceParseError {

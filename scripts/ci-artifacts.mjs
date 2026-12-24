@@ -11,7 +11,6 @@ export const pinnedNodeVersion = '26.15.1';
 export const targets = Object.freeze({
   'windows-x86_64': { platform:'win32', arch:'x64', rust:'x86_64-pc-windows-msvc' },
   'windows-aarch64': { platform:'win32', arch:'arm64', rust:'aarch64-pc-windows-msvc' },
-  'darwin-aarch64': { platform:'darwin', arch:'arm64', rust:'aarch64-apple-darwin' },
   'linux-x86_64': { platform:'linux', arch:'x64', rust:'x86_64-unknown-linux-gnu' },
   'linux-aarch64': { platform:'linux', arch:'arm64', rust:'aarch64-unknown-linux-gnu' },
 });
@@ -34,6 +33,10 @@ export function requireRunner(id, runnerArchitecture) {
     'GitHub runner hardware must match the native target; QEMU is not acceptance');
 }
 
+export function requirePackagingTarget(id) {
+  assert.equal(targets[id]?.arch, 'x64', 'Only Windows and Ubuntu x64 candidates can be packaged');
+}
+
 export function binaryTarget(bytes) {
   if (bytes.length >= 64 && bytes.subarray(0,4).equals(Buffer.from([0x7f,69,76,70]))) {
     assert.equal(bytes[4],2,'ELF64 required'); assert.equal(bytes[5],1,'Little endian required');
@@ -45,18 +48,18 @@ export function binaryTarget(bytes) {
     assert.equal(bytes.subarray(offset,offset+4).toString(), 'PE\0\0','Invalid PE header');
     return ({0x8664:'windows-x86_64',0xaa64:'windows-aarch64'})[bytes.readUInt16LE(offset+4)];
   }
-  if (bytes.length >= 32 && bytes.readUInt32LE(0) === 0xfeedfacf) {
-    return ({0x100000c:'darwin-aarch64'})[bytes.readUInt32LE(4)];
-  }
   throw new Error('Unsupported native executable format');
 }
 
-export function requireVersions(pkg, config, cargoText, toolchainText) {
+export function requireVersions(pkg, config, cargoText, toolchainText, gpuiCargo, cliCargo) {
   const rust = toolchainText.match(/^channel\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"$/m)?.[1];
-  const cargoVersion = cargoText.match(/^version\s*=\s*"([^"]+)"$/m)?.[1];
   assert(rust, 'Pinned Rust toolchain required');
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/, 'Stable app version required');
   assert.equal(pkg.version, config.version, 'Frontend and Tauri versions differ');
-  assert.equal(pkg.version, cargoVersion, 'Frontend and Cargo versions differ');
+  for (const [component,text] of [['Cargo',cargoText],['GPUI',gpuiCargo],['CLI',cliCargo]]) {
+    const version = text.match(/^version\s*=\s*"([^"]+)"$/m)?.[1];
+    assert.equal(pkg.version, version, `Frontend and ${component} versions differ`);
+  }
   assert.match(pkg.packageManager, /^pnpm@\d+\.\d+\.\d+$/, 'Pinned pnpm required');
   return { rust, version:pkg.version, pnpm:pkg.packageManager.slice(5) };
 }
@@ -74,7 +77,9 @@ export function verify(id) {
   const pins = requireVersions(JSON.parse(fs.readFileSync(path.join(desktop,'package.json'))),
     JSON.parse(fs.readFileSync(path.join(tauri,'tauri.conf.json'))),
     fs.readFileSync(path.join(tauri,'Cargo.toml'),'utf8'),
-    fs.readFileSync(path.join(desktop,'rust-toolchain.toml'),'utf8'));
+    fs.readFileSync(path.join(desktop,'rust-toolchain.toml'),'utf8'),
+    fs.readFileSync(path.join(tauri,'crates/giveaway-scout-gpui/Cargo.toml'),'utf8'),
+    fs.readFileSync(path.join(tauri,'crates/giveaway-scout-cli/Cargo.toml'),'utf8'));
   assert.equal(process.versions.node, pinnedNodeVersion, 'Use the pinned Node.js LTS');
   const compiler = command('rustc',['-vV']);
   assert(compiler.split(/\r?\n/).includes(`host: ${target.rust}`), 'Rust host is not the native target');
@@ -90,41 +95,83 @@ export function onlyPackage(directory, extension) {
   return file;
 }
 
+// A retry supersedes the earlier attempt, but never a newer workflow run.
+// Debian sorts "~" before the stable app version, including its first revision.
+export function ubuntuCandidateVersion(version, env=process.env) {
+  assert.match(version, /^\d+\.\d+\.\d+$/, 'Stable app version required');
+  for (const key of ['GITHUB_RUN_NUMBER','GITHUB_RUN_ATTEMPT']) {
+    assert.match(env[key] ?? '', /^[1-9]\d*$/, `Invalid ${key}`);
+  }
+  return `${version}~test.${env.GITHUB_RUN_NUMBER}.${env.GITHUB_RUN_ATTEMPT}`;
+}
+
+export function ubuntuPackages(directory, version, {wizard=false, wpe=false}={}) {
+  const expected = ['giveaway-scout', 'giveaway-scout-cli'].map(name=>`${name}_${version}_amd64.deb`);
+  const contents = fs.readdirSync(directory);
+  if (wpe) {
+    const readers = contents.filter(name=>/^giveaway-scout-wpe_[0-9]+\.[0-9]+\.[0-9]+-[0-9]+_amd64\.deb$/.test(name));
+    assert.equal(readers.length,1,'Expected a single independently versioned WPE package');
+    expected.push(readers[0]);
+  }
+  if (wizard) expected.push(`giveaway-scout_${version}_amd64.tar.xz`);
+  assert.deepEqual(contents.sort(), [...expected].sort(), 'Unexpected Ubuntu release files');
+  return expected.map(name=>{
+    const file = path.join(directory, name);
+    assert(fs.lstatSync(file).isFile(), 'Ubuntu artifact must be a regular file');
+    return file;
+  });
+}
+
+function ubuntuMetadata(deb, version) {
+  const inspect = `
+import json, runpy, sys
+from pathlib import Path
+repo = runpy.run_path(sys.argv[1])
+path = Path(sys.argv[2])
+name, version, arch = repo["inspect_package"](path)
+glibc = repo["inspect_abi"](path, arch, repo["SUITES"]["resolute"], name)
+print(json.dumps(dict(name=name, version=version, arch=arch, glibc=glibc)))
+`;
+  const metadata = JSON.parse(command('/usr/bin/python3',
+    ['-B','-c',inspect,path.join(project,'scripts/prepare-apt-repository.py'),deb]));
+  const expectedVersion = metadata.name === 'giveaway-scout-wpe' ? metadata.version : version;
+  assert.equal(metadata.version, expectedVersion, 'DEB version mismatch');
+  assert.equal(metadata.arch, 'amd64', 'DEB architecture mismatch');
+  assert.equal(path.basename(deb), `${metadata.name}_${expectedVersion}_amd64.deb`, 'DEB component mismatch');
+  return metadata;
+}
+
 export function collect(id) {
+  requirePackagingTarget(id);
   const verified = verify(id);
   assert.equal(process.env.GITHUB_ACTIONS,'true','Artifact collection is CI-only');
   assert.match(process.env.GITHUB_SHA ?? '',/^[a-f0-9]{40}$/,'Exact source commit required');
   const targetDirectory = path.join(tauri,'target-ci',id);
   assert.equal(path.resolve(process.env.CARGO_TARGET_DIR ?? ''), targetDirectory, 'Unexpected Cargo artifact directory');
   const release = path.join(targetDirectory,'release');
-  const executable = path.join(release,process.platform === 'win32' ? 'giveaway-scout.exe' : 'giveaway-scout');
-  assert(fs.lstatSync(executable).isFile(),'Native executable must be a regular file');
-  assert.equal(binaryTarget(fs.readFileSync(executable)),id,'Built binary has the wrong architecture');
+  const extension = process.platform === 'win32' ? '.exe' : '';
+  const executable = path.join(release, 'giveaway-scout' + extension);
+  const cli = path.join(release, 'giveaway-scout-cli' + extension);
+  for (const file of [executable, cli]) {
+    assert(fs.lstatSync(file).isFile(),'Native executable must be a regular file');
+    assert.equal(binaryTarget(fs.readFileSync(file)),id,'Built binary has the wrong architecture');
+  }
+  assert.equal(command(cli, ['--version']), `giveaway-scout-cli ${verified.version}`, 'CLI version mismatch');
   let abi = null;
+  let debVersion;
   let files;
   if (process.platform === 'win32') {
-    files = [executable, onlyPackage(path.join(release,'bundle/nsis'),'.exe')];
-    if (id === 'windows-x86_64') {
-      const cli = path.join(release, 'giveaway-scout-cli.exe');
-      assert(fs.lstatSync(cli).isFile(), 'CLI payload must be a regular file');
-      assert.equal(binaryTarget(fs.readFileSync(cli)), id, 'CLI binary has the wrong architecture');
-      assert.equal(command(cli, ['--version']), `giveaway-scout-cli ${verified.version}`, 'CLI version mismatch');
-      files.push(cli);
-    }
-  }
-  else if (process.platform === 'darwin') files = [onlyPackage(path.join(release,'bundle/dmg'),'.dmg')];
-  else {
-    const deb = onlyPackage(path.join(release,'bundle/deb'),'.deb');
-    files = [deb, onlyPackage(path.join(release,'bundle/appimage'),'.AppImage')];
-    const code = 'import json,runpy,sys; from pathlib import Path; m=runpy.run_path(sys.argv[1]); p=Path(sys.argv[2]); v,a=m["inspect_package"](p); g=m["inspect_abi"](p,a,m["SUITES"]["bookworm"]); print(json.dumps({"version":v,"arch":a,"glibc":g}))';
-    abi = JSON.parse(command('/usr/bin/python3',['-B','-c',code,path.join(project,'scripts/prepare-apt-repository.py'),deb]));
-    assert.equal(abi.version,verified.version,'DEB version mismatch');
-    assert.equal(abi.arch,process.arch === 'x64' ? 'amd64' : 'arm64','DEB architecture mismatch');
+    files = [executable, onlyPackage(path.join(release,'bundle/nsis'),'.exe'), cli];
+  } else {
+    debVersion = ubuntuCandidateVersion(verified.version);
+    files = ubuntuPackages(path.join(release,'bundle/deb'),debVersion,
+      {wizard:true, wpe:process.env.SCOUT_INCLUDE_WPE === 'true'});
+    abi = files.filter(file=>file.endsWith('.deb')).map(file=>ubuntuMetadata(file, debVersion));
   }
   const output = path.join(project,'artifacts/internal',id);
   assert(!fs.existsSync(output),'Refusing to replace an existing artifact directory');
   fs.mkdirSync(output,{recursive:true});
-  const manifest = {schemaVersion:1, target:id, version:verified.version, sourceCommit:process.env.GITHUB_SHA,
+  const manifest = {schemaVersion:1, target:id, version:verified.version, debVersion, sourceCommit:process.env.GITHUB_SHA,
     rust:verified.rust, node:process.versions.node, runnerArch:process.env.RUNNER_ARCH, osRelease:os.release(), abi,
     publicRelease:false, nativeAcceptance:false, platformSigningVerified:false, updaterSigningVerified:false, files:[]};
   for (const file of files) {
@@ -141,6 +188,11 @@ export function collect(id) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [mode,id,...extra] = process.argv.slice(2);
   assert.equal(extra.length,0,'Unexpected arguments');
-  assert(['verify','collect'].includes(mode),'Use verify|collect and a known target');
-  console.log(mode === 'verify' ? verify(id) : collect(id));
+  if (mode === 'deb-version') {
+    assert.equal(id,undefined,'Unexpected target for deb-version');
+    console.log(ubuntuCandidateVersion(JSON.parse(fs.readFileSync(path.join(desktop,'package.json'))).version));
+  } else {
+    assert(['verify','collect'].includes(mode),'Use verify|collect and a known target');
+    console.log(mode === 'verify' ? verify(id) : collect(id));
+  }
 }

@@ -24,6 +24,7 @@ fn givee(id: u32, title: &str, store: GameStore, kind: GiveawayKind) -> Giveaway
         store,
         kind,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     }
 }
@@ -37,6 +38,7 @@ fn gamer_power(id: u32, title: &str) -> GiveawayItem {
         store: GameStore::Steam,
         kind: GiveawayKind::Giveaway,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     }
 }
@@ -56,6 +58,46 @@ fn record_for(database: &Database, item: &GiveawayItem) -> NotificationRecord {
         .into_iter()
         .find(|record| record.tracking_key.as_deref() == Some(key.as_str()))
         .unwrap_or_else(|| panic!("missing history record for {key}"))
+}
+
+#[test]
+fn dlc_labels_are_removed_only_from_addons_and_keep_real_title_words() {
+    let mut database = Database::open_in_memory().unwrap();
+    configure(&database);
+    let mut settings = database.settings().unwrap();
+    settings.dlc_notifications_enabled = true;
+    settings.free_steam_keys_enabled = true;
+    database.update_settings(&settings).unwrap();
+    for (id, raw, expected) in [
+        (
+            1,
+            "Exoprimal: Alienware Decal Steam Key Giveaway",
+            "Exoprimal: Alienware Decal",
+        ),
+        (2, "Gears - The Key (Steam) DLC Giveaway", "Gears: The Key"),
+        (
+            3,
+            "DLC Quest – AW-51 Pack Steam DLC Key Giveaway",
+            "DLC Quest: AW-51 Pack",
+        ),
+        (4, "The Key Giveaway", "The Key"),
+        (5, "Outfit DLC (Steam) Giveaway", "Outfit"),
+    ] {
+        let mut item = gamer_power(id, raw);
+        item.is_dlc = true;
+        assert_eq!(discover(&mut database, &item)[0].title, expected);
+        assert_eq!(record_for(&database, &item).title, expected);
+    }
+    let mut item = gamer_power(6, "The Messenger – Picnic Panic (DLC)");
+    item.source = GiveawaySource::FreeSteamKeys;
+    item.url = "https://www.freesteamkeys.com/open/picnic-panic".into();
+    item.is_dlc = true;
+    assert_eq!(
+        discover(&mut database, &item)[0].title,
+        "The Messenger: Picnic Panic"
+    );
+    let game = gamer_power(7, "Drive - The Key");
+    assert_eq!(discover(&mut database, &game)[0].title, game.title);
 }
 
 #[test]
@@ -203,6 +245,7 @@ fn cleanup_requires_an_eligible_suffix_and_keeps_real_title_text() {
         kind: Giveaway,
         store: EpicGames,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     };
     assert_eq!(
@@ -401,6 +444,7 @@ fn migrating_a_v22_profile_updates_titles_without_recreating_notifications() {
         kind: GiveawayKind::Giveaway,
         store: GameStore::EpicGames,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: Some((now + Duration::days(1)).format(&Rfc3339).unwrap()),
     };
     assert_eq!(discover(&mut database, &official)[0].title, OFFICIAL_TITLE);

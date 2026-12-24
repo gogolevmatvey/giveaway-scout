@@ -12,6 +12,15 @@ pub fn changed(settings: &AppSettings, key: &str, value: &str) -> Result<AppSett
 mod tests {
     use super::*;
     #[test]
+    fn steam_country_can_be_set_independently() {
+        let original = AppSettings::defaults_for_epic_country(Some("RO"));
+        let settings = changed(&original, "steamCountry", "RU").unwrap();
+        assert_eq!(settings.steam_country.as_deref(), Some("RU"));
+        assert_eq!(settings.epic_games_country.as_deref(), Some("RO"));
+        assert!(changed(&original, "steamCountry", "XX").is_err());
+    }
+
+    #[test]
     fn preserves_settings_and_updates_legacy_interval_for_all_sources() {
         let current = AppSettings::default();
         let next = changed(&current, "sourceCheckIntervals.giveeClub", "30").unwrap();

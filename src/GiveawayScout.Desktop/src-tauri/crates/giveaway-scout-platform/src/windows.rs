@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use giveaway_scout_core::{AppSettings, AutostartTarget, Database, DateFormat, TimeFormat};
 use windows::Win32::Globalization::{
@@ -96,28 +96,35 @@ fn remove_value(key: &Key, name: &str) -> Result<(), PlatformError> {
     Ok(())
 }
 
-pub(super) fn is_current_installation(executable: &Path) -> bool {
+fn registrations() -> impl Iterator<Item = (PathBuf, u32)> {
     [CURRENT_USER, windows_registry::LOCAL_MACHINE]
         .into_iter()
         .filter_map(|root| root.open(UNINSTALL_KEY).ok())
-        .any(|key| {
-            let Ok(directory) = key.get_string("InstallLocation") else {
-                return false;
-            };
+        .filter_map(|key| {
+            let directory = key.get_string("InstallLocation").ok()?;
             let components = key.get_u32("Components").unwrap_or(GUI_COMPONENT);
-            [
-                (GUI_COMPONENT, AutostartTarget::Gui),
-                (CLI_COMPONENT, AutostartTarget::Cli),
-            ]
-            .into_iter()
-            .any(|(component, target)| {
-                components & component != 0
-                    && same_executable(
-                        executable,
-                        &target_executable(Path::new(directory.trim_matches('"')), target),
-                    )
-            })
+            Some((PathBuf::from(directory.trim_matches('"')), components))
         })
+}
+
+pub(super) fn is_current_installation(executable: &Path) -> bool {
+    registrations().any(|(directory, components)| {
+        [
+            (GUI_COMPONENT, AutostartTarget::Gui),
+            (CLI_COMPONENT, AutostartTarget::Cli),
+        ]
+        .into_iter()
+        .any(|(component, target)| {
+            components & component != 0
+                && same_executable(executable, &target_executable(&directory, target))
+        })
+    })
+}
+
+pub(super) fn registered_components(directory: &Path) -> Option<u32> {
+    let current = directory.canonicalize().ok()?;
+    registrations()
+        .find_map(|(path, components)| (path.canonicalize().ok()? == current).then_some(components))
 }
 
 fn set_autostart_value(
@@ -136,6 +143,13 @@ fn set_autostart_value(
 pub(super) fn set_autostart(settings: &AppSettings, directory: &Path) -> Result<(), PlatformError> {
     // Validate the target before opening any writable registration key.
     if settings.start_at_login {
+        if settings.autostart_target == AutostartTarget::Cli
+            && registered_components(directory).is_some_and(|mask| mask & CLI_COMPONENT == 0)
+        {
+            return Err(PlatformError::InvalidSettings(
+                "console component is not installed".into(),
+            ));
+        }
         autostart_command(directory, settings.autostart_target)?;
     }
     let key = CURRENT_USER.create(RUN_KEY).map_err(registry_error)?;

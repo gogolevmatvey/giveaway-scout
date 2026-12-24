@@ -11,6 +11,8 @@ use giveaway_scout_core::{
 };
 use thiserror::Error;
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod windows;
 
@@ -43,6 +45,16 @@ impl PlatformError {
 #[derive(Debug)]
 pub struct ProfileGuard {
     _file: File,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ProfileGuard {
+    fn drop(&mut self) {
+        // A concurrently spawned child can briefly share the file description
+        // until exec closes its copy. Release our flock at the end of the
+        // profile's lifetime instead of waiting for that last descriptor.
+        let _ = self._file.unlock();
+    }
 }
 
 impl ProfileGuard {
@@ -78,6 +90,7 @@ pub fn default_data_directory(development: bool) -> Result<PathBuf, PlatformErro
     #[cfg(not(any(windows, target_os = "macos")))]
     let root = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     root.filter(|root| root.is_absolute())
         .map(|root| root.join(identifier))
@@ -100,14 +113,17 @@ pub fn default_settings_for_profile(saved_epic_country: Option<&str>) -> AppSett
 }
 
 fn profile_defaults(saved_epic_country: Option<&str>, locale: &str) -> AppSettings {
+    let region = user_geographical_country()
+        .filter(|code| giveaway_scout_core::models::valid_store_country(code));
     let country = saved_epic_country
         .filter(|country| valid_epic_games_country(country))
         .map(str::to_owned)
-        .or_else(user_geographical_country);
+        .or_else(|| region.clone());
     let (date_format, time_format) = locale_formats(locale);
     #[cfg(windows)]
     let (date_format, time_format) = windows::regional_formats(date_format, time_format);
     AppSettings {
+        steam_country: region,
         date_format,
         time_format,
         ..AppSettings::defaults_for_epic_country(country.as_deref())
@@ -147,7 +163,11 @@ fn user_geographical_country() -> Option<String> {
     {
         windows::user_geographical_country()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_region()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
     }
@@ -159,6 +179,36 @@ pub fn target_executable(directory: &Path, target: AutostartTarget) -> PathBuf {
         AutostartTarget::Cli => "giveaway-scout-cli",
     };
     directory.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// The desktop can offer a choice only between binaries from its own directory.
+pub fn cli_autostart_available() -> bool {
+    #[cfg(windows)]
+    {
+        std::env::current_exe().is_ok_and(|executable| {
+            executable.parent().is_some_and(|directory| {
+                has_autostart_choice(directory, windows::registered_components(directory))
+            })
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        has_autostart_choice(Path::new("/usr/bin"), None)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
+#[cfg(any(windows, test, target_os = "linux"))]
+fn has_autostart_choice(directory: &Path, registered: Option<u32>) -> bool {
+    // Portable builds have no installer registration. A leftover binary after
+    // component removal must not override a registered installation's mask.
+    let both = GUI_COMPONENT | CLI_COMPONENT;
+    registered.is_none_or(|mask| mask & both == both)
+        && target_executable(directory, AutostartTarget::Gui).is_file()
+        && target_executable(directory, AutostartTarget::Cli).is_file()
 }
 
 pub fn autostart_command(
@@ -226,11 +276,15 @@ pub fn sync_autostart(settings: &AppSettings, development: bool) -> Result<(), P
             .ok_or_else(|| PlatformError::System("executable has no parent directory".into()))?;
         windows::set_autostart(settings, directory)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::sync_autostart(settings)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = settings;
         Err(PlatformError::System(
-            "console autostart is supported on Windows only".into(),
+            "autostart is not supported on this platform".into(),
         ))
     }
 }
@@ -240,7 +294,18 @@ pub fn is_current_installation(executable: &Path) -> bool {
     {
         windows::is_current_installation(executable)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        [AutostartTarget::Gui, AutostartTarget::Cli]
+            .into_iter()
+            .any(|target| {
+                same_executable(
+                    executable,
+                    &target_executable(Path::new("/usr/bin"), target),
+                )
+            })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = executable;
         false

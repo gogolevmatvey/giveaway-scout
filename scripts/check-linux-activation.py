@@ -11,29 +11,30 @@ import tempfile
 import time
 
 PROJECT = Path(__file__).resolve().parent.parent
-TAURI = PROJECT / "src" / "GiveawayScout.Desktop" / "src-tauri"
+WORKSPACE = PROJECT / "src" / "GiveawayScout.Desktop" / "src-tauri"
 APP_ID = "com.giveawayscout.desktop.activationtest"
 OBJECT = "/com/giveawayscout/desktop/activationtest"
-TEST = "linux_activation::tests::dbus_activation_fixture"
+TEST = "shell::linux_activation::tests::dbus_activation_fixture"
+TRAY_TEST = "shell::linux::tests::dbus_indicator_fixture"
 FIRST = "550e8400-e29b-41d4-a716-446655440000"
 SECOND = "550e8400-e29b-41d4-a716-446655440001"
 
 
 def build_test_binary():
     build = subprocess.run(
-        ["cargo", "test", "--locked", "--workspace", "--no-run", "--message-format=json"],
-        cwd=TAURI, check=True, text=True, stdout=subprocess.PIPE,
+        ["cargo", "test", "--locked", "-p", "giveaway-scout-gpui", "--bin", "giveaway-scout", "--no-run", "--message-format=json"],
+        cwd=WORKSPACE, check=True, text=True, stdout=subprocess.PIPE,
     )
     for line in build.stdout.splitlines():
         artifact = json.loads(line)
         if (artifact.get("reason") == "compiler-artifact"
-                and artifact.get("target", {}).get("name") == "giveaway_scout_lib"
+                and artifact.get("target", {}).get("name") == "giveaway-scout"
                 and artifact.get("executable")):
             return artifact["executable"]
-    raise RuntimeError("Cargo did not report the library test executable")
+    raise RuntimeError("Cargo did not report the GPUI test executable")
 
 
-def private_session():
+def private_session(binary):
     original = os.environ.get("GIVEAWAY_SCOUT_ORIGINAL_BUS")
     if original is None or os.environ.get("DBUS_SESSION_BUS_ADDRESS", "") == original:
         raise RuntimeError("Refusing to use the original desktop bus")
@@ -50,6 +51,8 @@ def private_session():
     def wait_for(predicate, message):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
+            while GLib.MainContext.default().pending():
+                GLib.MainContext.default().iteration(False)
             if predicate():
                 return
             time.sleep(0.025)
@@ -107,14 +110,49 @@ def private_session():
         wait_for(lambda: not bus_call("NameHasOwner", APP_ID), "fixture process did not shut down")
         print(f"PASS: cold/warm activation, invalid input and shutdown (generation {generation})", flush=True)
     assert pids[0] != pids[1], "activation after exit must start a new process"
+
+    # Start Scout's real status notifier first, then simulate a late GNOME
+    # indicator extension, one click and the extension disappearing again.
+    watcher = "org.kde.StatusNotifierWatcher"
+    info = Gio.DBusNodeInfo.new_for_xml(f"""<node><interface name="{watcher}">
+      <method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>
+    </interface></node>""")
+    registered = []
+
+    def register(_bus, _sender, _path, _interface, _method, parameters, invocation):
+        registered.append(parameters.unpack()[0])
+        invocation.return_value(GLib.Variant("()", ()))
+
+    register_object = getattr(connection, "register_object_with_closures2", connection.register_object)
+    registration = register_object("/StatusNotifierWatcher", info.interfaces[0], register, None, None)
+    state = log.with_name("tray")
+    with subprocess.Popen([binary, "--ignored", "--exact", TRAY_TEST, "--nocapture"]) as process:
+        wait_for(lambda: state.exists() and state.read_text() == "offline", "missing tray fallback")
+        connection.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "RequestName", GLib.Variant("(su)", (watcher, 0)), None,
+            Gio.DBusCallFlags.NONE, 5000, None,
+        )
+        wait_for(lambda: registered, "the indicator was not registered")
+        connection.call_sync(
+            registered[0], "/StatusNotifierItem", "org.kde.StatusNotifierItem",
+            "Activate", GLib.Variant("(ii)", (0, 0)), None, Gio.DBusCallFlags.NONE, 5000, None,
+        )
+        wait_for(lambda: state.read_text() == "activated", "click failed")
+        released = bus_call("ReleaseName", watcher)
+        assert released == 1
+        result = process.wait(timeout=12)
+        assert result == 0
+    connection.unregister_object(registration)
+    print("PASS: missing tray, late registration, activation and loss of the tray host")
     print("Linux D-Bus activation passed. No app window, browser, HTTP request or user database was used.")
 
 
 if __name__ == "__main__":
     if sys.platform != "linux":
         raise SystemExit("This check requires Linux")
-    if sys.argv[1:] == ["--private"]:
-        private_session()
+    if len(sys.argv) == 3 and sys.argv[1] == "--private":
+        private_session(sys.argv[2])
     elif len(sys.argv) == 1:
         binary = build_test_binary()
         with tempfile.TemporaryDirectory(prefix="giveaway-scout-activation-") as temporary:
@@ -127,7 +165,7 @@ if __name__ == "__main__":
                 f"[D-BUS Service]\nName={APP_ID}\nExec={command}\n"
             )
             subprocess.run(
-                ["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()), "--private"],
+                ["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()), "--private", binary],
                 check=True,
                 env={
                     **os.environ,

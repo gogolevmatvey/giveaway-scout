@@ -8,6 +8,7 @@ rust-version = "1.99.1"
 
 [workspace]
 members = [
+    "crates/giveaway-scout-gpui",
     "crates/giveaway-scout-core",
     "crates/giveaway-scout-notifications",
     "crates/giveaway-scout-release-tools",

@@ -13,7 +13,10 @@ fn defaults_and_older_settings_payloads_use_one_hour_per_source() {
         assert_eq!(defaults.check_interval_for(source), 60);
     }
     let mut old_payload = serde_json::to_value(&defaults).unwrap();
-    assert_eq!(old_payload["fanaticalEnabled"], cfg!(windows));
+    assert_eq!(
+        old_payload["fanaticalEnabled"],
+        cfg!(any(windows, target_os = "linux"))
+    );
     old_payload
         .as_object_mut()
         .unwrap()
@@ -24,7 +27,10 @@ fn defaults_and_older_settings_payloads_use_one_hour_per_source() {
         .remove("sourceCheckIntervals");
     old_payload["checkIntervalMinutes"] = 15.into();
     let restored: AppSettings = serde_json::from_value(old_payload).unwrap();
-    assert_eq!(restored.fanatical_enabled, cfg!(windows));
+    assert_eq!(
+        restored.fanatical_enabled,
+        cfg!(any(windows, target_os = "linux"))
+    );
     assert_eq!(restored.check_interval_minutes, 15);
     assert_eq!(
         restored.source_check_intervals,
@@ -520,7 +526,7 @@ fn published_v110_schema9_migrates_intervals_without_losing_or_repeating_history
                         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                     )
                     .unwrap(),
-                (28, 29)
+                (31, 32)
             );
         }
     }

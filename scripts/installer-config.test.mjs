@@ -66,7 +66,7 @@ test('Windows CLI packaging rejects imports that need the Visual C++ Redistribut
   verifyWindowsCliImports(cliWithImports(system));
   for (const dll of ['VCRUNTIME140.dll', 'vcruntime140_1.DLL', 'MSVCP140.dll']) {
     assert.throws(() => verifyWindowsCliImports(cliWithImports([...system, dll])),
-      { message: `CLI and installer helper require ${dll}. Build with a static Visual C++ runtime.` });
+      { message: `The packaged executable requires ${dll}. Build with a static Visual C++ runtime.` });
   }
   assert.throws(() => verifyWindowsCliImports(cliWithImports(system).subarray(0, 0x220)),
     /Truncated CLI PE section contents/);

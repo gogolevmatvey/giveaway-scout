@@ -176,9 +176,11 @@ pub(in crate::storage) fn reconcile(
          LEFT JOIN steam_campaign_observations o ON o.tracking_key=m.tracking_key
          LEFT JOIN redirect_cache r ON r.original_url=m.url
          WHERE m.tracking_key=?1 AND m.store='steam' AND m.kind='giveaway'
-          AND m.mobile_platforms='none'
+          AND m.mobile_platforms='none' AND NOT m.is_dlc
           AND m.source IN ('freeSteamKeys','gamerPower') AND c.origin_source IS NOT 'steamDb'
           AND (julianday(o.observed_at_utc)>=julianday(?2,'-20 minutes') OR EXISTS(
+           SELECT 1 FROM origin_waits w WHERE w.tracking_key=m.tracking_key AND w.target_source='fanatical'
+          ) OR EXISTS(
            SELECT 1 FROM fanatical_waits w JOIN notification_history h ON h.id=w.notification_id
            WHERE w.partner=m.tracking_key OR h.tracking_key=m.tracking_key))",
             params![tracking, now],
@@ -287,13 +289,16 @@ pub(in crate::storage) fn reconcile(
          LEFT JOIN tracked_giveaways t ON t.tracking_key=m.tracking_key
          LEFT JOIN redirect_cache r ON r.original_url=m.url
          WHERE m.source IN ('freeSteamKeys','gamerPower','fanatical') AND m.source<>?1 AND m.store='steam'
-           AND m.mobile_platforms='none'
-           AND m.kind='giveaway' AND c.id<>?2 AND c.anchor_history_id IS NOT NULL
+           AND m.mobile_platforms='none' AND NOT m.is_dlc
+           AND m.kind='giveaway' AND c.id<>?2
+           AND (c.anchor_history_id IS NOT NULL OR (?5 AND EXISTS(
+               SELECT 1 FROM origin_waits w WHERE w.tracking_key=m.tracking_key
+               AND w.target_source='fanatical')))
            AND (c.expires_at_utc IS NULL OR julianday(c.expires_at_utc)>julianday(?3))
            AND (julianday(o.observed_at_utc)>=julianday(?3,'-1 hour') OR c.identity LIKE 'fanatical:%'
                 OR julianday(t.first_seen_utc)>=julianday(?3,'-1 hour'))
          ORDER BY c.title=?4 COLLATE NOCASE DESC, julianday(t.first_seen_utc) DESC")?;
-    let mut rows = statement.query(params![source, id, now, title])?;
+    let mut rows = statement.query(params![source, id, now, title, slug.is_none()])?;
     while let Some(row) = rows.next()? {
         let other_url: String = row.get(1)?;
         let other_resolved: Option<String> = row.get(2)?;
@@ -368,6 +373,10 @@ pub(super) fn store_page(
         params![slug, now, expiry, sold_out],
     )?;
     if sold_out {
+        tx.execute(
+            "DELETE FROM origin_waits WHERE target_source='fanatical' AND target_key=?1",
+            [slug],
+        )?;
         // Use the delivery query's clock for an immediate stop. SQLite can
         // round a Rust timestamp up past its own millisecond value of 'now'.
         tx.execute(
@@ -381,7 +390,7 @@ pub(super) fn store_page(
             let mut stmt=tx.prepare("SELECT m.tracking_key,COALESCE(r.resolved_url,m.url) FROM campaign_members m
                     LEFT JOIN redirect_cache r ON r.original_url=m.url
                     WHERE m.source IN ('freeSteamKeys','gamerPower') AND m.kind='giveaway' AND m.store='steam'
-                    AND m.mobile_platforms='none'
+                    AND m.mobile_platforms='none' AND NOT m.is_dlc
                     AND COALESCE(r.resolved_url,m.url) LIKE 'https://%fanatical.com/%'")?;
             stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?
@@ -427,7 +436,12 @@ impl Database {
     }
 
     /// Runs once after an actual retry. Already merged/cleared entries are a no-op.
-    pub fn finish_fanatical_retry(&mut self, id: &str) -> Result<(), StorageError> {
+    pub fn finish_fanatical_retry(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<crate::GiveawaySource>, StorageError> {
+        let settings = self.settings()?;
+        let mut checks = Vec::new();
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -447,12 +461,21 @@ impl Database {
             if !ended
                 && !super::pairs::reconcile(&tx, &tracking, super::pairs::Check::Retry(&partner))?
             {
-                tx.execute("UPDATE campaigns SET anchor_history_id=?1 WHERE anchor_history_id IS NULL
-                    AND id IN(SELECT campaign_id FROM notification_campaigns WHERE notification_id=?1)",[id])?;
+                if crate::storage::origin_waits::defer_retry(
+                    &tx,
+                    &tracking,
+                    &settings,
+                    &mut checks,
+                )? {
+                    tx.execute("DELETE FROM notification_history WHERE id=?1", [id])?;
+                } else {
+                    tx.execute("UPDATE campaigns SET anchor_history_id=?1 WHERE anchor_history_id IS NULL
+                        AND id IN(SELECT campaign_id FROM notification_campaigns WHERE notification_id=?1)",[id])?;
+                }
             }
             tx.execute("DELETE FROM fanatical_waits WHERE notification_id=?1", [id])?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(checks.pop())
     }
 }

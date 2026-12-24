@@ -12,11 +12,11 @@ QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ
 TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU
 WF WS YE YT ZA ZM ZW`.split(/\s+/);
 
-export function isEpicGamesCountry(country: string | null | undefined): boolean {
+export function isStoreCountry(country: string | null | undefined): boolean {
   return countryCodes.includes(country ?? "");
 }
 
-export function epicGamesCountryOptions(language: string): { value: string; label: string }[] {
+export function storeCountryOptions(language: string): { value: string; label: string }[] {
   const locale = language.startsWith("ru") ? "ru" : "en";
   const names = new Intl.DisplayNames([locale], { type: "region" });
   const collator = new Intl.Collator(locale);

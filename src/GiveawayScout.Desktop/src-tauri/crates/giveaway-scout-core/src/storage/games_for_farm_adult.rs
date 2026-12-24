@@ -70,6 +70,7 @@ pub(super) fn observe(
         kind: item.kind,
         store: GameStore::Steam,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     }))
 }

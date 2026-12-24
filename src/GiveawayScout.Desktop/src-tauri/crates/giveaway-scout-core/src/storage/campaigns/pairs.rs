@@ -38,14 +38,15 @@ pub(in crate::storage) enum Check<'a> {
 // never the most recent refresh or the time a redirect finally resolved.
 const LISTINGS: &str = "
     SELECT m.tracking_key,m.campaign_id,m.source,c.title,m.url,r.resolved_url,
-           COALESCE(t.first_seen_utc,h.received_at_utc),c.anchor_history_id IS NOT NULL,m.title
+           COALESCE(t.first_seen_utc,h.received_at_utc),c.anchor_history_id IS NOT NULL,m.title,m.is_dlc
     FROM campaign_members m JOIN campaigns c ON c.id=m.campaign_id
     LEFT JOIN redirect_cache r ON r.original_url=m.url
     LEFT JOIN tracked_giveaways t ON t.tracking_key=m.tracking_key
     LEFT JOIN notification_history h ON h.id=c.anchor_history_id
     WHERE m.source IN ('freeSteamKeys','gamerPower') AND m.kind='giveaway'
       AND m.store='steam' AND m.mobile_platforms='none' AND m.source_id NOT LIKE 'archived:%'
-      AND c.expires_at_utc IS NULL AND (c.identity LIKE 'local:%' OR c.identity LIKE 'gamerPower:%')
+      AND c.expires_at_utc IS NULL AND (c.identity LIKE 'local:%' OR c.identity LIKE 'gamerPower:%'
+                                       OR c.identity LIKE 'dlc:gamerPower:%')
       AND NOT EXISTS(SELECT 1 FROM campaign_members x
                      WHERE x.campaign_id=c.id AND x.tracking_key<>m.tracking_key)";
 
@@ -57,6 +58,25 @@ struct Listing {
     product: Product,
     seen: OffsetDateTime,
     visible: bool,
+    is_dlc: bool,
+}
+
+// With the same Steam app and observation window, one feed may omit
+// the game's subtitle in "Series: Subtitle - Add-on". Both the series
+// and the whole add-on name must still match.
+fn same_dlc_title(left: &str, right: &str) -> bool {
+    let (Some((series, a)), Some((other_series, b))) =
+        (left.split_once(": "), right.split_once(": "))
+    else {
+        return false;
+    };
+    if series.is_empty() || series != other_series || a.is_empty() || b.is_empty() {
+        return false;
+    }
+    [" - ", " – ", " — "].iter().any(|separator| {
+        a.split_once(separator).is_some_and(|(_, name)| name == b)
+            || b.split_once(separator).is_some_and(|(_, name)| name == a)
+    })
 }
 
 fn listing(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Listing>> {
@@ -88,6 +108,7 @@ fn listing(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Listing>> {
         product,
         seen,
         visible: row.get(7)?,
+        is_dlc: row.get(9)?,
     }))
 }
 
@@ -106,20 +127,25 @@ pub(in crate::storage) fn reconcile(
     };
     if current.title.is_empty()
         || (matches!(check, Check::History) && !current.visible)
-        || (matches!(check, Check::Discovery) && matches!(current.product, Product::Fanatical(_)))
+        || ((current.is_dlc || matches!(check, Check::Discovery))
+            && matches!(current.product, Product::Fanatical(_)))
     {
         return Ok(false);
     }
     // Narrow the search in SQLite and compare exact timestamps in Rust so
     // rounding to milliseconds cannot change the inclusive one-hour boundary.
     let mut statement = tx.prepare(&format!("{LISTINGS}
-        AND c.anchor_history_id IS NOT NULL AND m.tracking_key<>?1
+        AND c.anchor_history_id IS NOT NULL AND m.tracking_key<>?1 AND m.is_dlc=?3
         AND ABS(julianday(COALESCE(t.first_seen_utc,h.received_at_utc))-julianday(?2))*86400 < 3601"))?;
     let mut candidate = None;
-    for row in statement.query_map(params![tracking, current.seen.format(&Rfc3339)?], listing)? {
+    for row in statement.query_map(
+        params![tracking, current.seen.format(&Rfc3339)?, current.is_dlc],
+        listing,
+    )? {
         let Some(other) = row? else { continue };
         if current.product != other.product
-            || current.title != other.title
+            || (current.title != other.title
+                && !(current.is_dlc && same_dlc_title(&current.title, &other.title)))
             || (current.seen - other.seen).abs() > Duration::hours(1)
         {
             continue;

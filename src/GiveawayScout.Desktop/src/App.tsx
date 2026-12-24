@@ -40,7 +40,7 @@ import { VirtualHistoryList } from "./components/VirtualHistoryList";
 import { notificationDetectorNames, notificationStoreAndOrigin, sourceCatalog as sources } from "./history";
 import { detectedLanguage } from "./settings-draft";
 import { orderedSources } from "./source-display-order";
-import { isEpicGamesCountry } from "./epic-games-country";
+import { isStoreCountry } from "./store-country";
 import { formatBytes } from "./format-bytes";
 import { formatDateTime } from "./format-date-time";
 import { previewDiagnostic, previewDiagnosticsActive } from "./preview-diagnostics";
@@ -133,7 +133,7 @@ function App() {
       if (!storage) return Promise.reject(new Error("Storage is not ready"));
       if (storage.offerStartupChoice && setup) {
         const { epicGamesCountry, epicGamesStoreEnabled, ...startup } = setup;
-        const validCountry = isEpicGamesCountry(epicGamesCountry);
+        const validCountry = isStoreCountry(epicGamesCountry);
         return updateSettings({
           ...storage.settings,
           ...startup,
@@ -263,7 +263,7 @@ function App() {
   const toggleSource = (settingKey: (typeof sources)[number]["settingKey"]) => {
     const settings = storageState.data?.settings;
     if (!settings) return;
-    if (settingKey === "epicGamesStoreEnabled" && !settings.epicGamesStoreEnabled && !isEpicGamesCountry(settings.epicGamesCountry)) {
+    if (settingKey === "epicGamesStoreEnabled" && !settings.epicGamesStoreEnabled && !isStoreCountry(settings.epicGamesCountry)) {
       openSettings(true);
       return;
     }
@@ -423,7 +423,14 @@ function App() {
                   </button>
                   {(state?.lastError || Boolean(state?.unresolvedLinks)) && (
                     <div className="source-health">
-                      <details className="source-details">
+                      <details
+                        className="source-details"
+                        onToggle={({ currentTarget }) => {
+                          if (currentTarget.open) {
+                            currentTarget.closest(".source-entry")?.scrollIntoView({ block: "nearest" });
+                          }
+                        }}
+                      >
                         <summary>{t("sourceDetails")}</summary>
                         {state?.lastError && <p className="setting-error">{sourceFailureText(state.lastError, t)}</p>}
                         {Boolean(state?.unresolvedLinks) && <p>{t("sourceUnresolvedLinks", { count: state?.unresolvedLinks })}</p>}
@@ -535,6 +542,9 @@ function App() {
                         <small>
                           {storeAndOrigin}{detectors ? ` · ${t("foundVia", { sources: detectors })}` : ""} · {hiddenAdult ? openLabel : t(`kind.${notification.kind}`)}
                         </small>
+                        {notification.claimPageTitle && <small className="history-claim-page">
+                          {t("claimOnPage", { title: notification.claimPageTitle })}
+                        </small>}
                         {notification.expiresAtUtc && <time className="history-expiry" dateTime={notification.expiresAtUtc}>
                           {t("giveawayExpiresAt", { date: formatDateTime(notification.expiresAtUtc, formats) })}
                         </time>}
@@ -562,6 +572,7 @@ function App() {
           focusEpicCountry={settingsSession.focusEpicCountry}
           storageReady={storageReady}
           isDevelopment={isDevelopment}
+          cliAutostartAvailable={appState.data?.cliAutostartAvailable === true}
           fanaticalAvailable={fanaticalAvailable}
           version={appState.data?.version}
           logging={{ data: logging.data, isPending: logging.isPending, isError: logging.isError }}
@@ -609,7 +620,10 @@ function App() {
       {storageState.data?.initialSyncChoiceRequired && (
         <FirstLaunchDialog
           offerStartupChoice={storageState.data.offerStartupChoice === true}
-          initialEpicCountry={isEpicGamesCountry(storageState.data.settings.epicGamesCountry)
+          initialSteamCountry={isStoreCountry(storageState.data.settings.steamCountry)
+            ? storageState.data.settings.steamCountry
+            : null}
+          initialEpicCountry={isStoreCountry(storageState.data.settings.epicGamesCountry)
             ? storageState.data.settings.epicGamesCountry
             : null}
           initialEpicEnabled={storageState.data.settings.epicGamesStoreEnabled}

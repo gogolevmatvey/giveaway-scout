@@ -6,9 +6,10 @@ use url::Url;
 use crate::campaign_identity::gamer_power_giveaway_slug;
 use crate::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource, MobilePlatforms};
 
-use super::{SourceParseError, normalize_text};
+use super::{SourceParseError, dlc::library_dlc, normalize_text};
 
 pub const GAMER_POWER_FEED_URL: &str = "https://www.gamerpower.com/api/giveaways?type=game";
+pub const GAMER_POWER_DLC_FEED_URL: &str = "https://www.gamerpower.com/api/giveaways?type=loot";
 
 const FEED: &str = "GamerPower";
 const NO_ACTIVE_MESSAGE: &str =
@@ -37,12 +38,21 @@ struct FeedItem {
     platforms: Option<String>,
     title: Option<String>,
     description: Option<String>,
+    instructions: Option<String>,
     open_giveaway_url: Option<String>,
     open_giveaway: Option<String>,
     gamerpower_url: Option<String>,
 }
 
 pub fn parse_gamer_power(page: &str) -> Result<Vec<GiveawayItem>, SourceParseError> {
+    parse_feed(page, false)
+}
+
+pub fn parse_gamer_power_dlc(page: &str) -> Result<Vec<GiveawayItem>, SourceParseError> {
+    parse_feed(page, true)
+}
+
+fn parse_feed(page: &str, is_dlc: bool) -> Result<Vec<GiveawayItem>, SourceParseError> {
     let response = serde_json::from_str(page)
         .map_err(|error| invalid(format!("unexpected JSON giveaway response: {error}")))?;
     let rows = match response {
@@ -67,15 +77,16 @@ pub fn parse_gamer_power(page: &str) -> Result<Vec<GiveawayItem>, SourceParseErr
             }
             continue;
         }
-        if let Some(item) = parse_item(row)? {
+        if let Some(item) = parse_item(row, is_dlc)? {
             items.push(item);
         }
     }
     Ok(items)
 }
 
-fn parse_item(row: &FeedItem) -> Result<Option<GiveawayItem>, SourceParseError> {
-    if !row.giveaway_type.trim().eq_ignore_ascii_case("game") {
+fn parse_item(row: &FeedItem, is_dlc: bool) -> Result<Option<GiveawayItem>, SourceParseError> {
+    let expected_type = if is_dlc { "dlc" } else { "game" };
+    if !row.giveaway_type.trim().eq_ignore_ascii_case(expected_type) {
         return Ok(None);
     }
     // The API marks active offers explicitly. Its date fields have no documented timezone.
@@ -96,7 +107,18 @@ fn parse_item(row: &FeedItem) -> Result<Option<GiveawayItem>, SourceParseError> 
         mobile_platforms = MobilePlatforms::Mobile;
     }
     let description = text(row.description.as_deref());
-    if excluded_offer(&title, description.as_deref().unwrap_or_default()) {
+    if excluded_offer(&title, description.as_deref().unwrap_or_default(), is_dlc) {
+        return Ok(None);
+    }
+    if is_dlc
+        && !library_dlc(
+            store,
+            &title,
+            description.as_deref(),
+            row.instructions.as_deref(),
+            false,
+        )
+    {
         return Ok(None);
     }
 
@@ -137,6 +159,7 @@ fn parse_item(row: &FeedItem) -> Result<Option<GiveawayItem>, SourceParseError> 
         kind: GiveawayKind::Giveaway,
         store,
         mobile_platforms,
+        is_dlc,
         details: description,
     }))
 }
@@ -194,7 +217,7 @@ fn supported_platforms(platforms: &str) -> Option<(GameStore, MobilePlatforms)> 
     Some((store.unwrap_or(GameStore::Unknown), mobile))
 }
 
-fn excluded_offer(title: &str, description: &str) -> bool {
+fn excluded_offer(title: &str, description: &str, is_dlc: bool) -> bool {
     let title = title.to_ascii_lowercase();
     let description = description.to_ascii_lowercase();
     let adult = [
@@ -208,12 +231,13 @@ fn excluded_offer(title: &str, description: &str) -> bool {
     adult
         .iter()
         .any(|marker| title.contains(marker) || description.contains(marker))
-        || ["playtest", "beta", "demo", "trial", "f2p", "raffle", "dlc"]
-            .iter()
-            .any(|&marker| {
-                title
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|word| word == marker)
+        || title
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| {
+                matches!(
+                    word,
+                    "playtest" | "beta" | "demo" | "trial" | "f2p" | "raffle"
+                ) || (!is_dlc && word == "dlc")
             })
         || [
             "play test",

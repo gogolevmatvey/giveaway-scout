@@ -4,6 +4,7 @@ pub(super) mod epic;
 pub(super) mod fanatical;
 pub(super) mod pairs;
 pub(super) mod steam;
+pub(super) mod steam_packages;
 pub(super) mod titles;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -42,7 +43,8 @@ CREATE TABLE IF NOT EXISTS campaign_members (
     title TEXT NOT NULL,
     kind TEXT NOT NULL,
     store TEXT NOT NULL,
-    mobile_platforms TEXT NOT NULL DEFAULT 'none' CHECK (mobile_platforms IN ('none','android','ios','both','mobile'))
+    mobile_platforms TEXT NOT NULL DEFAULT 'none' CHECK (mobile_platforms IN ('none','android','ios','both','mobile')),
+    is_dlc INTEGER NOT NULL DEFAULT 0 CHECK(is_dlc IN (0,1))
 );
 CREATE INDEX IF NOT EXISTS idx_campaign_members_campaign ON campaign_members(campaign_id);
 CREATE TABLE IF NOT EXISTS notification_campaigns (
@@ -116,6 +118,7 @@ pub(super) fn migrate(transaction: &Transaction<'_>) -> Result<(), StorageError>
         let item = GiveawayItem {
             source: source_enum,
             mobile_platforms: MobilePlatforms::None,
+            is_dlc: false,
             source_id: source_id(tracking.as_deref(), source_enum, &id),
             title,
             url,
@@ -180,6 +183,7 @@ pub(super) fn migrate(transaction: &Transaction<'_>) -> Result<(), StorageError>
         let inferred = GiveawayItem {
             source,
             mobile_platforms: MobilePlatforms::None,
+            is_dlc: false,
             source_id,
             title,
             url,
@@ -250,6 +254,21 @@ pub(super) fn upsert_member(
             },
         )
         .optional()?;
+    // A redirect refresh still carries the original DLC flag and wrapper URL.
+    // Only the package verifier may change the corresponding claim metadata.
+    if let Some(previous) = &previous
+        && previous
+            .identity
+            .as_deref()
+            .is_some_and(|key| key.starts_with("steam:package:"))
+        && item.is_dlc
+    {
+        return Ok((previous.campaign_id.clone(), false));
+    }
+    if let Some(id) = steam_packages::direct_match(transaction, item)? {
+        write_member(transaction, item, &id)?;
+        return Ok((id, false));
+    }
     let resolved: Option<String> = transaction
         .query_row(
             "SELECT resolved_url FROM redirect_cache WHERE original_url=?1",
@@ -276,8 +295,12 @@ pub(super) fn upsert_member(
         .or_else(|| steam::identity(item))
         .or_else(|| epic::identity(item))
         .or_else(|| identify_campaign(item.source, &item.source_id, effective_url));
-    // The same wrapper can also advertise a PC license. Keep phone editions
-    // independent even when an Epic link resolves to the same product page.
+    // A single promotional URL can advertise separate PC, DLC and phone licenses.
+    if item.is_dlc
+        && let Some(offer) = &mut identity
+    {
+        offer.key.insert_str(0, "dlc:");
+    }
     if item.mobile_platforms.is_mobile()
         && let Some(offer) = &mut identity
     {
@@ -307,8 +330,17 @@ pub(super) fn upsert_member(
             .identity
             .as_deref()
             .is_some_and(|key| key.starts_with("pair:"));
+        if epic::history::retains(
+            previous.identity.as_deref(),
+            item,
+            &previous.url,
+            resolved.as_deref(),
+        ) {
+            write_member(transaction, item, &previous.campaign_id)?;
+            return Ok((previous.campaign_id.clone(), false));
+        }
         if paired
-            && steam::is_listing(item)
+            && (steam::is_listing(item) || (item.is_dlc && item.store == GameStore::Steam))
             && (pairs::same_product(&item.url, resolved.as_deref(), &previous.canonical_url)
                 || (previous.url == item.url && resolved.is_none()))
         {
@@ -517,8 +549,8 @@ fn archive_member(
     let archived_source_id = format!("archived:{}:{previous_campaign}", item.source_id);
     let archived_tracking = format!("{}:{archived_source_id}", item.source.tracking_prefix());
     transaction.execute(
-        "INSERT OR IGNORE INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store,mobile_platforms)
-         SELECT ?1,m.campaign_id,m.source,?2,c.url,m.title,m.kind,m.store,m.mobile_platforms
+        "INSERT OR IGNORE INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store,mobile_platforms,is_dlc)
+         SELECT ?1,m.campaign_id,m.source,?2,c.url,m.title,m.kind,m.store,m.mobile_platforms,m.is_dlc
          FROM campaign_members m JOIN campaigns c ON c.id=m.campaign_id WHERE m.tracking_key=?3",
         params![archived_tracking, archived_source_id, item.tracking_key()],
     )?;
@@ -535,15 +567,15 @@ pub(super) fn write_member(
     campaign_id: &str,
 ) -> Result<(), StorageError> {
     transaction.execute(
-        "INSERT INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store,mobile_platforms)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        "INSERT INTO campaign_members(tracking_key,campaign_id,source,source_id,url,title,kind,store,mobile_platforms,is_dlc)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
          ON CONFLICT(tracking_key) DO UPDATE SET campaign_id=excluded.campaign_id,url=excluded.url,
-            title=excluded.title,kind=excluded.kind,store=excluded.store,
+            title=excluded.title,kind=excluded.kind,store=excluded.store,is_dlc=excluded.is_dlc,
             mobile_platforms=CASE
                 WHEN excluded.mobile_platforms='mobile' AND campaign_members.mobile_platforms!='none'
                     THEN campaign_members.mobile_platforms
                 ELSE excluded.mobile_platforms END",
-        params![item.tracking_key(),campaign_id,item.source.storage_name(),item.source_id,item.url,item.title,item.kind.storage_name(),item.store.storage_name(),item.mobile_platforms.storage_name()],
+        params![item.tracking_key(),campaign_id,item.source.storage_name(),item.source_id,item.url,item.title,item.kind.storage_name(),item.store.storage_name(),item.mobile_platforms.storage_name(),item.is_dlc],
     )?;
     Ok(())
 }
@@ -611,7 +643,8 @@ pub(super) fn enrich(
     }
     let campaign = connection
         .query_row(
-            "SELECT c.id,c.origin_source,c.origin_name,c.expires_at_utc FROM campaigns c
+            "SELECT c.id,c.origin_source,c.origin_name,c.expires_at_utc,p.claim_page_title FROM campaigns c
+         LEFT JOIN steam_package_offers p ON p.campaign_id=c.id
          JOIN notification_campaigns n ON n.campaign_id=c.id WHERE n.notification_id=?1",
             [&record.id],
             |row| {
@@ -620,21 +653,24 @@ pub(super) fn enrich(
                     row.get::<_, Option<String>>(1)?,
                     row.get(2)?,
                     row.get(3)?,
+                    row.get(4)?,
                 ))
             },
         )
         .optional()?;
-    if let Some((id, source, name, expires_at)) = campaign {
+    if let Some((id, source, name, expires_at, claim_page_title)) = campaign {
         record.campaign_id = Some(id.clone());
         record.origin_source = source.as_deref().and_then(parse_source);
         record.origin_name = name;
         record.expires_at_utc = expires_at;
+        record.claim_page_title = claim_page_title;
         let mut statement = connection.prepare(
-            "SELECT DISTINCT source,mobile_platforms FROM campaign_members WHERE campaign_id=?1",
+            "SELECT DISTINCT source,mobile_platforms,is_dlc FROM campaign_members WHERE campaign_id=?1",
         )?;
         let sources = statement
             .query_map([&id], |row| {
                 let mobile = MobilePlatforms::from_storage_name(&row.get::<_, String>(1)?);
+                record.is_dlc |= record.claim_page_title.is_none() && row.get::<_, bool>(2)?;
                 record.mobile_platforms = match (record.mobile_platforms, mobile) {
                     (MobilePlatforms::None | MobilePlatforms::Mobile, value) => value,
                     (_, MobilePlatforms::Both) => MobilePlatforms::Both,
@@ -747,7 +783,7 @@ impl super::Database {
         transaction.execute("INSERT INTO redirect_cache(original_url,resolved_url,retry_after_utc,updated_at_utc) VALUES(?1,?2,NULL,?3) ON CONFLICT(original_url) DO UPDATE SET resolved_url=COALESCE(redirect_cache.resolved_url,excluded.resolved_url),retry_after_utc=NULL,updated_at_utc=excluded.updated_at_utc",params![original_url,resolved_url,now_utc()?])?;
         let members = {
             let mut statement = transaction.prepare(
-                "SELECT source,source_id,title,kind,store,mobile_platforms FROM campaign_members WHERE url=?1",
+                "SELECT source,source_id,title,kind,store,mobile_platforms,is_dlc FROM campaign_members WHERE url=?1",
             )?;
             statement
                 .query_map([original_url], |row| {
@@ -758,11 +794,12 @@ impl super::Database {
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
+                        row.get::<_, bool>(6)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?
         };
-        for (source, source_id, title, kind, store, mobile) in members {
+        for (source, source_id, title, kind, store, mobile, is_dlc) in members {
             if let Some(source) = parse_source(&source) {
                 let item = GiveawayItem {
                     source,
@@ -776,9 +813,13 @@ impl super::Database {
                     },
                     store: GameStore::from_storage_name(&store),
                     mobile_platforms: MobilePlatforms::from_storage_name(&mobile),
+                    is_dlc,
                     details: None,
                 };
                 upsert_member(&transaction, &item)?;
+                if item.is_dlc && item.store == GameStore::Steam {
+                    pairs::reconcile(&transaction, &item.tracking_key(), pairs::Check::History)?;
+                }
                 if steam::is_listing(&item) {
                     if steam_db_enabled {
                         steam::reconcile_listing(&transaction, &item.tracking_key(), &observed_at)?;

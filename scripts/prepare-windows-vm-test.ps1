@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$StageDirectory,
 
-    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe')]
+    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe', 'GpuiUi')]
     [string]$Suite = 'NativeUi',
 
     [string]$Setup
@@ -85,6 +85,19 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 $repository = Split-Path -Parent $PSScriptRoot
 $desktop = Join-Path $repository 'src\GiveawayScout.Desktop'
+if ($Suite -eq 'GpuiUi') {
+    $target = Join-Path $desktop 'src-tauri\target-windows-x64-next'
+    # Separate test binaries from the installer inputs.
+    $app = Join-Path $target 'debug\giveaway-scout.exe'
+    $cli = Join-Path $target 'release\giveaway-scout-cli.exe'
+    Copy-StagedFile $app (Join-Path $stage 'giveaway-scout.exe')
+    Copy-StagedFile (Join-Path $target 'release\giveaway-scout.exe') (Join-Path $stage 'giveaway-scout-release.exe')
+    foreach ($file in 'measure-guest.ps1', 'Capture.cs', 'screens.ps1', 'perf-guest.ps1') {
+        Copy-StagedFile (Join-Path $PSScriptRoot "gpui\$file") (Join-Path $stage $file)
+    }
+    Invoke-Checked 'node.exe' @((Join-Path $PSScriptRoot 'gpui\seed.cjs'), $stage, $cli)
+    return
+}
 if ($Suite -eq 'FanaticalProbe') {
     # The diagnostic is built separately under the same Cargo storage guard.
     # It needs neither WebDriver nor the desktop app or a copy of its profile.

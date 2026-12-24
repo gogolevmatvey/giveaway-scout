@@ -48,7 +48,7 @@ fn fresh_profile_source_defaults_require_a_valid_country_for_epic() {
         for source in GiveawaySource::ALL {
             let enabled = match source {
                 GiveawaySource::EpicGamesStore => expected_country.is_some(),
-                GiveawaySource::Fanatical => cfg!(windows),
+                GiveawaySource::Fanatical => cfg!(any(windows, target_os = "linux")),
                 _ => true,
             };
             assert_eq!(settings.allows_source(source), enabled, "{source:?}");
@@ -346,7 +346,10 @@ fn migrates_existing_settings_to_network_policy_defaults() {
         settings.log_levels,
         giveaway_scout_core::LogLevels::default()
     );
-    assert_eq!(settings.fanatical_enabled, cfg!(windows));
+    assert_eq!(
+        settings.fanatical_enabled,
+        cfg!(any(windows, target_os = "linux"))
+    );
     assert_eq!(settings.initial_sync_mode, None);
     assert!(database.initial_sync_choice_required().unwrap());
     assert!(!database.startup_setup_pending().unwrap());

@@ -15,6 +15,7 @@ fn item(id: &str) -> GiveawayItem {
         kind: GiveawayKind::Giveaway,
         store: GameStore::Steam,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     }
 }

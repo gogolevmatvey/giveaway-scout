@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; base-uri 'none'; form-action 'none'">
+<title>Giveaway Scout · Tauri и GPUI</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#10141e;--panel:#1b2130;--border:#374257;--text:#f1f5ff;--dim:#b5c1d9;
+  --tauri:#99b5ff;--gpui:#60ddbd;
+  font:14px/1.4 "Segoe UI",system-ui,sans-serif;
+  font-variant-numeric:tabular-nums;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;color:var(--text);background:var(--bg)}
+h1,p{margin:0}
+main{
+  width:min(100%,1340px);height:100vh;height:100dvh;min-height:540px;
+  margin:auto;display:flex;flex-direction:column;gap:12px;
+  padding:clamp(10px,1.4vw,20px) clamp(12px,2.1vw,30px) 12px;
+}
+header,footer,.row{display:flex;align-items:center;gap:10px}
+header,footer{justify-content:space-between}
+header h1{font-size:clamp(16px,2vw,20px);line-height:1.25;font-weight:650;letter-spacing:-.02em}
+#coverage{font-size:13px;color:var(--dim);text-align:right}
+#coverage strong{color:var(--gpui);font-weight:600;white-space:nowrap}
+.mark{height:30px;width:30px;flex-shrink:0}
+.row{flex-wrap:wrap}
+.controls{background:var(--panel);border:1px solid #2e374b;border-radius:14px;padding:12px 14px;display:grid;gap:12px}
+.pick{display:grid;gap:5px;min-width:0}
+.heading{color:var(--dim);font-size:12px;font-weight:500;display:flex;gap:8px;align-items:center}
+#count{margin-left:auto;color:var(--tauri);font-weight:600}
+.screen{flex:1 1 270px;min-width:0}
+.navigation{display:grid;grid-template-columns:36px minmax(0,1fr) 36px;gap:6px}
+button,input,select{margin:0;color:var(--text);font:inherit;min-width:0;cursor:pointer}
+button,select{height:36px;border:1px solid var(--border);border-radius:8px;padding:0 12px;background:#232c3f;font-weight:550;white-space:nowrap}
+select{max-width:100%;text-overflow:ellipsis;width:100%;padding-right:7px}
+button:hover:enabled,select:hover{border-color:var(--tauri);background:#30405f}
+button:active:enabled{background:#374e7b}
+button:disabled{opacity:.5;cursor:default}
+button svg{vertical-align:middle}
+button:focus-visible,select:focus-visible,input:focus-visible,#viewport:focus-visible{
+  outline:2px solid #a9c5ff;outline-offset:3px;z-index:2;
+}
+.arrow{display:grid;place-items:center;padding:0}
+.segment{background:#121826;border:1px solid var(--border);border-radius:9px;display:flex;padding:2px;gap:2px;height:36px}
+.segment button{flex:1;border:1px solid transparent;height:30px;line-height:1;border-radius:6px;background:transparent;color:var(--dim);font-size:13px;font-weight:600}
+.segment button[aria-pressed=true]{color:#fff;background:#35476f;border-color:#5871a7;box-shadow:0 1px 3px #0004}
+button[data-engine]{display:flex;align-items:center;justify-content:center;gap:7px}
+button[data-engine=tauri]::before,button[data-engine=gpui]::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--tauri)}
+button[data-engine=gpui]::after{background:var(--gpui)}
+#tools{display:grid;grid-template-columns:auto minmax(64px,1fr) auto;align-items:center;gap:18px}
+#tools .segment button{flex:1 0 auto}
+#slider{width:100%;height:28px;appearance:none;background:transparent;accent-color:var(--tauri);touch-action:pan-y}
+#slider::-webkit-slider-runnable-track{height:5px;background:linear-gradient(to right,var(--tauri) var(--split),var(--gpui) var(--split));border-radius:10px}
+#slider::-webkit-slider-thumb{appearance:none;box-sizing:border-box;width:16px;height:16px;margin-top:-5.5px;border:2px solid #182238;box-shadow:0 0 0 1px #b1c8ff;border-radius:50%;background:white}
+#slider::-moz-range-track{height:5px;border-radius:10px;background:var(--gpui)}
+#slider::-moz-range-progress{height:5px;border-radius:10px;background:var(--tauri)}
+#slider::-moz-range-thumb{width:14px;height:14px;background:white;border-radius:50%;border:2px solid #182238}
+.note{font-size:13px;color:#c5d5ef;border-left:2px solid var(--tauri);padding-left:10px;margin:0 2px;overflow-wrap:anywhere}
+#viewport{
+  flex:1;min-width:0;min-height:0;overflow:auto;display:flex;
+  border:1px solid #293247;border-radius:12px;padding:10px;
+  background-color:#0a0e17;
+  background-image:radial-gradient(#253046 0.8px,transparent 1px);
+  background-size:16px 16px;
+  scrollbar-color:#47546f #141a27;
+}
+#stage{
+  margin:auto;flex:none;position:relative;isolation:isolate;outline:1px solid #3c465d;
+  box-shadow:0 4px 16px #0005;background:#151a27;cursor:ew-resize;
+  user-select:none;-webkit-user-select:none;touch-action:pan-y pinch-zoom;
+}
+#viewport.full #stage{touch-action:auto}
+#stage img{position:absolute;inset:0;display:block;width:100%;height:100%;pointer-events:none}
+#tauri{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#seam{position:absolute;inset:0 auto 0 var(--split);width:2px;background:#deebff;box-shadow:0 0 5px #17274f;transform:translateX(-1px)}
+#handle{
+  width:34px;height:34px;border-radius:50%;display:grid;place-items:center;
+  position:absolute;left:1px;top:50%;transform:translate(-50%,-50%);background:#e2eeff;
+  color:#162139;border:1px solid white;box-shadow:0 2px 6px #0006;touch-action:none;
+}
+#message{font-size:15px;max-width:40em;margin:auto;padding:20px;text-align:center;color:#cad7f6}
+footer{color:var(--dim);font-size:12px;flex-wrap:wrap;gap:4px 16px}
+kbd{font:inherit;font-weight:600;color:#dfe9fd;white-space:nowrap}
+#meta{display:flex;gap:8px;flex-wrap:wrap}
+#meta strong{color:#dfe9fd;font-weight:600}
+@media(min-width:881px) and (max-height:850px){
+  main{gap:7px;padding-top:8px;padding-bottom:7px}
+  .controls{padding:9px 12px;gap:8px}
+  .heading{font-size:11px}
+  .pick{gap:3px}
+  .mark{width:24px;height:24px}
+  header h1{font-size:17px}
+}
+@media(max-width:880px){
+  main{gap:8px;min-height:565px}
+  .screen{flex-basis:100%}
+  .controls{padding:9px;gap:8px}
+  .language,.size{flex:1}
+  .heading{font-size:11px}
+  .pick{gap:3px}
+  #tools{gap:10px}
+  .segment button{padding:0 9px}
+  #hint{display:none}
+}
+@media(max-width:610px){
+  main{padding:9px;min-height:585px}
+  #coverage{font-size:12px}
+  #coverage span,.subtitle{display:none}
+  .size{flex:1.45}
+  #sizes{display:none}
+  #small-size{display:block}
+  #tools{grid-template-columns:1fr auto;gap:4px 6px}
+  #slider{grid-area:2/1/3/3;height:20px}
+  .segment button{font-size:12px;padding:0 7px}
+  .navigation{gap:4px}
+  #viewport{padding:6px}
+  #handle{width:27px;height:27px}
+  #meta{font-size:11px;gap:4px}
+}
+@media(min-width:611px){#small-size{display:none}}
+@media(max-width:405px){
+  .segment button{padding:0 4px}
+  button[data-engine]{gap:3px}
+  button[data-engine=tauri]::before,button[data-engine=gpui]::after{width:5px;height:5px}
+  .heading,.note{font-size:11px}
+  .row{gap:7px}
+  .zoom-label{display:none}
+}
+</style>
+</head>
+<body>
+<main id="viewer" style="--split:50%">
+  <header>
+    <div class="row">
+      <svg class="mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <path d="M14 2a14 14 0 0 0 0 28z" fill="#99b5ff"/>
+        <path d="M18 2a14 14 0 0 1 0 28z" fill="#60ddbd"/>
+        <circle cx="16" cy="16" r="7" stroke="#10141e" stroke-width="2.5"/>
+      </svg>
+      <h1>Giveaway Scout<span class="subtitle"> · Tauri и GPUI</span></h1>
+    </div>
+    <p id="coverage"><strong id="pairs"></strong><span id="counts"></span></p>
+  </header>
+  <div class="controls">
+    <div class="row">
+      <div class="pick screen">
+        <label class="heading" for="section">Экран и состояние <span id="count"></span></label>
+        <div class="navigation">
+          <button class="arrow" id="prev" title="Предыдущий экран (Page Up)" aria-label="Предыдущий экран" aria-keyshortcuts="PageUp"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3-5 5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          <select id="section"></select>
+          <button class="arrow" id="next" title="Следующий экран (Page Down)" aria-label="Следующий экран" aria-keyshortcuts="PageDown"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        </div>
+      </div>
+      <div class="pick language">
+        <span class="heading" id="lang-label">Язык интерфейса</span>
+        <div class="segment" id="languages" role="group" aria-labelledby="lang-label">
+          <button lang="en" data-lang="en">English</button>
+          <button data-lang="ru">Русский</button>
+        </div>
+      </div>
+      <div class="pick size">
+        <span class="heading" id="size-label">Размер окна</span>
+        <div class="segment" id="sizes" role="group" aria-labelledby="size-label"></div>
+        <select id="small-size" aria-labelledby="size-label"></select>
+      </div>
+    </div>
+    <div id="tools">
+      <div class="segment" id="modes" role="group" aria-label="Режим сравнения">
+        <button id="left" data-engine="tauri" title="Показать только Tauri (1)">Tauri</button>
+        <button id="both" title="Поставить границу по центру (2)">Сравнить</button>
+        <button id="right" data-engine="gpui" title="Показать только GPUI (3)">GPUI</button>
+      </div>
+      <input type="range" min="0" max="100" step="1" value="50" id="slider" aria-label="Доля снимка Tauri слева" title="Перетащите границу на снимке или сдвиньте ползунок">
+      <div class="segment" id="zoom" role="group" aria-label="Масштаб">
+        <button id="fit" title="Вписать снимок в область просмотра">Вписать</button>
+        <button id="full" title="Один пиксель снимка на один пиксель страницы">1:1</button>
+      </div>
+    </div>
+  </div>
+  <p class="note" id="note" hidden></p>
+  <div id="viewport" tabindex="0" role="region" aria-label="Сравнение клиентской области. Tauri слева, GPUI справа.">
+    <div id="stage" hidden>
+      <img id="gpui" alt="GPUI" draggable="false">
+      <img id="tauri" alt="Tauri" draggable="false">
+      <div id="seam" aria-hidden="true">
+        <div id="handle"><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m8 8-4 4 4 4m8-8 4 4-4 4M12 5v14"/></svg></div>
+      </div>
+    </div>
+    <p id="message" role="status">Загрузка снимков…</p>
+  </div>
+  <footer>
+    <p id="meta" role="status"><strong id="group"></strong><span id="details"></span></p>
+    <p id="hint">Экраны <kbd>PgUp / PgDn</kbd> · Версии <kbd>1 / 2 / 3</kbd> · Граница <kbd>← →</kbd></p>
+  </footer>
+</main>
+<noscript>Для сравнения снимков включите JavaScript в браузере.</noscript>
+<!-- EMBED_COMPARISON -->
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const { screens, languages, sizes, pairs } = JSON.parse(byId('catalog').textContent);
+const section = byId('section'), compactSize = byId('small-size');
+const stage = byId('stage'), viewport = byId('viewport'), slider = byId('slider');
+const splitButtons = [byId('left'), byId('both'), byId('right')];
+const sizeButtons = [], languageButtons = Array.from(byId('languages').children);
+const pictures = [byId('tauri'), byId('gpui')];
+function titleSize(size) { return size.replace('x', ' × '); }
+function pressed(button, flag) { button.setAttribute('aria-pressed', String(flag)); }
+function nameFor(n, one, few, many) {
+  const end = n % 10, teens = n % 100;
+  return n + ' ' + ((teens >= 11 && teens <= 14) ? many : end === 1 ? one : (end >= 2 && end <= 4 ? few : many));
+}
+byId('pairs').textContent = nameFor(pairs, 'пара', 'пары', 'пар') + ' снимков';
+byId('counts').textContent = ' · ' + nameFor(screens.length, 'состояние', 'состояния', 'состояний') + ' × ' + languages.length + ' языка × ' + sizes.length + ' размера';
+let group;
+for (const screen of screens) {
+  if (!group || group.label !== screen.group) {
+    group = document.createElement('optgroup');
+    group.label = screen.group;
+    section.append(group);
+  }
+  group.append(new Option(screen.label, screen.id));
+}
+byId('prev').disabled = byId('next').disabled = screens.length < 2;
+for (const size of sizes) {
+  const button = document.createElement('button');
+  button.textContent = titleSize(size);
+  button.onclick = () => { dimensions = size; update(); };
+  sizeButtons.push(button);
+  byId('sizes').append(button);
+  compactSize.append(new Option(titleSize(size), size));
+}
+let index = 0, language = languages[0], dimensions = sizes[0], split = 50, actual = false;
+let generation = 0;
+const [initial, lang, size] = location.hash.slice(1).split('/');
+index = Math.max(0, screens.findIndex(s => s.id === initial));
+if (languages.includes(lang)) language = lang;
+if (sizes.includes(size)) dimensions = size;
+function setSplit(value) {
+  split = Math.max(0, Math.min(100, Math.round(value)));
+  byId('viewer').style.setProperty('--split', split + '%');
+  slider.value = String(split);
+  slider.setAttribute('aria-valuetext', 'Tauri ' + split + '%, GPUI ' + (100 - split) + '%');
+  byId('seam').hidden = split === 100 || split === 0;
+  pressed(splitButtons[0], split === 100);
+  pressed(splitButtons[1], !byId('seam').hidden);
+  pressed(splitButtons[2], split === 0);
+  pictures[0].setAttribute('aria-hidden', String(split === 0));
+  pictures[1].setAttribute('aria-hidden', String(split === 100));
+}
+function layout() {
+  const [width, height] = dimensions.split('x').map(Number);
+  pressed(byId('fit'), !actual);
+  pressed(byId('full'), actual);
+  viewport.classList.toggle('full', actual);
+  const css = getComputedStyle(viewport);
+  const roomX = viewport.clientWidth - 2 * parseFloat(css.paddingLeft);
+  const roomY = viewport.clientHeight - 2 * parseFloat(css.paddingTop);
+  const scale = actual ? 1 : Math.max(0, Math.min(1, roomX / width, roomY / height));
+  stage.style.width = width * scale + 'px';
+  stage.style.height = height * scale + 'px';
+  byId('details').textContent = screens[index].label + ' · ' + titleSize(dimensions) + ' · ' + Math.round(100 * scale) + '%';
+}
+function setZoom(wantFullSize) {
+  actual = wantFullSize;
+  layout();
+  viewport.scrollLeft = (viewport.scrollWidth - viewport.clientWidth) / 2;
+  viewport.scrollTop = (viewport.scrollHeight - viewport.clientHeight) / 2;
+}
+// Keep the embedded PNG data inert. Decode only the selected pair, and discard
+// the previous images and Blob URLs before requesting the next two.
+const activeUrls = [];
+function dropPair() {
+  for (const picture of pictures) picture.removeAttribute('src');
+  for (const url of activeUrls) URL.revokeObjectURL(url);
+  activeUrls.length = 0;
+}
+function pngUrl(id) {
+  const data = atob(byId(id).textContent);
+  const bytes = new Uint8Array(data.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = data.charCodeAt(i);
+  const url = URL.createObjectURL(new Blob([bytes], {type:'image/png'}));
+  activeUrls.push(url);
+  return url;
+}
+async function update() {
+  const screen = screens[index], current = ++generation;
+  const pair = (index * languages.length + languages.indexOf(language)) * sizes.length + sizes.indexOf(dimensions);
+  section.value = screen.id;
+  section.title = screen.group + ' · ' + screen.label;
+  compactSize.value = dimensions;
+  for (const button of languageButtons) pressed(button, button.dataset.lang === language);
+  sizeButtons.forEach((button, i) => pressed(button, sizes[i] === dimensions));
+  byId('count').textContent = (index + 1) + ' / ' + screens.length;
+  byId('group').textContent = screen.group;
+  byId('note').textContent = screen.note;
+  byId('note').hidden = !screen.note;
+  const message = byId('message');
+  message.textContent = 'Загрузка снимков…';
+  message.hidden = false;
+  stage.hidden = true;
+  dropPair();
+  layout();
+  try {
+    history.replaceState(null, '', '#' + screen.id + '/' + language + '/' + dimensions);
+  } catch { /* Local readers may disallow URL changes. */ }
+  try {
+    for (const picture of pictures) {
+      picture.alt = (picture.id === 'tauri' ? 'Tauri' : 'GPUI') + ' · ' + screen.label + ' · ' + language;
+      picture.src = pngUrl('png-' + pair + '-' + picture.id);
+    }
+    await Promise.all(pictures.map(picture => picture.decode()));
+    if (generation !== current) return;
+    if (pictures.some(p => p.naturalWidth + 'x' + p.naturalHeight !== dimensions)) throw Error('PNG size');
+    message.hidden = true;
+    stage.hidden = false;
+    layout();
+  } catch {
+    if (generation !== current) return;
+    dropPair();
+    message.textContent = 'Не удалось прочитать снимки. ' + screen.label + ' · ' + language + ' · ' + titleSize(dimensions);
+  }
+}
+function step(n) {
+  index = (index + n + screens.length) % screens.length;
+  update();
+}
+byId('prev').onclick = () => step(-1);
+byId('next').onclick = () => step(1);
+section.onchange = () => { index = screens.findIndex(s => s.id === section.value); update(); };
+compactSize.onchange = () => { dimensions = compactSize.value; update(); };
+for (const button of languageButtons) {
+  button.onclick = () => { language = button.dataset.lang; update(); };
+}
+byId('fit').onclick = () => setZoom(false);
+byId('full').onclick = () => setZoom(true);
+splitButtons.forEach((button, i) => { button.onclick = () => setSplit([100, 50, 0][i]); });
+slider.oninput = () => setSplit(Number(slider.value));
+function drag(event) {
+  const rect = stage.getBoundingClientRect();
+  if (rect.width) setSplit(100 * (event.clientX - rect.left) / rect.width);
+}
+stage.onpointerdown = event => {
+  if (!event.isPrimary || event.button !== 0) return;
+  if (actual && event.pointerType === 'touch' && !byId('handle').contains(event.target)) return;
+  stage.setPointerCapture(event.pointerId);
+  drag(event);
+};
+stage.onpointermove = event => {
+  if (stage.hasPointerCapture(event.pointerId)) drag(event);
+};
+document.addEventListener('keydown', event => {
+  if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+  if (event.target.tagName === 'SELECT' || event.target === slider) return;
+  switch (event.key) {
+    case 'PageUp': step(-1); break;
+    case 'PageDown': step(1); break;
+    case '1': setSplit(100); break;
+    case '2': setSplit(50); break;
+    case '3': setSplit(0); break;
+    case 'ArrowLeft':
+    case 'ArrowRight':
+      if (actual && event.target === viewport && viewport.scrollWidth > viewport.clientWidth) return;
+      setSplit(split + (event.key === 'ArrowLeft' ? -1 : 1)); break;
+    default: return;
+  }
+  event.preventDefault();
+});
+new ResizeObserver(layout).observe(viewport);
+setSplit(50);
+update();
+</script>
+</body>
+</html>

@@ -5,8 +5,8 @@ use tokio::sync::Semaphore;
 use url::{Host, Url};
 
 use crate::{
-    fanatical_game_slug, is_free_steam_keys_redirect, is_gamer_power_redirect, known_destination,
-    steam_store_app_id,
+    campaign_identity::ALIENWARE_GIVEAWAY_PREFIX, fanatical_game_slug, is_free_steam_keys_redirect,
+    is_gamer_power_redirect, known_destination, steam_store_app_id,
 };
 
 const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -146,6 +146,14 @@ impl<T: RedirectTransport> OriginResolver<T> {
                 if is_gamer_power_redirect(target.as_str()) {
                     current = target;
                     continue;
+                }
+                if let Some(identity) = known_destination(target.as_str())
+                    && match identity.origin_source {
+                        Some(source) => source != crate::GiveawaySource::GamerPower,
+                        None => identity.key.starts_with(ALIENWARE_GIVEAWAY_PREFIX),
+                    }
+                {
+                    return Ok(identity.url);
                 }
                 // Keep the publisher's link for other external destinations.
                 return Ok(original.to_owned());

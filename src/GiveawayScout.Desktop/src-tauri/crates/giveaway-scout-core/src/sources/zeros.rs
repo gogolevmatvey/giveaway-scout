@@ -144,6 +144,7 @@ fn parse_at(json: &str, now: OffsetDateTime) -> Result<Vec<GiveawayItem>, Source
         items.push(GiveawayItem {
             source: GiveawaySource::Zeros,
             mobile_platforms: Default::default(),
+            is_dlc: false,
             source_id: id.to_owned(),
             title,
             // The site has no supported period deep link. Never invent a URL from untrusted JSON.

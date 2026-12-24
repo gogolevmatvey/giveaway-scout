@@ -18,6 +18,7 @@ fn item(url: &str) -> GiveawayItem {
         kind: GiveawayKind::Giveaway,
         store: GameStore::Unknown,
         mobile_platforms: Default::default(),
+        is_dlc: false,
         details: None,
     }
 }

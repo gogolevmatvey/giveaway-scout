@@ -67,6 +67,7 @@ mod tests {
                     kind: GiveawayKind::Giveaway,
                     store: GameStore::Steam,
                     mobile_platforms: Default::default(),
+                    is_dlc: false,
                     details: None,
                 }],
                 &[GiveawaySource::GiveeClub],
@@ -89,6 +90,29 @@ mod tests {
         }
         fn flush(&mut self) -> io::Result<()> {
             Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn claim_page_is_localized_and_in_json() {
+        let (database, mut record) = seed("https://store.steampowered.com/app/123/");
+        record.claim_page_title = Some("Winter ride".into());
+        let mut settings = database.settings().unwrap();
+        for (lang, prefix) in [
+            ("en", "Claim on the page for"),
+            ("ru", "Получить на странице"),
+        ] {
+            settings.language_code = Some(lang.into());
+            let format = crate::output::DisplayFormat::new(&settings);
+            let mut out = Vec::new();
+            crate::output::notification(&mut out, &record, format, false).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains(&format!("{prefix} Winter ride")));
+            assert!(text.contains(&record.url));
+            let mut json = Vec::new();
+            crate::output::notification(&mut json, &record, format, true).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            assert_eq!(value["record"]["claimPageTitle"], "Winter ride");
         }
     }
 

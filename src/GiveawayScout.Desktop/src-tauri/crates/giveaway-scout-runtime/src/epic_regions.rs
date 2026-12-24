@@ -1,27 +1,21 @@
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
-use giveaway_scout_core::{is_gamer_power_redirect, models::valid_epic_games_country};
+use giveaway_scout_core::is_gamer_power_redirect;
+#[cfg(any(windows, target_os = "linux", test))]
+use giveaway_scout_core::models::valid_epic_games_country;
 use reqwest::{
     Client, Response, StatusCode, Url,
-    header::{HeaderValue, LOCATION, RETRY_AFTER},
+    header::{HeaderMap, LOCATION},
 };
 use scraper::{Html, Selector};
-use serde::Deserialize;
+#[cfg(any(windows, target_os = "linux", test))]
 use serde_json::Value;
-use time::{OffsetDateTime, format_description::well_known::Rfc2822};
 
-const CATALOG: &str = "https://api.egdata.app";
 const EPIC_HOST: &str = "store.epicgames.com";
 const GIVEE_HOST: &str = "givee.club";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 const MAX_EVENT_BYTES: usize = 512 * 1024;
-const MAX_CATALOG_BYTES: usize = 256 * 1024;
+const MAX_GIVEE_REDIRECTS: usize = 3;
 
 pub(crate) type RegionFuture<'a, T> = Pin<Box<dyn Future<Output = Option<T>> + Send + 'a>>;
 
@@ -32,6 +26,17 @@ pub(crate) struct Restrictions {
 }
 
 impl Restrictions {
+    // Both fields must be explicitly present. Null means no restriction;
+    // missing or malformed data is not evidence of availability.
+    #[cfg(any(windows, target_os = "linux", test))]
+    pub(super) fn from_offer(offer: &Value) -> Option<Self> {
+        Self::from_country_lists(
+            serde_json::from_value(offer.get("countriesWhitelist")?.clone()).ok()?,
+            serde_json::from_value(offer.get("countriesBlacklist")?.clone()).ok()?,
+        )
+    }
+
+    #[cfg(any(windows, target_os = "linux", test))]
     pub(crate) fn from_country_lists(
         allowed: Option<Vec<String>>,
         denied: Option<Vec<String>>,
@@ -59,13 +64,31 @@ impl Restrictions {
 }
 
 pub(crate) trait EpicRegionLookup: Send + Sync {
+    /// Return the observed destination without following links off the source site.
+    /// A failed or ambiguous lookup has no destination.
     fn resolve<'a>(&'a self, original: &'a str) -> RegionFuture<'a, String>;
-    fn restrictions<'a>(&'a self, product_url: &'a str) -> RegionFuture<'a, Restrictions>;
+    fn restrictions<'a>(&'a self, _product_url: &'a str) -> RegionFuture<'a, Restrictions> {
+        Box::pin(async { None })
+    }
+
+    fn product_regions<'a>(
+        &'a self,
+        products: &'a [String],
+    ) -> RegionFuture<'a, HashMap<String, Restrictions>> {
+        Box::pin(async move {
+            let mut result = HashMap::new();
+            for url in products {
+                if let Some(rules) = self.restrictions(url).await {
+                    result.insert(url.clone(), rules);
+                }
+            }
+            Some(result)
+        })
+    }
 }
 
 struct EpicCatalogLookup {
     client: Option<Client>,
-    catalog_retry_at: Mutex<Option<Instant>>,
 }
 
 pub(crate) fn production_epic_region_lookup() -> Arc<dyn EpicRegionLookup> {
@@ -80,7 +103,6 @@ pub(crate) fn production_epic_region_lookup() -> Arc<dyn EpicRegionLookup> {
     }
     Arc::new(EpicCatalogLookup {
         client: client.ok(),
-        catalog_retry_at: Mutex::new(None),
     })
 }
 
@@ -91,84 +113,26 @@ impl EpicRegionLookup for EpicCatalogLookup {
                 return Some(product);
             }
             let client = self.client.as_ref()?;
-            if is_gamer_power_redirect(original) {
-                let wrapper = Url::parse(original).ok()?;
+            if let Some(wrapper) = gamer_power_wrapper(original) {
                 let response = client.get(wrapper.clone()).send().await.ok()?;
-                return redirect_product(
-                    &wrapper,
-                    response.status(),
-                    response.headers().get(LOCATION),
-                );
+                let target = redirect_url(&wrapper, response.status(), response.headers())?;
+                return Some(target.into());
             }
 
-            let event_url = givee_event_url(original)?;
-            let response = client.get(event_url).send().await.ok()?;
-            let body = read_bounded(response, MAX_EVENT_BYTES).await?;
-            givee_product(std::str::from_utf8(&body).ok()?)
+            let event = GiveeEvent::parse(original)?;
+            tokio::time::timeout(REQUEST_TIMEOUT, event.destination(client))
+                .await
+                .ok()?
         })
     }
 
-    fn restrictions<'a>(&'a self, product_url: &'a str) -> RegionFuture<'a, Restrictions> {
-        Box::pin(async move {
-            let slug = product_slug(product_url)?;
-            let mapped: MappedOffer = self.catalog_json(&format!("/offer-by-slug/{slug}")).await?;
-            if !valid_catalog_segment(&mapped.id) {
-                return None;
-            }
-            let details: CatalogOffer =
-                self.catalog_json(&format!("/offers/{}", mapped.id)).await?;
-            details.restrictions(&mapped.id, &slug)
-        })
+    #[cfg(any(windows, target_os = "linux"))]
+    fn product_regions<'a>(
+        &'a self,
+        products: &'a [String],
+    ) -> RegionFuture<'a, HashMap<String, Restrictions>> {
+        Box::pin(async move { Some(crate::epic_catalog::product_regions(products).await) })
     }
-}
-
-impl EpicCatalogLookup {
-    async fn catalog_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Option<T> {
-        if self
-            .catalog_retry_at
-            .lock()
-            .ok()?
-            .is_some_and(|retry_at| Instant::now() < retry_at)
-        {
-            return None;
-        }
-        let response = self
-            .client
-            .as_ref()?
-            .get(format!("{CATALOG}{path}"))
-            .send()
-            .await
-            .ok()?;
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            let delay = retry_after(
-                response.headers().get(RETRY_AFTER),
-                OffsetDateTime::now_utc(),
-            );
-            let now = Instant::now();
-            let deadline = now
-                .checked_add(delay)
-                .unwrap_or(now + Duration::from_secs(24 * 60 * 60));
-            let mut retry_at = self.catalog_retry_at.lock().ok()?;
-            *retry_at = Some(retry_at.map_or(deadline, |prior| prior.max(deadline)));
-            return None;
-        }
-        let body = read_bounded(response, MAX_CATALOG_BYTES).await?;
-        serde_json::from_slice(&body).ok()
-    }
-}
-
-fn retry_after(value: Option<&HeaderValue>, now: OffsetDateTime) -> Duration {
-    value
-        .and_then(|header| header.to_str().ok())
-        .and_then(|value| {
-            let value = value.trim();
-            value.parse().ok().map(Duration::from_secs).or_else(|| {
-                let deadline = OffsetDateTime::parse(value, &Rfc2822).ok()?;
-                Some(Duration::try_from(deadline - now).unwrap_or_default())
-            })
-        })
-        .unwrap_or(DEFAULT_RETRY_AFTER)
-        .max(Duration::from_secs(1))
 }
 
 async fn read_bounded(mut response: Response, limit: usize) -> Option<Vec<u8>> {
@@ -189,42 +153,22 @@ async fn read_bounded(mut response: Response, limit: usize) -> Option<Vec<u8>> {
     Some(body)
 }
 
-#[derive(Deserialize)]
-struct MappedOffer {
-    id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CatalogOffer {
-    id: String,
-    offer_mappings: Vec<OfferMapping>,
-    countries_blacklist: Value,
-    countries_whitelist: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OfferMapping {
-    page_slug: String,
-    page_type: String,
-}
-
-impl CatalogOffer {
-    fn restrictions(self, expected_id: &str, expected_slug: &str) -> Option<Restrictions> {
-        if self.id != expected_id
-            || !self.offer_mappings.iter().any(|mapping| {
-                matches!(mapping.page_type.as_str(), "productHome" | "offer")
-                    && mapping.page_slug.eq_ignore_ascii_case(expected_slug)
-            })
-        {
-            return None;
-        }
-        Restrictions::from_country_lists(
-            serde_json::from_value(self.countries_whitelist).ok()?,
-            serde_json::from_value(self.countries_blacklist).ok()?,
-        )
+#[cfg(any(windows, target_os = "linux", test))]
+pub(super) fn mapped_restrictions(mapping: &Value, slug: &str) -> Option<Restrictions> {
+    let offer = mapping.get("offer")?;
+    let id = mapping.get("offerId")?.as_str()?;
+    if !valid_catalog_segment(id)
+        || offer["id"] != id
+        || !offer.get("offerMappings")?.as_array()?.iter().any(|entry| {
+            matches!(entry["pageType"].as_str(), Some("productHome" | "offer"))
+                && entry["pageSlug"]
+                    .as_str()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(slug))
+        })
+    {
+        return None;
     }
+    Restrictions::from_offer(offer)
 }
 
 fn valid_catalog_segment(value: &str) -> bool {
@@ -236,14 +180,17 @@ fn valid_catalog_segment(value: &str) -> bool {
 }
 
 fn official_https(url: &Url, host: &str) -> bool {
+    url.host_str() == Some(host) && plain_https(url)
+}
+
+fn plain_https(url: &Url) -> bool {
     url.scheme() == "https"
-        && url.host_str() == Some(host)
         && url.username().is_empty()
         && url.password().is_none()
         && url.port().is_none()
 }
 
-fn locale_segment(value: &str) -> bool {
+pub(super) fn locale_segment(value: &str) -> bool {
     let alphabetic_pair =
         |segment: &str| segment.len() == 2 && segment.bytes().all(|b| b.is_ascii_alphabetic());
     alphabetic_pair(value)
@@ -278,55 +225,185 @@ fn product_url(slug: &str) -> String {
     format!("https://{EPIC_HOST}/p/{slug}")
 }
 
-fn redirect_product(
-    wrapper: &Url,
-    status: StatusCode,
-    location: Option<&HeaderValue>,
-) -> Option<String> {
+pub(super) fn requires_link_resolution(original: &str) -> bool {
+    gamer_power_wrapper(original).is_some() || GiveeEvent::parse(original).is_some()
+}
+
+fn gamer_power_wrapper(original: &str) -> Option<Url> {
+    let mut url = Url::parse(original).ok()?;
+    // The feed can supply only an article URL. Its slug is also used by
+    // /open/. Validate the final request with the same rules in both cases.
+    if !url.path().starts_with("/open/") {
+        if !url.path().ends_with("-giveaway") {
+            return None;
+        }
+        url.set_path(&format!("/open{}", url.path()));
+    }
+    url.set_fragment(None);
+    is_gamer_power_redirect(url.as_str()).then_some(url)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ResolvedLink {
+    Product(String),
+    External,
+}
+
+impl ResolvedLink {
+    pub(super) fn from_url(value: &str) -> Option<Self> {
+        if let Some(product) = canonical_epic_product_url(value) {
+            return Some(Self::Product(product));
+        }
+        // A publisher's own claim page is distinct from an unknown product.
+        // An intermediate hop or a non-product page on Epic provides no such evidence.
+        let url = Url::parse(value).ok()?;
+        let domain = url.domain()?.trim_end_matches('.');
+        if !plain_https(&url)
+            || !domain.contains('.')
+            || ["epicgames.com", "gamerpower.com", GIVEE_HOST]
+                .into_iter()
+                .any(|host| {
+                    domain == host || domain.strip_suffix(host).is_some_and(|s| s.ends_with('.'))
+                })
+        {
+            return None;
+        }
+        Some(Self::External)
+    }
+}
+
+fn redirect_url(base: &Url, status: StatusCode, headers: &HeaderMap) -> Option<Url> {
     if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
         return None;
     }
-    let destination = wrapper.join(location?.to_str().ok()?).ok()?;
-    canonical_epic_product_url(destination.as_str())
-}
-
-fn givee_event_url(original: &str) -> Option<String> {
-    let url = Url::parse(original).ok()?;
-    if !official_https(&url, GIVEE_HOST) {
+    let mut locations = headers.get_all(LOCATION).iter();
+    let location = locations.next()?.to_str().ok()?.trim();
+    if locations.next().is_some() || location.is_empty() {
         return None;
     }
-    let mut parts = url.path_segments()?.collect::<Vec<_>>();
-    if parts.last() == Some(&"") {
-        parts.pop();
-    }
-    let id = match parts.as_slice() {
-        ["event", id] => *id,
-        [locale, "event", id] if locale_segment(locale) => *id,
-        _ => return None,
-    };
-    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let id = id.parse::<u64>().ok()?;
-    (id != 0).then(|| format!("https://{GIVEE_HOST}/event/{id}"))
+    let target = base.join(location).ok()?;
+    plain_https(&target).then_some(target)
 }
 
-fn givee_product(html: &str) -> Option<String> {
+struct GiveeEvent {
+    id: u64,
+    url: Url,
+    previous: Vec<Url>,
+}
+
+impl GiveeEvent {
+    fn parse(original: &str) -> Option<Self> {
+        let url = Url::parse(original).ok()?;
+        if !official_https(&url, GIVEE_HOST) {
+            return None;
+        }
+        let mut parts = url.path_segments()?.collect::<Vec<_>>();
+        if parts.last() == Some(&"") {
+            parts.pop();
+        }
+        let (locale, id) = match parts.as_slice() {
+            ["event", id] => ("en", *id),
+            [locale, "event", id] if locale_segment(locale) => (*locale, *id),
+            _ => return None,
+        };
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let id = id.parse::<u64>().ok()?;
+        if id == 0 {
+            return None;
+        }
+        let url = Url::parse(&format!("https://{GIVEE_HOST}/{locale}/event/{id}")).ok()?;
+        Some(Self {
+            id,
+            url,
+            previous: Vec::new(),
+        })
+    }
+
+    fn redirect(&mut self, status: StatusCode, headers: &HeaderMap) -> Option<()> {
+        if self.previous.len() >= MAX_GIVEE_REDIRECTS {
+            return None;
+        }
+        let target = redirect_url(&self.url, status, headers)?;
+        let next = Self::parse(target.as_str())?;
+        if next.id != self.id || next.url == self.url || self.previous.contains(&next.url) {
+            return None;
+        }
+        self.previous
+            .push(std::mem::replace(&mut self.url, next.url));
+        Some(())
+    }
+
+    async fn destination(mut self, client: &Client) -> Option<String> {
+        loop {
+            let response = client.get(self.url.clone()).send().await.ok()?;
+            if response.status() == StatusCode::OK {
+                let body = read_bounded(response, MAX_EVENT_BYTES).await?;
+                return givee_destination(std::str::from_utf8(&body).ok()?);
+            }
+            self.redirect(response.status(), response.headers())?;
+        }
+    }
+}
+
+fn givee_destination(html: &str) -> Option<String> {
     let selector =
         Selector::parse("#event .content-links a[href]").expect("valid Givee Club selector");
     let document = Html::parse_document(html);
-    let mut slugs = document
-        .select(&selector)
-        .filter_map(|anchor| product_slug(anchor.value().attr("href")?));
-    let first = slugs.next()?;
-    slugs.all(|slug| slug == first).then(|| product_url(&first))
+    let mut destination = None;
+    for anchor in document.select(&selector) {
+        let href = anchor.value().attr("href")?;
+        let link = match ResolvedLink::from_url(href)? {
+            ResolvedLink::Product(url) => url,
+            ResolvedLink::External => href.to_owned(),
+        };
+        if destination.as_ref().is_some_and(|first| first != &link) {
+            return None;
+        }
+        destination = Some(link);
+    }
+    destination
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::header::HeaderValue;
 
     const SKULL: &str = "https://store.epicgames.com/p/skull-and-bones--deluxe-edition";
+    const MAHJONG: &str = "https://store.epicgames.com/p/demonic-mahjong-b2778d";
+    const GIVEE: &str = "https://givee.club/event/1551";
+    const GIVEE_EN: &str = "https://givee.club/en/event/1551";
+    const GIVEE_RU: &str = "https://givee.club/ru/event/1551";
+    const GAMER_POWER: &str = "https://www.gamerpower.com/open/demonic-mahjong-epic-games-giveaway";
+    const GAMER_POWER_ARTICLE: &str =
+        "https://www.gamerpower.com/demonic-mahjong-epic-games-giveaway";
+
+    fn location(target: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(LOCATION, HeaderValue::from_str(target).unwrap());
+        headers
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Givee Club and GamerPower pages for Demonic Mahjong"]
+    async fn live_demonic_mahjong_links_resolve_to_one_epic_product() {
+        let lookup = production_epic_region_lookup();
+        for source in [GIVEE, GIVEE_EN, GIVEE_RU, GAMER_POWER, GAMER_POWER_ARTICLE] {
+            let destination = lookup.resolve(source).await.expect(source);
+            assert_eq!(
+                product_slug(&destination).as_deref(),
+                Some("demonic-mahjong-b2778d"),
+                "{source}"
+            );
+            assert_eq!(
+                canonical_epic_product_url(&destination).as_deref(),
+                Some(MAHJONG),
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn only_a_verified_product_address_is_used() {
@@ -353,41 +430,167 @@ mod tests {
     }
 
     #[test]
-    fn givee_uses_one_distinct_product_from_the_event_links_only() {
-        assert_eq!(
-            givee_event_url("https://givee.club/ru/event/1537").as_deref(),
-            Some("https://givee.club/event/1537")
+    fn givee_preserves_explicit_locale_and_defaults_to_english() {
+        for (original, expected) in [
+            (GIVEE, GIVEE_EN),
+            (GIVEE_EN, GIVEE_EN),
+            (GIVEE_RU, GIVEE_RU),
+            ("https://givee.club/ru/event/1551/?ad=1#test", GIVEE_RU),
+        ] {
+            assert_eq!(GiveeEvent::parse(original).unwrap().url.as_str(), expected);
+        }
+        for invalid in [
+            "https://givee.club/ru/event/not-an-event",
+            "https://givee.club/event/0",
+            "https://givee.club/en/event/1551/unrelated",
+            "http://givee.club/event/1551",
+            "https://user@givee.club/ru/event/1551",
+            "https://givee.club:8443/event/1551",
+            "https://givee.club.example/event/1551",
+        ] {
+            assert!(GiveeEvent::parse(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn givee_redirects_stay_on_the_same_event_and_stop_at_three_hops() {
+        let mut event = GiveeEvent::parse(GIVEE).unwrap();
+        event
+            .redirect(StatusCode::FOUND, &location("/ru/event/1551"))
+            .unwrap();
+        assert_eq!(event.url.as_str(), GIVEE_RU);
+        for invalid in [
+            GIVEE_EN,
+            GIVEE,
+            GIVEE_RU,
+            "/ru/event/1551?tracking=1",
+            "/ru/event/1552",
+            "/login",
+            "http://givee.club/fr/event/1551",
+            "https://givee.club:1234/fr/event/1551",
+            "https://user@givee.club/fr/event/1551",
+            "//example.com/fr/event/1551",
+            MAHJONG,
+        ] {
+            assert!(
+                event
+                    .redirect(StatusCode::FOUND, &location(invalid))
+                    .is_none(),
+                "{invalid}"
+            );
+        }
+        let mut repeated = location("/fr/event/1551");
+        repeated.append(LOCATION, HeaderValue::from_static("/es/event/1551"));
+        assert!(event.redirect(StatusCode::FOUND, &repeated).is_none());
+        assert!(
+            event
+                .redirect(StatusCode::FOUND, &HeaderMap::new())
+                .is_none()
         );
-        assert!(givee_event_url("https://givee.club/ru/event/not-an-event").is_none());
+        assert!(
+            event
+                .redirect(StatusCode::NOT_MODIFIED, &location("/fr/event/1551"))
+                .is_none()
+        );
+        event
+            .redirect(
+                StatusCode::PERMANENT_REDIRECT,
+                &location("https://givee.club/fr/event/1551"),
+            )
+            .unwrap();
+        event
+            .redirect(StatusCode::TEMPORARY_REDIRECT, &location("/es/event/1551"))
+            .unwrap();
+        assert!(
+            event
+                .redirect(StatusCode::SEE_OTHER, &location("/de/event/1551"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn givee_uses_one_distinct_product_from_the_event_links_only() {
         let html = format!(
             r#"
             <a href="https://store.epicgames.com/p/unrelated">Outside link</a>
             <div id="event"><div class="content-links"><a href="{SKULL}">Link</a>
             <a href="{SKULL}?tracking=1">Same link</a></div></div>"#
         );
-        assert_eq!(givee_product(&html).as_deref(), Some(SKULL));
+        assert_eq!(givee_destination(&html).as_deref(), Some(SKULL));
         let conflicting = html.replace(
             &format!("{SKULL}?tracking=1"),
             "https://store.epicgames.com/p/different-edition",
         );
-        assert!(givee_product(&conflicting).is_none());
-        assert!(givee_product(&format!(r#"<a href="{SKULL}">Only an article link</a>"#)).is_none());
+        assert!(givee_destination(&conflicting).is_none());
+        assert!(
+            givee_destination(&format!(r#"<a href="{SKULL}">Only an article link</a>"#)).is_none()
+        );
+        let external = "https://publisher.example/claim";
+        assert!(
+            givee_destination(&html.replace(&format!("{SKULL}?tracking=1"), external)).is_none()
+        );
+        let publisher = format!(
+            r#"<div id="event"><div class="content-links"><a href="{external}">Claim</a></div></div>"#
+        );
+        assert_eq!(givee_destination(&publisher).as_deref(), Some(external));
     }
 
     #[test]
-    fn gamer_power_requires_an_epic_first_hop() {
-        let wrapper = Url::parse(
-            "https://www.gamerpower.com/open/skull-and-bones-deluxe-edition-epic-games-giveaway",
-        )
-        .unwrap();
-        let location = HeaderValue::from_str(SKULL).unwrap();
+    fn gamer_power_article_uses_the_same_validated_claim_url() {
+        for original in [GAMER_POWER_ARTICLE, GAMER_POWER] {
+            assert!(requires_link_resolution(original));
+            assert_eq!(gamer_power_wrapper(original).unwrap().as_str(), GAMER_POWER);
+        }
         assert_eq!(
-            redirect_product(&wrapper, StatusCode::MOVED_PERMANENTLY, Some(&location)).as_deref(),
-            Some(SKULL)
+            gamer_power_wrapper("https://gamerpower.com/game-giveaway#info")
+                .unwrap()
+                .as_str(),
+            "https://gamerpower.com/open/game-giveaway"
         );
-        assert!(redirect_product(&wrapper, StatusCode::OK, Some(&location)).is_none());
-        let unrelated = HeaderValue::from_static("https://example.com/p/skull");
-        assert!(redirect_product(&wrapper, StatusCode::FOUND, Some(&unrelated)).is_none());
+        for invalid in [
+            "https://www.gamerpower.com/foo",
+            "https://www.gamerpower.com/news/game-giveaway",
+            "https://www.gamerpower.com/foo%2Fgame-giveaway",
+            "http://www.gamerpower.com/game-giveaway",
+            "https://www.gamerpower.com/game-giveaway?next=1",
+            "https://www.gamerpower.com:8443/game-giveaway",
+            "https://name@www.gamerpower.com/game-giveaway",
+            "https://www.gamerpower.com.example/game-giveaway",
+        ] {
+            assert!(gamer_power_wrapper(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn gamer_power_classifies_only_the_first_hop() {
+        let wrapper = Url::parse(GAMER_POWER).unwrap();
+        let resolve = |target: &str| {
+            let url = redirect_url(&wrapper, StatusCode::MOVED_PERMANENTLY, &location(target))?;
+            ResolvedLink::from_url(url.as_str())
+        };
+        assert_eq!(
+            resolve(MAHJONG),
+            Some(ResolvedLink::Product(MAHJONG.into()))
+        );
+        assert_eq!(
+            resolve("https://publisher.example/claim"),
+            Some(ResolvedLink::External)
+        );
+        assert!(redirect_url(&wrapper, StatusCode::OK, &location(SKULL)).is_none());
+        for invalid in [
+            "/login",
+            GIVEE,
+            GAMER_POWER,
+            "https://store.epicgames.com/free-games",
+            "https://www.epicgames.com/login",
+            "https://store.epicgames.com/p/untrusted/path",
+            "http://store.epicgames.com/p/game",
+            "https://user@publisher.example/claim",
+            "https://publisher.example:8443/claim",
+            "https://127.0.0.1/claim",
+        ] {
+            assert!(resolve(invalid).is_none(), "{invalid}");
+        }
     }
 
     fn catalog_fixture() -> Value {
@@ -400,9 +603,10 @@ mod tests {
     }
 
     fn fixture_restrictions(body: Value) -> Option<Restrictions> {
-        serde_json::from_value::<CatalogOffer>(body)
-            .ok()?
-            .restrictions("deluxe", "game-deluxe")
+        mapped_restrictions(
+            &serde_json::json!({"offerId": "deluxe", "offer": body}),
+            "game-deluxe",
+        )
     }
 
     #[test]
@@ -462,19 +666,5 @@ mod tests {
         assert!(!allowed.blocks("US"));
         list["countriesWhitelist"] = serde_json::json!([]);
         assert!(!fixture_restrictions(list).unwrap().blocks("US"));
-    }
-
-    #[test]
-    fn retry_after_supports_seconds_dates_and_fallback() {
-        let now = OffsetDateTime::from_unix_timestamp(1_797_000_000).unwrap();
-        let future = (now + time::Duration::minutes(2))
-            .format(&Rfc2822)
-            .unwrap()
-            .replace("+0000", "GMT");
-        let delta = HeaderValue::from_static("60");
-        let date = HeaderValue::from_str(&future).unwrap();
-        assert_eq!(retry_after(Some(&delta), now), Duration::from_secs(60));
-        assert_eq!(retry_after(Some(&date), now), Duration::from_secs(120));
-        assert_eq!(retry_after(None, now), DEFAULT_RETRY_AFTER);
     }
 }

@@ -7,6 +7,7 @@ script never generates, imports, exports or prints a private key.
 """
 
 import argparse
+import base64
 from contextlib import suppress
 from datetime import datetime, timezone
 from email.utils import format_datetime
@@ -26,10 +27,16 @@ import time
 
 
 PACKAGE = "giveaway-scout"
+EXECUTABLES = {
+    PACKAGE: "usr/bin/giveaway-scout",
+    PACKAGE + "-cli": "usr/bin/giveaway-scout-cli",
+    PACKAGE + "-wpe": "usr/lib/giveaway-scout/wpe-reader",
+}
 MACHINES = {"amd64": 62, "arm64": 183}
-SUITES = {"bookworm": (2, 36), "noble": (2, 39)}
+SUITES = {"bookworm": (2, 36), "noble": (2, 39), "resolute": (2, 43)}
 MAX_ELF_BYTES = 256 * 1024 * 1024
 MAX_UNPACKED_BYTES = 1024 * 1024 * 1024
+MAX_NOTES_CHARS = 20_000
 
 
 def run(command, *, cwd=None, env=None):
@@ -43,14 +50,14 @@ def inspect_package(path):
     fields = [run(["dpkg-deb", "--field", str(path), field]).decode().strip()
               for field in ("Package", "Version", "Architecture")]
     package, version, arch = fields
-    if package != PACKAGE or arch not in MACHINES:
+    if package not in EXECUTABLES or arch not in MACHINES:
         raise ValueError("Only giveaway-scout DEBs for amd64/arm64 are accepted")
     if not re.fullmatch(r"[0-9][0-9A-Za-z.+:~\-]*", version):
         raise ValueError("Invalid Debian package version")
-    return version, arch
+    return package, version, arch
 
 
-def inspect_abi(package, arch, maximum):
+def inspect_abi(package, arch, maximum, name_expected=PACKAGE):
     """Read regular ELF members without extracting archive-controlled paths."""
     found_app = False
     required = (0, 0)
@@ -74,7 +81,9 @@ def inspect_abi(package, arch, maximum):
                         raise ValueError("DEB exceeds the unpacked size limit")
                     content = archive.extractfile(member)
                     header = content.read(64)
-                    is_app = str(name) == "usr/bin/giveaway-scout"
+                    is_app = str(name) == EXECUTABLES[name_expected]
+                    if is_app and not member.mode & 0o111:
+                        raise ValueError("The installed application must be executable")
                     if not header.startswith(b"\x7fELF"):
                         if is_app:
                             raise ValueError("The application must be a regular ELF executable")
@@ -105,7 +114,7 @@ def inspect_abi(package, arch, maximum):
                 process.kill()
                 process.wait()
     if not found_app:
-        raise ValueError("DEB does not contain usr/bin/giveaway-scout as a regular ELF file")
+        raise ValueError(f"DEB does not contain {EXECUTABLES[name_expected]} as a regular ELF file")
     if required > maximum:
         raise ValueError(f"GLIBC {required[0]}.{required[1]} exceeds suite limit "
                          f"{maximum[0]}.{maximum[1]}; rebuild on the older baseline")
@@ -118,13 +127,32 @@ def digest(path, algorithm="sha256"):
 
 
 def validate_index(data, package):
-    expected = {"Package": PACKAGE, "Version": package["version"],
+    expected = {"Package": package.get("name", PACKAGE), "Version": package["version"],
                 "Architecture": package["architecture"], "Filename": package["file"],
                 "Size": str(package["size"]), "SHA256": package["sha256"]}
     text = data.decode("utf-8")
+    if re.search(r"^X-Scout-Notes-", text, re.MULTILINE | re.IGNORECASE):
+        raise ValueError("Generated package index contains reserved release notes fields")
     for field, value in expected.items():
         if re.findall(r"^" + field + r": ([^\n]*)$", text, re.MULTILINE) != [value]:
             raise ValueError(f"Generated package index has missing, duplicate or incorrect {field}")
+
+
+def release_notes(args):
+    """Keep multiline UTF-8 notes in single fields covered by the signed index."""
+    fields = []
+    for language in ("en", "ru"):
+        path = getattr(args, f"notes_{language}", None)
+        if path is None:
+            continue
+        if not path.is_file():
+            raise ValueError(f"--notes-{language} requires a regular UTF-8 file")
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            notes = stream.read(MAX_NOTES_CHARS + 1)
+        if not notes.strip() or len(notes) > MAX_NOTES_CHARS or "\0" in notes:
+            raise ValueError(f"--notes-{language} requires 1-{MAX_NOTES_CHARS} characters without NUL")
+        fields.append(f"X-Scout-Notes-{language.title()}: ".encode() + base64.b64encode(notes.encode()))
+    return b"\n".join(fields)
 
 
 def release_metadata(root, indexes, suite, architectures, epoch, valid_days):
@@ -165,20 +193,27 @@ def prepare(args):
     if epoch < 0 or epoch > time.time() + 5 or epoch + args.valid_days * 86400 <= time.time():
         raise ValueError("Release timestamp is invalid, in the future or already expired")
     inputs = []
-    versions = set()
+    versions = {}
+    seen = set()
     architectures = set()
     for source in args.deb:
         source = source.resolve(strict=True)
         if not source.is_file():
             raise ValueError("DEB input must be a regular file")
-        version, arch = inspect_package(source)
-        if arch in architectures:
-            raise ValueError("Provide exactly one package per architecture")
-        versions.add(version)
+        name, version, arch = inspect_package(source)
+        if (name, arch) in seen:
+            raise ValueError("Provide exactly one package per architecture for each component")
+        seen.add((name, arch))
+        family = "wpe" if name.endswith("-wpe") else "scout"
+        if versions.setdefault(family, version) != version:
+            raise ValueError("All architecture packages of a component must have the same version")
         architectures.add(arch)
-        inputs.append((source, version, arch))
-    if not inputs or len(versions) != 1:
-        raise ValueError("All architecture packages must have the same version")
+        inputs.append((source, name, version, arch))
+    if not inputs:
+        raise ValueError("Provide at least one package")
+    notes = release_notes(args)
+    if notes and not any(name == PACKAGE for name, _ in seen):
+        raise ValueError("Release notes require the giveaway-scout GUI package")
     gpg = ["gpg", "--no-options", "--batch", "--homedir", str(home)]
     keys = run([*gpg, "--with-colons", "--list-secret-keys", fingerprint]).decode()
     selected = None
@@ -205,15 +240,15 @@ def prepare(args):
     with tempfile.TemporaryDirectory(prefix=".giveaway-scout-apt-", dir=output.parent) as temporary:
         stage = Path(temporary)
         packages = []
-        for source, version, arch in sorted(inputs, key=lambda item: item[2]):
+        for source, name, version, arch in sorted(inputs, key=lambda item: (item[3], item[1])):
             pool = stage / "pool" / "main" / "g" / PACKAGE / arch
-            pool.mkdir(parents=True)
-            target = pool / f"{PACKAGE}_{version}_{arch}.deb"
+            pool.mkdir(parents=True, exist_ok=True)
+            target = pool / f"{name}_{version}_{arch}.deb"
             shutil.copyfile(source, target)
-            if inspect_package(target) != (version, arch):
+            if inspect_package(target) != (name, version, arch):
                 raise ValueError("Package metadata changed while copying")
-            glibc = inspect_abi(target, arch, SUITES[args.suite])
-            packages.append({"version": version, "architecture": arch,
+            glibc = inspect_abi(target, arch, SUITES[args.suite], name)
+            packages.append({"name": name, "version": version, "architecture": arch,
                              "file": target.relative_to(stage).as_posix(),
                              "size": target.stat().st_size, "sha256": digest(target),
                              "requiredGlibc": glibc})
@@ -228,9 +263,19 @@ def prepare(args):
             pool = Path("pool/main/g") / PACKAGE / arch
             index = binary / "Packages"
             data = run(["apt-ftparchive", "packages", pool.as_posix()], cwd=stage, env=apt_env)
-            package = next(package for package in packages if package["architecture"] == arch)
-            validate_index(data, package)
-            index.write_bytes(data)
+            expected = {p["name"]: p for p in packages if p["architecture"] == arch}
+            blocks = data.rstrip(b"\n").split(b"\n\n")
+            for position, block in enumerate(blocks):
+                name = re.search(rb"^Package: (\S+)$", block, re.MULTILINE)
+                item = expected.pop(name[1].decode(), None) if name else None
+                if item is None:
+                    raise ValueError("Generated package index has an unknown or duplicate package")
+                validate_index(block, item)
+                if notes and item["name"] == PACKAGE:
+                    blocks[position] = block + b"\n" + notes
+            if expected:
+                raise ValueError("Generated package index is missing a component")
+            index.write_bytes(b"\n\n".join(blocks) + b"\n\n" if notes else data)
             compressed = binary / "Packages.gz"
             compressed.write_bytes(gzip.compress(index.read_bytes(), mtime=0))
             for path in (index, compressed):
@@ -282,7 +327,9 @@ def prepare(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--deb", type=Path, action="append", required=True,
-                        help="Giveaway Scout DEB; repeat for the other architecture")
+                        help="Giveaway Scout DEB; repeat for other components or architectures")
+    parser.add_argument("--notes-en", type=Path, help="English GUI release notes (UTF-8, max 20000 characters)")
+    parser.add_argument("--notes-ru", type=Path, help="Russian GUI release notes (UTF-8, max 20000 characters)")
     parser.add_argument("--suite", choices=SUITES, required=True)
     parser.add_argument("--output", type=Path, required=True, help="New local directory; must not exist")
     parser.add_argument("--gpg-home", type=Path, required=True, help="Existing isolated signing-key home")

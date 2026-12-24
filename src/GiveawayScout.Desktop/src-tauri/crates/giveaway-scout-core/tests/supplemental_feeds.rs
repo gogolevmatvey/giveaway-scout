@@ -1,0 +1,303 @@
+use giveaway_scout_core::{
+    Database, GameStore, GiveawayItem, GiveawayKind, GiveawaySource, InitialSyncMode,
+    SourceCheckResult, SourceFailure, SourceFailureReason, monitoring::apply_source_feeds_in_batch,
+};
+use rusqlite::Connection;
+use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+
+const GP: GiveawaySource = GiveawaySource::GamerPower;
+const EPIC: GiveawaySource = GiveawaySource::EpicGamesStore;
+
+#[tokio::test]
+#[ignore = "manual read-only check of the public DLC feeds"]
+async fn live_dlc_feeds_parse_without_a_profile() {
+    let fetcher = giveaway_scout_core::HttpPageFetcher::new().unwrap();
+    for source in [GP, GiveawaySource::FreeSteamKeys] {
+        let feed = giveaway_scout_core::monitoring::check_dlc_feed(&fetcher, source).await;
+        assert_eq!(feed.checked_sources, [source]);
+        assert!(feed.failures.is_empty(), "{:?}", feed.failures);
+        assert!(
+            feed.items
+                .iter()
+                .all(|item| item.source == source && item.is_dlc)
+        );
+        println!("{source:?}: {} eligible", feed.items.len());
+        for item in feed.items {
+            println!("{:?} {:?}", item.store, item.title);
+        }
+    }
+}
+
+fn configure(db: &Database, dlc: bool) {
+    let mut settings = db.settings().unwrap();
+    settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    settings.gamer_power_enabled = true;
+    settings.epic_games_country = Some("RU".into());
+    settings.epic_games_store_enabled = true;
+    settings.dlc_notifications_enabled = dlc;
+    db.update_settings(&settings).unwrap();
+}
+
+fn item(id: &str, dlc: bool) -> GiveawayItem {
+    GiveawayItem {
+        source: GP,
+        source_id: id.into(),
+        title: format!("Product {id}"),
+        url: format!("https://www.gamerpower.com/open/product-{id}"),
+        kind: GiveawayKind::Giveaway,
+        store: GameStore::Steam,
+        mobile_platforms: Default::default(),
+        is_dlc: dlc,
+        details: None,
+    }
+}
+
+fn success(source: GiveawaySource, items: &[GiveawayItem]) -> SourceCheckResult {
+    SourceCheckResult {
+        checked_sources: vec![source],
+        items: items.to_vec(),
+        failures: vec![],
+    }
+}
+
+fn failure(source: GiveawaySource) -> SourceCheckResult {
+    SourceCheckResult {
+        failures: vec![SourceFailure {
+            source,
+            reason: SourceFailureReason::Timeout,
+            message: "timeout".into(),
+        }],
+        ..success(source, &[])
+    }
+}
+
+#[test]
+fn v29_and_v30_upgrades_baseline_new_feeds_only_after_success() {
+    for version in [29, 30] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.db");
+        let mut db = Database::open(&path).unwrap();
+        configure(&db, false);
+        db.process_discovered_items(&[item("1", false)], &[GP])
+            .unwrap();
+        let record = db.notifications().unwrap().remove(0);
+        db.mark_notification_read(&record.id).unwrap();
+        let history = db.notifications().unwrap();
+        drop(db);
+        let sql = Connection::open(&path).unwrap();
+        sql.execute_batch(
+            "ALTER TABLE settings DROP COLUMN dlc_notifications_enabled;
+                           ALTER TABLE campaign_members DROP COLUMN is_dlc;",
+        )
+        .unwrap();
+        sql.execute("DELETE FROM schema_migrations WHERE version>?1", [version])
+            .unwrap();
+        if version == 29 {
+            sql.execute_batch("DROP TABLE origin_waits;").unwrap();
+        }
+        drop(sql);
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(db.notifications().unwrap(), history);
+        assert!(!db.settings().unwrap().dlc_notifications_enabled);
+        configure(&db, true);
+        let result = apply_source_feeds_in_batch(
+            &mut db,
+            success(GP, &[item("2", false)]),
+            Some(failure(GP)),
+            1,
+        )
+        .unwrap();
+        assert_eq!(result.new_items.len(), 1);
+        assert_eq!(result.failures.len(), 1);
+        let old = item("3", true);
+        let result = apply_source_feeds_in_batch(
+            &mut db,
+            failure(GP),
+            Some(success(GP, std::slice::from_ref(&old))),
+            2,
+        )
+        .unwrap();
+        assert!(result.new_items.is_empty());
+        drop(db);
+        let mut db = Database::open(&path).unwrap();
+        assert!(db.settings().unwrap().dlc_notifications_enabled);
+        let result = apply_source_feeds_in_batch(
+            &mut db,
+            failure(GP),
+            Some(success(GP, &[old, item("4", true)])),
+            3,
+        )
+        .unwrap();
+        assert_eq!(result.new_items, [item("4", true)]);
+        assert_eq!(db.notifications().unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn disabled_dlc_does_not_queue_or_replay_and_preserves_history() {
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db, false);
+    let skipped = item("1", true);
+    db.process_discovered_items(std::slice::from_ref(&skipped), &[GP])
+        .unwrap();
+    assert!(db.notifications().unwrap().is_empty());
+    configure(&db, true);
+    let found = db
+        .process_discovered_items(&[skipped, item("2", true), item("3", false)], &[GP])
+        .unwrap();
+    assert_eq!(found.new_items.len(), 2);
+    let receipt = db
+        .pending_notifications()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.is_dlc)
+        .unwrap();
+    assert_eq!(
+        receipt.platform_display_name(false).as_deref(),
+        Some("Steam · DLC")
+    );
+    configure(&db, false);
+    assert!(db.notification_for_delivery(&receipt.id).unwrap().is_none());
+    configure(&db, true);
+    assert_eq!(db.pending_notifications().unwrap().len(), 1);
+    assert_eq!(
+        db.notification(&receipt.id)
+            .unwrap()
+            .unwrap()
+            .delivery_state,
+        "suppressed"
+    );
+    let caught_up = apply_source_feeds_in_batch(
+        &mut db,
+        success(GP, &[]),
+        Some(success(GP, &[item("4", true)])),
+        4,
+    )
+    .unwrap();
+    assert!(caught_up.new_items.is_empty());
+    assert_eq!(db.notifications().unwrap().len(), 2);
+}
+
+#[test]
+fn enabling_dlc_after_initial_sync_does_not_replay_existing_addons() {
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db, false);
+    db.process_discovered_items(&[], &[GP]).unwrap();
+    configure(&db, true);
+    let current = item("1", true);
+    let first = apply_source_feeds_in_batch(
+        &mut db,
+        success(GP, &[item("1", false)]),
+        Some(success(GP, std::slice::from_ref(&current))),
+        1,
+    )
+    .unwrap();
+    assert_eq!(first.new_items, [item("1", false)]);
+    let next = apply_source_feeds_in_batch(
+        &mut db,
+        success(GP, &[]),
+        Some(success(GP, &[current, item("2", true)])),
+        2,
+    )
+    .unwrap();
+    assert_eq!(next.new_items, [item("2", true)]);
+    let history = db.notifications().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history.iter().filter(|n| n.is_dlc).count(), 1);
+}
+
+#[test]
+fn epic_catalog_and_weekly_feed_share_one_notification_and_survive_independent_failures() {
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db, true);
+    let now = OffsetDateTime::now_utc();
+    let epic = |id: &str| GiveawayItem {
+        source: EPIC,
+        store: GameStore::EpicGames,
+        source_id: format!(
+            "namespace:{id}:{}",
+            (now - Duration::hours(2)).unix_timestamp()
+        ),
+        url: format!("https://store.epicgames.com/p/game-{id}"),
+        details: Some((now + Duration::hours(2)).format(&Rfc3339).unwrap()),
+        ..item(id, false)
+    };
+    let primary = success(EPIC, &[epic("1")]);
+    let result = apply_source_feeds_in_batch(&mut db, primary.clone(), Some(primary), 1).unwrap();
+    assert_eq!(result.new_items.len(), 1);
+    for (primary, extra) in [
+        (success(EPIC, &[epic("2")]), failure(EPIC)),
+        (failure(EPIC), success(EPIC, &[epic("3")])),
+    ] {
+        let result = apply_source_feeds_in_batch(&mut db, primary, Some(extra), 2).unwrap();
+        assert_eq!(result.new_items.len(), 1);
+        assert_eq!(result.failures.len(), 1);
+    }
+    assert_eq!(db.pending_notifications().unwrap().len(), 3);
+}
+
+#[test]
+fn vaulted_weekly_offer_and_catalogue_offer_share_only_the_same_product_and_period() {
+    let start = OffsetDateTime::now_utc() - Duration::hours(2);
+    let weekly = GiveawayItem {
+        source: EPIC,
+        store: GameStore::EpicGames,
+        source_id: format!("vault:card:{}", start.unix_timestamp()),
+        url: "https://store.epicgames.com/p/game-1".into(),
+        details: Some((start + Duration::days(1)).format(&Rfc3339).unwrap()),
+        ..item("1", false)
+    };
+    let catalogue = GiveawayItem {
+        source_id: format!("publisher:game:{}", start.unix_timestamp()),
+        ..weekly.clone()
+    };
+    for catalogue_first in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.db");
+        let mut db = Database::open(&path).unwrap();
+        configure(&db, false);
+        let primary = success(EPIC, std::slice::from_ref(&weekly));
+        let extra = success(EPIC, std::slice::from_ref(&catalogue));
+        let first = if catalogue_first {
+            apply_source_feeds_in_batch(&mut db, failure(EPIC), Some(extra.clone()), 1)
+        } else {
+            apply_source_feeds_in_batch(&mut db, primary.clone(), Some(extra.clone()), 1)
+        }
+        .unwrap();
+        assert_eq!(first.new_items.len(), 1);
+        let original = db.notifications().unwrap().remove(0);
+        db.mark_notification_read(&original.id).unwrap();
+        drop(db);
+        let mut db = Database::open(&path).unwrap();
+        let again = apply_source_feeds_in_batch(&mut db, primary, Some(extra), 2).unwrap();
+        assert!(again.new_items.is_empty());
+        let history = db.notifications().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, original.id);
+        assert!(history[0].read_at_utc.is_some());
+
+        let distinct = [
+            GiveawayItem {
+                source_id: format!("publisher:other:{}", start.unix_timestamp()),
+                url: "https://store.epicgames.com/p/game-2".into(),
+                ..weekly.clone()
+            },
+            GiveawayItem {
+                source_id: format!("publisher:later:{}", start.unix_timestamp() + 1),
+                ..weekly.clone()
+            },
+            GiveawayItem {
+                source_id: format!("publisher:short:{}", start.unix_timestamp()),
+                details: Some((start + Duration::hours(12)).format(&Rfc3339).unwrap()),
+                ..weekly.clone()
+            },
+        ];
+        assert_eq!(
+            db.process_discovered_items(&distinct, &[EPIC])
+                .unwrap()
+                .new_items
+                .len(),
+            3
+        );
+    }
+}
