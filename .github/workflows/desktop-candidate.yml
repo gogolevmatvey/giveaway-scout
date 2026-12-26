@@ -23,8 +23,8 @@ concurrency:
   cancel-in-progress: false
 env:
   NODE_VERSION: 26.15.1
-  PNPM_VERSION: 12.30.1
-  RUST_VERSION: 1.100.1
+  PNPM_VERSION: 12.31.0
+  RUST_VERSION: 1.101.0
   CARGO_BUILD_JOBS: 2
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_INCREMENTAL: 0
@@ -50,7 +50,7 @@ jobs:
     runs-on: ${{ matrix.machine == 'aarch64' && matrix.arm || matrix.x64 }}
     env:
       CANDIDATE: ${{ matrix.platform }}-${{ matrix.machine }}
-      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.machine }}-${{ matrix.triple }}
+      RUSTUP_TOOLCHAIN: 1.101.0-${{ matrix.machine }}-${{ matrix.triple }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/src/GiveawayScout.Desktop/src-tauri/target-ci/${{ matrix.platform }}-${{ matrix.machine }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -114,13 +114,17 @@ jobs:
           /usr/bin/python3 -B scripts/linux/test_scout_apt.py
           /usr/bin/python3 -B scripts/linux-wpe/test-readers.py
           bash -n scripts/linux-wpe/build.sh
+          bash -n scripts/linux-wpe/check-package.sh
           bash -n scripts/linux/check-desktop.sh
       - name: Pinned Windows packaging tools and legacy comparison tests
         if: runner.os == 'Windows' && matrix.machine == 'x86_64'
+        shell: pwsh
         working-directory: src/GiveawayScout.Desktop
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           npm install --global pnpm@${{ env.PNPM_VERSION }} --ignore-scripts --no-audit --no-fund
           pnpm install --frozen-lockfile
+          pnpm test:wdio:dependencies
           pnpm test
       - name: Build GPUI desktop and CLI
         if: inputs.build_packages && matrix.machine == 'x86_64'
@@ -141,6 +145,17 @@ jobs:
         run: |
           xargs -a scripts/linux-wpe/build-depends.txt sudo apt-get install -y --no-install-recommends
           bash scripts/linux-wpe/build.sh "$RUNNER_TEMP/scout-wpe"
+      - name: Check packaged WPE WebKit and Chrome against the same Fanatical fixtures
+        if: inputs.build_packages && runner.os == 'Linux' && matrix.machine == 'x86_64' && inputs.build_wpe
+        working-directory: src/GiveawayScout.Desktop
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends "$RUNNER_TEMP"/scout-wpe/giveaway-scout-wpe_*_amd64.deb
+          npm install --global pnpm@${{ env.PNPM_VERSION }} --ignore-scripts --no-audit --no-fund
+          pnpm install --frozen-lockfile
+          pnpm test:wdio:dependencies
+          export SCOUT_WPE_WEBDRIVER_DIR="$RUNNER_TEMP/scout-wpe/webdriver"
+          dbus-run-session -- pnpm test:fanatical
       - name: Package Ubuntu Desktop, Server and component wizard
         if: inputs.build_packages && runner.os == 'Linux' && matrix.machine == 'x86_64'
         run: |

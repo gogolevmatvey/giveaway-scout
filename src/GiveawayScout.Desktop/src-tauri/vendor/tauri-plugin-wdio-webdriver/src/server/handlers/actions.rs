@@ -6,10 +6,12 @@ use axum::Json;
 use serde::Deserialize;
 use tauri::Runtime;
 
-use crate::platform::key_input::HeldModifiers;
+use crate::platform::key_input::{is_skipped_key, HeldModifiers};
 use crate::platform::PointerEventType;
 use crate::server::response::{WebDriverErrorResponse, WebDriverResponse, WebDriverResult};
 use crate::server::AppState;
+use crate::webdriver::element::ELEMENT_KEY;
+use crate::webdriver::session::Press;
 
 #[derive(Debug, Deserialize)]
 pub struct ActionsRequest {
@@ -112,9 +114,6 @@ pub enum PointerAction {
     Pause { duration: Option<u64> },
 }
 
-/// W3C JSON key identifying a web element reference.
-const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
-
 /// Coordinate origin for a `pointerMove`. Per the WebDriver Actions spec the
 /// `origin` is either the string `"viewport"` (the default — x/y are absolute
 /// viewport coordinates) or `"pointer"` (x/y are relative to the current pointer
@@ -204,7 +203,7 @@ async fn perform_actions<R: Runtime + 'static>(
     };
     let mut held_modifiers = {
         let sessions = state.sessions.read().await;
-        HeldModifiers::from_keys(&sessions.get(&session_id)?.action_state.pressed_keys)
+        HeldModifiers::from_keys(sessions.get(&session_id)?.action_state.pressed_keys())
     };
 
     // Process actions tick-by-tick across sources (W3C): the action at index N from every source runs
@@ -231,27 +230,34 @@ async fn perform_actions<R: Runtime + 'static>(
                 ActionSequence::Key { _id: _, actions } => {
                     if let Some(action) = actions.get(tick) {
                         match action {
+                            KeyAction::KeyDown { value } | KeyAction::KeyUp { value }
+                                if is_skipped_key(value) => {}
                             KeyAction::KeyDown { value } => {
+                                // Hold the key before dispatch, as W3C does, so Release Actions lets go of a key
+                                // whose keydown reached the page but timed out.
                                 held_modifiers.press(value);
+                                {
+                                    let mut sessions = state.sessions.write().await;
+                                    if let Ok(session) = sessions.get_mut(&session_id) {
+                                        session.action_state.press_key(value);
+                                    }
+                                }
                                 executor
                                     .dispatch_key_event(value, true, &held_modifiers.state())
                                     .await?;
-                                // Track pressed key
-                                let mut sessions = state.sessions.write().await;
-                                if let Ok(session) = sessions.get_mut(&session_id) {
-                                    session.action_state.pressed_keys.insert(value.clone());
-                                }
                             }
                             KeyAction::KeyUp { value } => {
+                                // Let go before dispatch too, so Release Actions doesn't resend a keyup that timed out.
                                 held_modifiers.release(value);
+                                {
+                                    let mut sessions = state.sessions.write().await;
+                                    if let Ok(session) = sessions.get_mut(&session_id) {
+                                        session.action_state.release_key(value);
+                                    }
+                                }
                                 executor
                                     .dispatch_key_event(value, false, &held_modifiers.state())
                                     .await?;
-                                // Remove from tracked keys
-                                let mut sessions = state.sessions.write().await;
-                                if let Ok(session) = sessions.get_mut(&session_id) {
-                                    session.action_state.pressed_keys.remove(value);
-                                }
                             }
                             KeyAction::Pause { .. } => {}
                         }
@@ -324,11 +330,12 @@ async fn perform_actions<R: Runtime + 'static>(
                                         )));
                                     }
                                     Some(Origin::Element(refs)) => {
-                                        let element_id = refs.get(ELEMENT_KEY).ok_or_else(|| {
-                                            WebDriverErrorResponse::invalid_argument(
-                                                "pointerMove origin is missing a web element reference",
-                                            )
-                                        })?;
+                                        let element_id =
+                                            refs.get(ELEMENT_KEY).ok_or_else(|| {
+                                                WebDriverErrorResponse::invalid_argument(
+                        "pointerMove origin is missing a web element reference",
+                      )
+                                            })?;
                                         let js_var = {
                                             let sessions = state.sessions.read().await;
                                             let session = sessions.get(&session_id)?;
@@ -424,34 +431,33 @@ pub async fn release<R: Runtime + 'static>(
     };
 
     let executor = state.get_executor_for_window(&current_window, timeouts, frame_context)?;
-    let mut pressed_keys: Vec<String> = taken.pressed_keys.drain().collect();
-    pressed_keys.sort();
-    let mut held_modifiers = HeldModifiers::from_keys(&pressed_keys);
+    let presses = taken.take_presses_to_release();
+    let mut held_modifiers = HeldModifiers::from_keys(presses.iter().filter_map(Press::key));
+    let (x, y) = taken.pointer_position;
 
     // Release everything even if one fails; the state is cleared, so nothing could retry it.
     let mut first_error = None;
-
-    // Release all pressed keys (keyUp events), in a fixed order so each keyup's flags are stable
-    for key in &pressed_keys {
-        held_modifiers.release(key);
-        if let Err(error) = executor
-            .dispatch_key_event(key, false, &held_modifiers.state())
-            .await
-        {
-            first_error.get_or_insert(error);
-        }
-    }
-
-    // Release all pressed pointer buttons where the pointer last was
-    let (x, y) = taken.pointer_position;
-    for (source_id, button) in taken.held_pointer_buttons() {
-        if let Some(input_state) = taken.release_pointer_button(&source_id, button) {
-            if let Err(error) = executor
-                .dispatch_pointer_event(PointerEventType::Up, x, y, button, input_state)
-                .await
-            {
-                first_error.get_or_insert(error);
+    for press in &presses {
+        let released = match press {
+            Press::Key(key) => {
+                held_modifiers.release(key);
+                executor
+                    .dispatch_key_event(key, false, &held_modifiers.state())
+                    .await
             }
+            // Buttons go up where the pointer last was.
+            Press::Button { source_id, button } => {
+                let Some(input_state) = taken.release_pointer_button(source_id, *button) else {
+                    continue;
+                };
+                executor
+                    .dispatch_pointer_event(PointerEventType::Up, x, y, *button, input_state)
+                    .await
+                    .map(|_| ())
+            }
+        };
+        if let Err(error) = released {
+            first_error.get_or_insert(error);
         }
     }
 

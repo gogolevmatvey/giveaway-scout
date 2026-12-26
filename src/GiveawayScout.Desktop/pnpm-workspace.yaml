@@ -8,6 +8,18 @@ overrides:
   archiver@8.0.0>readdir-glob: 4.0.0
   cheerio-select@2.1.0>css-what: 8.1.0
   css-select@5.2.2>css-what: 8.1.0
+  # WebdriverIO currently loads Cheerio 1.2.0. Keep its three parse5 entry points in sync.
+  cheerio@1.2.0>parse5: 8.1.1
+  cheerio@1.2.0>parse5-htmlparser2-tree-adapter: 8.0.2
+  cheerio@1.2.0>parse5-parser-stream: 8.1.1
+  cheerio@1.2.0>domutils: 4.1.2
+  cheerio-select@2.1.0>domutils: 4.1.2
+  css-select@5.2.2>domutils: 4.1.2
+  htmlparser2@10.1.0>domutils: 4.1.2
+
+# Cheerio's selectors still import isTag via domutils 3. Remove when Cheerio supports v4.
+patchedDependencies:
+  domutils@4.1.2: patches/domutils@4.1.2.patch
 
 # Keep installation fail-closed for any unreviewed lifecycle scripts.
 allowBuilds:

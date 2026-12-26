@@ -10,7 +10,7 @@ description = "Local interactive SLH-DSA release signer for Giveaway Scout"
 [dependencies]
 base64 = "0.23.1"
 minisign = "0.11.0"
-rpassword = "7.5.5"
+rpassword = "8.0.0"
 semver = "1.0.28"
 zeroize = "1.9.2"
 

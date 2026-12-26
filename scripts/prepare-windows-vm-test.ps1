@@ -232,6 +232,7 @@ foreach ($file in @(
     'package.json',
     'pnpm-lock.yaml',
     'pnpm-workspace.yaml',
+    'patches\domutils@4.1.2.patch',
     'scripts\run-native-ui.mjs',
     'scripts\windows-ui-toolchain.mjs',
     'src-tauri\tauri.ui-tests.conf.json',

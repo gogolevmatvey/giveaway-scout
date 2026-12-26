@@ -60,7 +60,9 @@ pub fn pointer_event_script(
     );
     // Only a canceled pointerdown starts suppression, never a chorded pointermove.
     let pointer_dispatch = if pointer_event_name == "pointerdown" {
-        format!("pointerDownCanceled = !el.dispatchEvent(new PointerEvent('pointerdown', {pointer_init}));")
+        format!(
+      "pointerDownCanceled = !el.dispatchEvent(new PointerEvent('pointerdown', {pointer_init}));"
+    )
     } else {
         format!("el.dispatchEvent(new PointerEvent('{pointer_event_name}', {pointer_init}));")
     };

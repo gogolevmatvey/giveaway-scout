@@ -87,7 +87,7 @@ impl ksni::Tray for Indicator {
             ksni::Status::Active
         }
     }
-    fn activate(&mut self, _: i32, _: i32) {
+    fn activate(&mut self, _: i32, _: i32, _: Option<String>) {
         super::enqueue(super::Action::Show);
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -96,7 +96,7 @@ impl ksni::Tray for Indicator {
         vec![
             StandardItem {
                 label: open.into(),
-                activate: Box::new(|_| {
+                activate: Box::new(|_, _| {
                     super::enqueue(super::Action::Show);
                 }),
                 ..Default::default()
@@ -104,23 +104,23 @@ impl ksni::Tray for Indicator {
             .into(),
             StandardItem {
                 label: check.into(),
-                activate: Box::new(|_| CHECK.store(true, Ordering::Release)),
+                activate: Box::new(|_, _| CHECK.store(true, Ordering::Release)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
                 label: quit.into(),
-                activate: Box::new(|_| QUIT.store(true, Ordering::Release)),
+                activate: Box::new(|_, _| QUIT.store(true, Ordering::Release)),
                 ..Default::default()
             }
             .into(),
         ]
     }
-    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+    fn tray_unavailable(&self, _: ksni::Error) -> bool {
         ONLINE.store(false, Ordering::Release);
         true
     }
-    fn watcher_online(&self) {
+    fn tray_available(&self) {
         ONLINE.store(true, Ordering::Release);
     }
 }
@@ -179,7 +179,7 @@ fn handle_tray(backend: &mut Backend, parked: bool) -> (Indicator, bool, bool) {
 
 fn start_tray(indicator: Indicator) -> Result<ksni::blocking::Handle<Indicator>, ksni::Error> {
     // A login command can run before the GNOME indicator extension.
-    // watcher_offline prevents hiding until the host actually appears.
+    // tray_unavailable prevents hiding until the host actually appears.
     ONLINE.store(true, Ordering::Release);
     indicator
         .assume_sni_available(true)
@@ -203,7 +203,7 @@ pub(crate) fn run_linux(cx: &mut App, backend: Backend, screen: String, width: f
         WindowBounds::Windowed(Bounds::centered(None, size(px(width), px(height)), cx));
     cx.spawn(async move |cx| {
         loop {
-            if tray.as_ref().is_none_or(ksni::blocking::Handle::is_closed) {
+            if tray.as_ref().is_none_or(ksni::blocking::Handle::is_stopped) {
                 ONLINE.store(false, Ordering::Release);
             }
             let state = match &mut surface {
@@ -340,6 +340,9 @@ mod tests {
         assert!(!ONLINE.load(Ordering::Acquire));
         assert!(handle_tray(&mut backend, true).1);
         std::fs::write(&signal, "offline").unwrap();
+        wait_for(&|| ONLINE.load(Ordering::Acquire));
+        assert!(!handle_tray(&mut backend, true).1);
+        std::fs::write(&signal, "online").unwrap();
         wait_for(&|| !super::super::PENDING.lock().unwrap().is_empty());
         assert!(ONLINE.load(Ordering::Acquire));
         assert!(handle_tray(&mut backend, true).1);

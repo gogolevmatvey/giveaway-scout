@@ -23,7 +23,10 @@ use tokio::sync::oneshot;
 
 use crate::eval_channel::EvalResultRegistry;
 use crate::platform::alert_state::{AlertState, AlertStateManager, AlertType, PendingAlert};
-use crate::platform::{wrap_script_for_frame_context, FrameId, PlatformExecutor, PrintOptions};
+use crate::platform::{
+    deserialize_arg_js, script_result_refs_js, wrap_script_for_frame_context, FrameId,
+    PlatformExecutor, PrintOptions,
+};
 use crate::server::response::WebDriverErrorResponse;
 use crate::webdriver::Timeouts;
 
@@ -201,7 +204,7 @@ impl<R: Runtime + 'static> PlatformExecutor<R> for MacOSExecutor<R> {
     // Core JavaScript Execution
     // =========================================================================
 
-    async fn evaluate_js(&self, script: &str) -> Result<Value, WebDriverErrorResponse> {
+    async fn evaluate_js_raw(&self, script: &str) -> Result<Value, WebDriverErrorResponse> {
         let (tx, rx) = oneshot::channel();
         let script_owned = wrap_script_for_frame_context(script, &self.frame_context);
 
@@ -252,112 +255,18 @@ impl<R: Runtime + 'static> PlatformExecutor<R> for MacOSExecutor<R> {
     }
 
     // =========================================================================
-    // Async Script Execution (using callAsyncJavaScript)
+    // Async Script Execution
     // =========================================================================
 
+    /// Runs through `execute_script`, which awaits the script's promise and polls for the result.
     async fn execute_async_script(
         &self,
         script: &str,
         args: &[Value],
+        ref_prefix: &str,
     ) -> Result<Value, WebDriverErrorResponse> {
-        let args_json = serde_json::to_string(args)
-            .map_err(|e| WebDriverErrorResponse::invalid_argument(&e.to_string()))?;
-
-        // Build wrapper that includes argument deserialization.
-        // callAsyncJavaScript treats the body as function statements, so `return` is required —
-        // without it the function returns undefined immediately and the Promise is discarded.
-        let wrapper = format!(
-            r"return new Promise((resolve, reject) => {{
-                var ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
-                function deserializeArg(arg) {{
-                    if (arg === null || arg === undefined) return arg;
-                    if (Array.isArray(arg)) return arg.map(deserializeArg);
-                    if (typeof arg === 'object') {{
-                        if (arg[ELEMENT_KEY]) {{
-                            var el = window['__wd_el_' + arg[ELEMENT_KEY].replace(/-/g, '')];
-                            if (!el) throw new Error('stale element reference');
-                            return el;
-                        }}
-                        var result = {{}};
-                        for (var key in arg) {{
-                            if (arg.hasOwnProperty(key)) result[key] = deserializeArg(arg[key]);
-                        }}
-                        return result;
-                    }}
-                    return arg;
-                }}
-                var __done = function(result, error) {{
-                    if (error) {{
-                        reject(new Error(typeof error === 'string' ? error : String(error)));
-                    }} else {{
-                        resolve(result);
-                    }}
-                }};
-                var __args = {args_json}.map(deserializeArg);
-                __args.push(__done);
-                try {{
-                    (function() {{ {script} }}).apply(null, __args);
-                }} catch (e) {{
-                    reject(e);
-                }}
-            }})"
-        );
-
-        let (tx, rx) = oneshot::channel();
-
-        let result = self.window.with_webview(move |webview| unsafe {
-            let wk_webview: &WKWebView = &*webview.inner().cast();
-            let ns_script = NSString::from_str(&wrapper);
-            let mtm = MainThreadMarker::new_unchecked();
-
-            // Empty dictionary for arguments (we pass args via JSON in the script)
-            let empty_dict: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
-
-            // Get the page content world
-            let content_world = WKContentWorld::pageWorld(mtm);
-
-            let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
-            let block = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
-                let response = if !error.is_null() {
-                    let error_ref = &*error;
-                    Err(describe_ns_error(error_ref))
-                } else if result.is_null() {
-                    Ok(Value::Null)
-                } else {
-                    let obj = &*result;
-                    Ok(ns_object_to_json(obj))
-                };
-
-                if let Ok(mut guard) = tx.lock() {
-                    if let Some(tx) = guard.take() {
-                        let _ = tx.send(response);
-                    }
-                }
-            });
-
-            wk_webview.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
-                &ns_script,
-                Some(&empty_dict),
-                None,
-                &content_world,
-                Some(&block),
-            );
-        });
-
-        if let Err(e) = result {
-            return Err(WebDriverErrorResponse::javascript_error(
-                &e.to_string(),
-                None,
-            ));
-        }
-
-        let timeout = std::time::Duration::from_millis(self.timeouts.script_ms);
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(error))) => Err(WebDriverErrorResponse::javascript_error(&error, None)),
-            Ok(Err(_)) => Err(WebDriverErrorResponse::unknown_error("Channel closed")),
-            Err(_) => Err(WebDriverErrorResponse::script_timeout()),
-        }
+        self.execute_script(&async_script_as_promise(script), args, ref_prefix)
+            .await
     }
 
     /// DirectEval (`/wdio/eval`) with out-of-band result delivery + reclaim recovery.
@@ -381,12 +290,18 @@ impl<R: Runtime + 'static> PlatformExecutor<R> for MacOSExecutor<R> {
     /// (`AsyncScriptState`). https://github.com/webdriverio/desktop-mobile/issues/540
     ///
     /// `wrapScriptForDirectEval` produces a callback-style script (`arguments[last]` is its
-    /// done-callback); `__report` forwards the result to the message handler then `resolve`s so the
-    /// `callAsyncJavaScript` promise settles.
-    async fn execute_direct_eval(&self, script: &str) -> Result<Value, WebDriverErrorResponse> {
+    /// done-callback); see [`direct_eval_wrapper`] for how each attempt runs it.
+    async fn execute_direct_eval(
+        &self,
+        script: &str,
+        args: &[Value],
+        ref_prefix: Option<&str>,
+    ) -> Result<Value, WebDriverErrorResponse> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = format!("wdio_de_{}", COUNTER.fetch_add(1, Ordering::Relaxed));
+        let args_json = serde_json::to_string(args)
+            .map_err(|e| WebDriverErrorResponse::invalid_argument(&e.to_string()))?;
 
         // Register the waiter before dispatching, so a fast report can't arrive before we're listening.
         let registry = self
@@ -395,17 +310,7 @@ impl<R: Runtime + 'static> PlatformExecutor<R> for MacOSExecutor<R> {
             .inner()
             .clone();
         let mut rx = registry.register(id.clone());
-
-        // id is alphanumeric + '_', so it needs no escaping in the JS string literal below.
-        let wrapper = format!(
-            r#"return new Promise((resolve) => {{
-  var __report = function (r) {{
-    try {{ window.webkit.messageHandlers.wdioEvalResult.postMessage({{ id: "{id}", result: r }}); }} catch (e) {{}}
-    resolve(r);
-  }};
-  (function () {{ {script} }}).apply(null, [__report]);
-}});"#
-        );
+        let wrapper = direct_eval_wrapper(script, &args_json, &id, ref_prefix);
 
         const MAX_ATTEMPTS: usize = 3;
         // After a reclaim, wait this long for a racing message-handler post before re-running.
@@ -447,7 +352,7 @@ impl<R: Runtime + 'static> PlatformExecutor<R> for MacOSExecutor<R> {
         if result.is_err() {
             registry.cancel(&id);
         }
-        result
+        result.and_then(reported_failure)
     }
 
     // =========================================================================
@@ -964,5 +869,108 @@ impl EvalMessageHandler {
         let this = Self::alloc(mtm);
         let this = this.set_ivars(EvalMessageHandlerIvars { registry });
         msg_send![super(this), init]
+    }
+}
+
+/// A function body that calls an async-style `script` with its arguments and a done callback, and
+/// returns a promise of the value passed to `done`.
+fn async_script_as_promise(script: &str) -> String {
+    format!(
+        "var __args = Array.prototype.slice.call(arguments);\n\
+     return new Promise(function (done) {{\n\
+       __args.push(done);\n\
+       (function () {{ {script} }}).apply(null, __args);\n\
+     }});"
+    )
+}
+
+/// The `callAsyncJavaScript` body for one DirectEval attempt.
+///
+/// The wrapper's own failures (an argument it can't resolve, a result it can't send) resolve with
+/// `{ __wdio_error }` for [`reported_failure`]. Rejecting, or resolving with a value WebKit can't
+/// return, would look like WebKit reclaiming the call, which runs the script again.
+fn direct_eval_wrapper(
+    script: &str,
+    args_json: &str,
+    id: &str,
+    ref_prefix: Option<&str>,
+) -> String {
+    let (refs_js, result_js) = match ref_prefix {
+        Some(prefix) => (script_result_refs_js(prefix), "__wdio_refs.withRefs(r)"),
+        None => (String::new(), "r"),
+    };
+    let deserialize_arg_js = deserialize_arg_js();
+    // id is alphanumeric + '_', so it needs no escaping in the JS string literal below.
+    format!(
+        r#"return new Promise((resolve) => {{
+  {refs_js}
+  {deserialize_arg_js}
+  var __post = function (result) {{
+    window.webkit.messageHandlers.wdioEvalResult.postMessage({{ id: "{id}", result: result }});
+  }};
+  var __fail = function (message) {{
+    var failure = {{ __wdio_error: message }};
+    try {{ __post(failure); }} catch (e) {{}}
+    resolve(failure);
+  }};
+  var __report = function (r) {{
+    var result = {result_js};
+    try {{
+      __post(result);
+    }} catch (e) {{
+      if (e && e.name === 'DataCloneError') {{
+        __fail("The script's result can't be sent back: " + e.message);
+        return;
+      }}
+    }}
+    resolve(result);
+  }};
+  var __args;
+  try {{
+    __args = {args_json}.map(deserializeArg);
+  }} catch (e) {{
+    __fail(e.message || String(e));
+    return;
+  }}
+  __args.push(__report);
+  (function () {{ {script} }}).apply(null, __args);
+}});"#
+    )
+}
+
+/// Turns the wrapper's own failure into the error Linux and Windows would return.
+fn reported_failure(result: Value) -> Result<Value, WebDriverErrorResponse> {
+    match result.get("__wdio_error").and_then(Value::as_str) {
+        Some(message) => Err(WebDriverErrorResponse::javascript_error(message, None)),
+        None => Ok(result),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{async_script_as_promise, reported_failure};
+
+    #[test]
+    fn async_script_as_promise_passes_the_arguments_then_done() {
+        let body = async_script_as_promise("arguments[1](arguments[0] * 2)");
+
+        assert!(body.starts_with("var __args = Array.prototype.slice.call(arguments);"));
+        assert!(body.contains("return new Promise(function (done) {"));
+        assert!(body.contains("__args.push(done);"));
+        assert!(
+            body.contains("(function () { arguments[1](arguments[0] * 2) }).apply(null, __args);")
+        );
+    }
+
+    #[test]
+    fn reported_failure_turns_the_wrappers_failure_into_the_w3c_error() {
+        let error =
+            reported_failure(json!({ "__wdio_error": "stale element reference" })).unwrap_err();
+        assert_eq!(error.error, "stale element reference");
+
+        let result = json!({ "ok": true, "value": 1 });
+        assert_eq!(reported_failure(result.clone()).unwrap(), result);
     }
 }

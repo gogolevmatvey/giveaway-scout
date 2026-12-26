@@ -61,7 +61,7 @@ sys-locale = "0.3.2"
 time = { version = "0.3.55", features = ["formatting"] }
 tokio = { version = "~1.53.4", features = ["macros", "sync", "time"] }
 url = "2.5.9"
-uuid = "1.29.3"
+uuid = "1.30.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gio = "0.22.11"
@@ -75,7 +75,7 @@ windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", 
 windows-registry = "0.101.0"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-notify-rust = "4.19.0"
+notify-rust = "4.19.1"
 
 [dev-dependencies]
 giveaway-scout-release-tools = { path = "crates/giveaway-scout-release-tools" }

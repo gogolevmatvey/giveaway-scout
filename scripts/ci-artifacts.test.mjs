@@ -78,11 +78,19 @@ test('CI builds GPUI for NSIS and Ubuntu DEBs, with no packaging on ARM64',()=>{
     }
   }
 });
+test('optional Ubuntu WPE build checks the packaged engine and Chrome before collecting artifacts',()=>{
+  const workflow=fs.readFileSync(new URL('../.github/workflows/desktop-candidate.yml',import.meta.url),'utf8');
+  const step=workflow.split(/^      - /m).find(text=>text.includes('pnpm test:fanatical'));
+  assert.match(step,/if: inputs\.build_packages && runner\.os == 'Linux' && matrix\.machine == 'x86_64' && inputs\.build_wpe/);
+  assert.match(step,/apt-get install .*giveaway-scout-wpe_\*_amd64\.deb/);
+  assert.match(step,/SCOUT_WPE_WEBDRIVER_DIR="\$RUNNER_TEMP\/scout-wpe\/webdriver"/);
+  assert.ok(workflow.indexOf(step)<workflow.indexOf('ci-artifacts.mjs collect'));
+});
 test('app/tool versions must be pinned and consistent',()=>{
-  const pkg={version:'0.1.0',packageManager:'pnpm@12.30.1'};
-  const cargo='version = "0.1.0"\nrust-version = "1.99.1"\n'; const toolchain='channel = "1.100.1"\n';
+  const pkg={version:'0.1.0',packageManager:'pnpm@12.31.0'};
+  const cargo='version = "0.1.0"\nrust-version = "1.99.1"\n'; const toolchain='channel = "1.101.0"\n';
   const config={version:'0.1.0'}, stale='version = "0.0.5"';
-  assert.equal(requireVersions(pkg,config,cargo,toolchain,cargo,cargo).rust,'1.100.1');
+  assert.equal(requireVersions(pkg,config,cargo,toolchain,cargo,cargo).rust,'1.101.0');
   assert.throws(()=>requireVersions(pkg,{version:'0.2.0'},cargo,toolchain,cargo,cargo));
   assert.throws(()=>requireVersions(pkg,config,cargo,toolchain,stale,cargo),/GPUI/);
   assert.throws(()=>requireVersions(pkg,config,cargo,toolchain,cargo,stale),/CLI/);
@@ -116,7 +124,7 @@ test('Ubuntu candidates require matching DEBs and archive, with an independent W
     assert.throws(()=>ubuntuPackages(root,'1.5.0'));
     assert.throws(()=>ubuntuPackages(root,'1.5.0~test.42.1'));
     const wizard=path.join(root,`giveaway-scout_${version}_amd64.tar.xz`);
-    const wpe=path.join(root,'giveaway-scout-wpe_2.54.6-1_amd64.deb');
+    const wpe=path.join(root,'giveaway-scout-wpe_2.54.6-2_amd64.deb');
     assert.throws(()=>ubuntuPackages(root,version,{wizard:true}));
     fs.writeFileSync(wizard,'fixture');
     assert.deepEqual(ubuntuPackages(root,version,{wizard:true}),[gui,cli,wizard]);

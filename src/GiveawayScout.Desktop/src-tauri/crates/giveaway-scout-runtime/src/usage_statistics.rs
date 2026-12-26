@@ -1,4 +1,4 @@
-//! The opt-in usage request is shared by GUI and CLI monitor hosts.
+//! Usage reporting is shared by GUI and CLI monitor hosts.
 use std::{sync::Arc, time::Duration};
 
 use giveaway_scout_core::storage::UsageStatisticsRequest;
@@ -7,10 +7,14 @@ use time::OffsetDateTime;
 
 use crate::Runtime;
 
-const ENDPOINT: &str = "https://historyalive.ru/giveaway-scout/api/v1/active";
+// Keep reporting paused in every build until the service is available again.
+const ENDPOINT: Option<&str> = None;
 
-fn allowed_environment(development: bool, ui_tests: bool) -> bool {
-    !development && !ui_tests
+fn reporting_endpoint(development: bool, ui_tests: bool) -> Option<&'static str> {
+    if development || ui_tests {
+        return None;
+    }
+    ENDPOINT
 }
 
 fn payload(request: &UsageStatisticsRequest, version: &str) -> Vec<u8> {
@@ -32,11 +36,12 @@ fn build_client() -> Result<Client, reqwest::Error> {
 
 async fn send(
     client: &Client,
+    endpoint: &str,
     request: &UsageStatisticsRequest,
     version: &str,
 ) -> Result<bool, reqwest::Error> {
     let response = client
-        .post(ENDPOINT)
+        .post(endpoint)
         .header("Content-Type", "application/json")
         .body(payload(request, version))
         .send()
@@ -44,12 +49,11 @@ async fn send(
     Ok(response.status() == StatusCode::NO_CONTENT)
 }
 
-/// Call only for a monitoring host, from its Tokio runtime. Database consent is
-/// rechecked every minute. Read-only CLI commands never start this service.
+/// With no endpoint, leave the profile untouched and start no background task.
 pub fn start(runtime: &Arc<Runtime>, version: &str, development: bool, ui_tests: bool) {
-    if !allowed_environment(development, ui_tests) {
+    let Some(endpoint) = reporting_endpoint(development, ui_tests) else {
         return;
-    }
+    };
     let client = match build_client() {
         Ok(client) => client,
         Err(_) => {
@@ -60,11 +64,11 @@ pub fn start(runtime: &Arc<Runtime>, version: &str, development: bool, ui_tests:
     let service = runtime.clone();
     let version = version.to_owned();
     runtime.spawn(async move {
-        run(service, client, version).await;
+        run(service, client, endpoint, version).await;
     });
 }
 
-async fn run(runtime: Arc<Runtime>, client: Client, version: String) {
+async fn run(runtime: Arc<Runtime>, client: Client, endpoint: &'static str, version: String) {
     while !runtime
         .stop_requested
         .load(std::sync::atomic::Ordering::Acquire)
@@ -79,7 +83,7 @@ async fn run(runtime: Arc<Runtime>, client: Client, version: String) {
             let successful = tokio::select! {
                 biased;
                 () = runtime.stop_changed.notified() => return,
-                result = send(&client, &request, &version) => result.unwrap_or(false),
+                result = send(&client, endpoint, &request, &version) => result.unwrap_or(false),
             };
             if successful && let Ok(database) = runtime.database.lock() {
                 let _ = database.usage_statistics_succeeded(&request);
@@ -98,10 +102,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn development_and_ui_tests_are_never_counted() {
-        assert!(allowed_environment(false, false));
-        for (development, ui_tests) in [(true, false), (false, true), (true, true)] {
-            assert!(!allowed_environment(development, ui_tests));
+    fn reporting_is_paused_including_production() {
+        for development in [false, true] {
+            for ui_tests in [false, true] {
+                assert_eq!(reporting_endpoint(development, ui_tests), None);
+            }
         }
     }
 
@@ -119,16 +124,53 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "manual HTTPS smoke test: creates a synthetic UUID; remove it on the owner server afterwards"]
-    async fn live_https_transport_accepts_synthetic_installation() {
-        let request = UsageStatisticsRequest {
-            installation_id: "00000000-0000-4000-8000-000000000001".into(),
-            day: OffsetDateTime::now_utc().date().to_string(),
-        };
-        assert!(
-            send(&build_client().unwrap(), &request, "1.0.0-client-test")
-                .await
+    async fn paused_production_start_preserves_new_and_existing_profiles() {
+        use crate::RuntimeDependencies;
+        use giveaway_scout_core::Database;
+        use rusqlite::{Connection, OptionalExtension};
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.db");
+        let db = Database::open(&path).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        let state = || {
+            connection
+                .query_row(
+                    "SELECT installation_id, last_attempt_at, last_success_day
+                     FROM usage_statistics_state",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()
                 .unwrap()
-        );
+        };
+        let runtime = Runtime::new(
+            Arc::new(Mutex::new(db)),
+            RuntimeDependencies::production(Arc::new(|_, _| Ok(())), Arc::new(|_| {})),
+        )
+        .unwrap();
+        start(&runtime, "1.0.0", false, false);
+        assert!(runtime.tasks.lock().unwrap().is_empty());
+        assert_eq!(state(), None);
+
+        connection
+            .execute(
+                "INSERT INTO usage_statistics_state
+                     (id, installation_id, last_attempt_at, last_success_day)
+                 VALUES (1, 'existing', 123, '2026-01-01')",
+                [],
+            )
+            .unwrap();
+        let before = state();
+        start(&runtime, "1.1.0", false, false);
+        assert!(runtime.tasks.lock().unwrap().is_empty());
+        assert_eq!(state(), before);
     }
 }

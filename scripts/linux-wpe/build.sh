@@ -2,6 +2,8 @@
 # Run in a clean Ubuntu 26.04 build VM. Dependencies can be installed there with:
 # xargs -a scripts/linux-wpe/build-depends.txt sudo apt-get install --no-install-recommends
 # bash scripts/linux-wpe/build.sh /path/to/output
+# In the test VM, install the resulting DEB, then from src/GiveawayScout.Desktop:
+# SCOUT_WPE_WEBDRIVER_DIR=/path/to/output/webdriver pnpm test:fanatical
 # Keep the WPE package on its own security update cadence. Do not fetch a
 # floating release or replace an existing version with different bytes.
 set -euo pipefail
@@ -12,12 +14,14 @@ mkdir -p "$1"
 out="$(cd "$1" && pwd -P)"
 version=2.54.6
 sha256=4f13364740c9fb2d406fb838f5d0369cfc7e9e8037fee5f42b3c7283ac36ffcb
-revision=1
+revision=2
 package=giveaway-scout-wpe
 arch=$(dpkg --print-architecture)
 [[ $arch == amd64 || $arch == arm64 ]] || { echo "unsupported architecture $arch" >&2; exit 1; }
 file="$out/${package}_${version}-${revision}_${arch}.deb"
 [[ ! -e $file ]] || { echo "$file exists" >&2; exit 1; }
+kit="$out/webdriver"
+[[ ! -e $kit && ! -L $kit ]] || { echo "$kit exists" >&2; exit 1; }
 prefix=/usr/lib/giveaway-scout/wpe
 source_url="https://wpewebkit.org/releases/wpewebkit-$version.tar.xz"
 # Use ext4, not a Windows-mounted directory, for WebKit's generated symlinks.
@@ -44,7 +48,7 @@ cmake -S "$src" -B "$build" -G Ninja \
     -DENABLE_WPE_PLATFORM_WAYLAND=OFF -DENABLE_WPE_PLATFORM_DRM=OFF \
     -DENABLE_WPE_LEGACY_API=OFF -DENABLE_WPE_1_1_API=OFF \
     -DENABLE_BUBBLEWRAP_SANDBOX=ON -DENABLE_DOCUMENTATION=OFF \
-    -DENABLE_INTROSPECTION=OFF -DENABLE_WEBDRIVER=OFF \
+    -DENABLE_INTROSPECTION=OFF -DENABLE_WEBDRIVER=ON -DENABLE_MINIBROWSER=OFF \
     -DENABLE_GAMEPAD=OFF -DENABLE_SPEECH_SYNTHESIS=OFF \
     -DENABLE_VIDEO=OFF -DENABLE_WEB_AUDIO=OFF -DUSE_GSTREAMER=OFF \
     -DENABLE_SPELLCHECK=OFF -DUSE_ATK=OFF -DUSE_LIBHYPHEN=OFF \
@@ -52,6 +56,7 @@ cmake -S "$src" -B "$build" -G Ninja \
     -DUSE_SYSPROF_CAPTURE=OFF -DENABLE_UNIFIED_BUILDS=OFF
 grep -qx 'ENABLE_BUBBLEWRAP_SANDBOX:BOOL=ON' "$build/CMakeCache.txt"
 grep -qx 'ENABLE_WPE_PLATFORM_HEADLESS:BOOL=ON' "$build/CMakeCache.txt"
+grep -qx 'ENABLE_WEBDRIVER:BOOL=ON' "$build/CMakeCache.txt"
 if [[ ${WPE_CONFIGURE_ONLY:-0} == 1 ]]; then exit 0; fi
 
 cmake --build "$build" --parallel "${WPE_JOBS:-2}"
@@ -61,14 +66,23 @@ cd "$stage"
 pkg="$stage/debian/$package"
 DESTDIR="$pkg" cmake --install "$build" --strip
 private="$pkg$prefix"
+# Remove the server from the generated install tree before inspecting DEB
+# dependencies. The development kit uses the installed package's WebKit.
+mkdir "$stage/webdriver"
+mv -- "$private/bin/WPEWebDriver" "$stage/webdriver/"
+printf '%s\n' "$version" > "$stage/webdriver/webkit-version"
 # Use the staged headers for this exact release, while embedding only the
 # final private library path. No dependency on an installed libwpewebkit.
 flags=$(pkg-config --cflags --libs glib-2.0 gio-2.0 libsoup-3.0)
-cc -O2 -std=c17 -Wall -Wextra -Werror -Wno-unused-parameter -fPIE -pie \
-    -fstack-protector-strong -D_FORTIFY_SOURCE=3 -Wl,-z,relro,-z,now \
-    -I"$private/include/wpe-webkit-2.0" -I"$private/include/wpe-webkit-2.0/wpe-platform" \
-    "$here/wpe-reader.c" -L"$private/lib" -Wl,-rpath,"$prefix/lib" \
-    -lWPEWebKit-2.0 $flags -o "$pkg/usr/lib/giveaway-scout/wpe-reader"
+build_view() {
+    cc -O2 -std=c17 -Wall -Wextra -Werror -Wno-unused-parameter -fPIE -pie \
+        -fstack-protector-strong -D_FORTIFY_SOURCE=3 -Wl,-z,relro,-z,now \
+        -I"$private/include/wpe-webkit-2.0" -I"$private/include/wpe-webkit-2.0/wpe-platform" \
+        "$here/$1.c" -L"$private/lib" -Wl,-rpath,"$prefix/lib" \
+        -lWPEWebKit-2.0 $flags -o "$2"
+}
+build_view wpe-reader "$pkg/usr/lib/giveaway-scout/wpe-reader"
+build_view webdriver-host "$stage/webdriver/scout-wpe-test"
 install -m 755 "$here/chromium-reader.py" "$pkg/usr/lib/giveaway-scout/chromium-reader"
 # Exclude only SDK material produced by this invocation.
 for dir in "$private/include" "$private/lib/pkgconfig"; do
@@ -127,4 +141,7 @@ NOTICE
 cp "$here/../../LICENSE" "$doc/LICENSE"
 dpkg-deb --root-owner-group -Zxz --build "$pkg" "$file"
 dpkg-deb --info "$file"
+bash "$here/check-package.sh" "$file" "$stage/webdriver"
+mkdir "$kit"
+cp -a "$stage/webdriver/." "$kit/"
 sha256sum "$file"

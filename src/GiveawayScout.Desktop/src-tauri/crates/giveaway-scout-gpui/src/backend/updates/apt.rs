@@ -127,7 +127,7 @@ mod tests {
             "version":"1.5.0-2","notes":{"en":"Fallback"}
         });
         let result = parse(reply.to_string().as_bytes()).unwrap();
-        assert!(!ui.apply(Change::Checked(0, Ok((result, false)))));
+        assert!(!ui.apply(Change::Checked(0, Ok((Box::new(result), false)))));
         assert_eq!(ui.notes(true), Some("Fallback"));
         assert_eq!(ui.installed_version, "1.5.0-1");
         ui.apply(Change::Dismissed("1.5.0-1".into()));

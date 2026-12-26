@@ -1,3 +1,5 @@
+use std::future::Future;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,8 +10,12 @@ use tauri::{
 };
 
 use crate::platform::alert_state::{AlertStateManager, AlertType};
+use crate::platform::key_input::{
+    element_events_script, install_element_events_js, ELEMENT_EVENTS_MISSING,
+};
 use crate::platform::pointer_input::{pointer_event_script, PointerInputState};
 use crate::server::response::WebDriverErrorResponse;
+use crate::webdriver::element::{ELEMENT_KEY, ELEMENT_VAR_PREFIX, SHADOW_KEY};
 
 /// Element bounding rectangle
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -350,8 +356,14 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
     // Core JavaScript Execution
     // =========================================================================
 
-    /// Execute JavaScript and return the result as JSON
-    async fn evaluate_js(&self, script: &str) -> Result<Value, WebDriverErrorResponse>;
+    /// Execute JavaScript as is and return the result as JSON
+    async fn evaluate_js_raw(&self, script: &str) -> Result<Value, WebDriverErrorResponse>;
+
+    /// Execute JavaScript and return the result as JSON, rerunning a script that found the element
+    /// helpers missing.
+    async fn evaluate_js(&self, script: &str) -> Result<Value, WebDriverErrorResponse> {
+        run_with_element_events(script, |script| self.evaluate_js_raw(script)).await
+    }
 
     // =========================================================================
     // Navigation
@@ -434,8 +446,8 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
         extract_bool_value(&result)
     }
 
-    /// Find multiple elements and store count
-    /// Returns the number of elements found
+    /// Find multiple elements, store them as {prefix}0, {prefix}1, etc., and return the count.
+    /// Each request needs its own prefix, or a concurrent one can overwrite its elements.
     async fn find_elements(
         &self,
         strategy_js: &str,
@@ -750,72 +762,18 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
 
     /// Click on element
     async fn click_element(&self, js_var: &str) -> Result<(), WebDriverErrorResponse> {
-        let active_element = crate::platform::key_input::deep_active_element_js("activeEl");
-        let text_field = crate::platform::key_input::is_text_field_js("el");
-        let script = format!(
-            r"(function() {{
-                var el = window.{js_var};
-                if (!el || !el.isConnected) {{
-                    throw new Error('stale element reference');
-                }}
-                {active_element}
-                // A caret set before focus stops WebKit selecting a fresh field's text (or putting a
-                // textarea's caret first), while a select-on-focus handler still picks its own selection.
-                if (activeEl !== el && {text_field}) {{
-                    try {{
-                        el.setSelectionRange(el.value.length, el.value.length);
-                    }} catch (e) {{}}
-                }}
-                el.scrollIntoView({{ block: 'center', inline: 'center' }});
-                el.click();
-                // Explicitly focus the element after click - programmatic click()
-                // doesn't always trigger focus like a real click would
-                if (typeof el.focus === 'function') {{
-                    el.focus();
-                }}
-                return true;
-            }})()"
-        );
-        self.evaluate_js(&script).await?;
+        self.evaluate_js(&click_press_script(js_var)).await?;
+        self.evaluate_js(&click_release_script(js_var)).await?;
         Ok(())
     }
 
-    /// Clear element content (for inputs/textareas)
+    /// Element Clear (W3C)
     async fn clear_element(&self, js_var: &str) -> Result<(), WebDriverErrorResponse> {
-        let script = format!(
-            r"(function() {{
-                var el = window.{js_var};
-                if (!el || !el.isConnected) {{
-                    throw new Error('stale element reference');
-                }}
-                if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && (el.disabled || el.readOnly)) {{
-                    return 'not editable';
-                }}
-                el.focus();
-                if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {{
-                    var nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-                        el.tagName === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype,
-                        'value'
-                    ).set;
-                    nativeInputValueSetter.call(el, '');
-                    var inputEvent = new InputEvent('input', {{
-                        bubbles: true,
-                        cancelable: true,
-                        inputType: 'deleteContentBackward'
-                    }});
-                    el.dispatchEvent(inputEvent);
-                    var changeEvent = new Event('change', {{ bubbles: true }});
-                    el.dispatchEvent(changeEvent);
-                }} else if (el.isContentEditable) {{
-                    el.innerHTML = '';
-                }}
-                return true;
-            }})()"
-        );
+        let script = clear_element_script(js_var);
         if extract_value(&self.evaluate_js(&script).await?)?.as_str() == Some("not editable") {
             return Err(WebDriverErrorResponse::invalid_element_state(
-                "element is disabled or read-only, so it cannot be cleared",
-            ));
+        "element is disabled, read-only, or not a text field or contenteditable, so it cannot be cleared",
+      ));
         }
         Ok(())
     }
@@ -872,10 +830,6 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
                     modifiers,
                 } => self.dispatch_key_event(value, *is_down, modifiers).await?,
             }
-        }
-        if let Some(initial_value) = start.get("value").and_then(Value::as_str) {
-            let change_script = key_input::build_send_keys_change_script(js_var, initial_value);
-            self.evaluate_js(&change_script).await?;
         }
         Ok(())
     }
@@ -1150,14 +1104,18 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
     // Script Execution
     // =========================================================================
 
-    /// Execute synchronous JavaScript with arguments
+    /// Execute synchronous JavaScript with arguments. A DOM element or shadow root in the result
+    /// comes back as a reference with an ID that starts with `ref_prefix`.
     async fn execute_script(
         &self,
         script: &str,
         args: &[Value],
+        ref_prefix: &str,
     ) -> Result<Value, WebDriverErrorResponse> {
         let args_json = serde_json::to_string(args)
             .map_err(|e| WebDriverErrorResponse::invalid_argument(&e.to_string()))?;
+        let refs_js = script_result_refs_js(ref_prefix);
+        let deserialize_arg_js = deserialize_arg_js();
 
         // Generate unique result variable name
         let result_var = format!("__wdio_exec_{}", uuid::Uuid::new_v4());
@@ -1174,6 +1132,7 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
         let wrapper = format!(
             r"(function() {{
                 var ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
+                {refs_js}
 
                 function serializeValue(value) {{
                     if (value === null || value === undefined) return null;
@@ -1183,7 +1142,7 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
                         return value;
                     }}
                     if (typeof value === 'string') return value;
-                    if (typeof value === 'function') return null;
+                    if (typeof value === 'function') return __wdio_refs.nodeRef(value) || null;
                     if (typeof value === 'symbol') return null;
                     if (typeof value === 'bigint') return Number(value);
                     if (Array.isArray(value)) {{
@@ -1191,7 +1150,10 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
                     }}
                     if (typeof value === 'object') {{
                         if (value[ELEMENT_KEY]) return value;
-                        if (value && value.nodeType && value.nodeType === 1) return null;
+                        var ref = __wdio_refs.nodeRef(value);
+                        if (ref) return ref;
+                        var list = __wdio_refs.listOf(value);
+                        if (list) return list.map(serializeValue);
                         var result = {{}};
                         for (var key in value) {{
                             if (value.hasOwnProperty(key)) {{
@@ -1203,23 +1165,7 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
                     return null;
                 }}
 
-                function deserializeArg(arg) {{
-                    if (arg === null || arg === undefined) return arg;
-                    if (Array.isArray(arg)) return arg.map(deserializeArg);
-                    if (typeof arg === 'object') {{
-                        if (arg[ELEMENT_KEY]) {{
-                            var el = window['__wd_el_' + arg[ELEMENT_KEY].replace(/-/g, '')];
-                            if (!el) throw new Error('stale element reference');
-                            return el;
-                        }}
-                        var result = {{}};
-                        for (var key in arg) {{
-                            if (arg.hasOwnProperty(key)) result[key] = deserializeArg(arg[key]);
-                        }}
-                        return result;
-                    }}
-                    return arg;
-                }}
+                {deserialize_arg_js}
 
                 // Start async execution (fire and forget)
                 (async function() {{
@@ -1230,6 +1176,7 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
                         var serialized = serializeValue(raw_result);
                         window['{result_var}'] = {{ __wd_success: true, __wd_value: serialized }};
                     }} catch (e) {{
+                        __wdio_refs.discard(0);
                         window['{result_var}'] = {{ __wd_success: false, __wd_error: e.message || String(e) }};
                     }}
                 }})();
@@ -1273,23 +1220,28 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
         }
     }
 
-    /// Execute asynchronous JavaScript with callback.
+    /// Execute asynchronous JavaScript with callback. A DOM element or shadow root in the result
+    /// comes back as a reference with an ID that starts with `ref_prefix`.
     ///
     /// Each platform must implement this using native message handlers.
     async fn execute_async_script(
         &self,
         script: &str,
         args: &[Value],
+        ref_prefix: &str,
     ) -> Result<Value, WebDriverErrorResponse>;
 
-    /// Execute a pre-wrapped async DirectEval script (the `/wdio/eval` channel).
+    /// Execute a pre-wrapped async DirectEval script (the `/wdio/eval` channel) in the top document.
     ///
-    /// The script uses the W3C async-callback contract (`arguments[last]` is the done callback).
-    /// Defaults to `execute_async_script`; a platform may override to avoid a long-lived native
-    /// completion handler (see the macOS executor).
-    async fn execute_direct_eval(&self, script: &str) -> Result<Value, WebDriverErrorResponse> {
-        self.execute_async_script(script, &[]).await
-    }
+    /// As in `execute_async_script`, the script gets `args` and then the done callback, and a
+    /// reference in `args` comes in as its node. With a `ref_prefix`, a DOM node in the result comes
+    /// back as a reference whose ID starts with it; without one, nodes are left as they are.
+    async fn execute_direct_eval(
+        &self,
+        script: &str,
+        args: &[Value],
+        ref_prefix: Option<&str>,
+    ) -> Result<Value, WebDriverErrorResponse>;
 
     // =========================================================================
     // Screenshots
@@ -1330,11 +1282,7 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
                 self.evaluate_js(&script).await?;
                 Ok(())
             }
-            None => {
-                let code = crate::platform::key_input::regular_key_code_for(key);
-                self.dispatch_regular_key(key, &code, is_down, modifiers)
-                    .await
-            }
+            None => self.dispatch_regular_key(key, is_down, modifiers).await,
         }
     }
 
@@ -1342,12 +1290,10 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
     async fn dispatch_regular_key(
         &self,
         key: &str,
-        code: &str,
         is_down: bool,
         modifiers: &ModifierState,
     ) -> Result<(), WebDriverErrorResponse> {
-        let script =
-            crate::platform::key_input::build_regular_key_script(key, code, is_down, modifiers);
+        let script = crate::platform::key_input::build_regular_key_script(key, is_down, modifiers);
         self.evaluate_js(&script).await?;
         Ok(())
     }
@@ -1753,6 +1699,227 @@ pub trait PlatformExecutor<R: Runtime>: Send + Sync {
 // Helper Functions for Default Implementations
 // =============================================================================
 
+const SCRIPT_RESULT_REFS_JS: &str = include_str!("script-result-refs.js");
+
+/// Keeps each node where Find Element keeps its own (under [`ELEMENT_VAR_PREFIX`]), so
+/// [`crate::webdriver::element::ElementStore::register_script_refs`] can register the IDs.
+pub fn script_result_refs_js(ref_prefix: &str) -> String {
+    format!("{SCRIPT_RESULT_REFS_JS}\nvar __wdio_refs = __wdioScriptResultRefs('{ref_prefix}', '{ELEMENT_VAR_PREFIX}');")
+}
+
+/// Defines `deserializeArg`, which turns an element or shadow root reference in a script argument
+/// into its node. A node that has left the document fails as stale, or detached for a shadow root.
+pub fn deserialize_arg_js() -> String {
+    format!(
+        r"function deserializeArg(arg) {{
+                    if (arg === null || arg === undefined) return arg;
+                    if (Array.isArray(arg)) return arg.map(deserializeArg);
+                    if (typeof arg === 'object') {{
+                        var id = arg['{ELEMENT_KEY}'] || arg['{SHADOW_KEY}'];
+                        if (id) {{
+                            var node = window['{ELEMENT_VAR_PREFIX}' + id.replace(/-/g, '')];
+                            if (arg['{ELEMENT_KEY}']) {{
+                                if (!node || !node.isConnected) throw new Error('stale element reference');
+                            }} else if (!node || !node.host || !node.host.isConnected) {{
+                                throw new Error('detached shadow root');
+                            }}
+                            return node;
+                        }}
+                        var result = {{}};
+                        for (var key in arg) {{
+                            if (Object.prototype.hasOwnProperty.call(arg, key)) result[key] = deserializeArg(arg[key]);
+                        }}
+                        return result;
+                    }}
+                    return arg;
+                }}"
+    )
+}
+
+#[cfg(test)]
+mod script_result_refs_tests {
+    use super::*;
+
+    #[test]
+    fn script_result_refs_keep_nodes_under_find_elements_variable_prefix() {
+        let js = script_result_refs_js("5f0c");
+
+        assert!(js.starts_with(SCRIPT_RESULT_REFS_JS));
+        assert!(js.ends_with(&format!(
+            "var __wdio_refs = __wdioScriptResultRefs('5f0c', '{ELEMENT_VAR_PREFIX}');"
+        )));
+    }
+}
+
+/// Runs `script`, and if it returns [`ELEMENT_EVENTS_MISSING`], installs the helpers and runs it
+/// again. That only happens in a document the plugin's init script didn't reach.
+async fn run_with_element_events<'a, F, Fut>(
+    script: &'a str,
+    run: F,
+) -> Result<Value, WebDriverErrorResponse>
+where
+    F: Fn(&'a str) -> Fut,
+    Fut: Future<Output = Result<Value, WebDriverErrorResponse>>,
+{
+    let result = run(script).await?;
+    if !misses_element_events(script, &result) {
+        return Ok(result);
+    }
+    let installed = run(install_element_events_js()).await?;
+    if installed.get("value") != Some(&Value::Bool(true)) {
+        return Err(WebDriverErrorResponse::unknown_error(&format!(
+            "The element helpers didn't install in the page: {installed}"
+        )));
+    }
+    let result = run(script).await?;
+    if misses_element_events(script, &result) {
+        return Err(WebDriverErrorResponse::unknown_error(
+            "The page dropped the element helpers as soon as they were installed",
+        ));
+    }
+    Ok(result)
+}
+
+/// Only a script that checks for the helpers can miss them; any other script might return the
+/// marker string as its result.
+fn misses_element_events(script: &str, result: &Value) -> bool {
+    result.get("value").and_then(Value::as_str) == Some(ELEMENT_EVENTS_MISSING)
+        && script.contains(ELEMENT_EVENTS_MISSING)
+}
+
+fn click_press_script(js_var: &str) -> String {
+    element_events_script(&format!(
+        r"var el = window.{js_var};
+              if (!el || !el.isConnected) {{
+                  throw new Error('stale element reference');
+              }}
+              el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }});
+              wdioPress(el);
+              return true;"
+    ))
+}
+
+/// JS releasing the press, in its own script so that the page reacts to the press first.
+fn click_release_script(js_var: &str) -> String {
+    element_events_script(&format!(
+        r"wdioRelease(window.{js_var});
+              return true;"
+    ))
+}
+
+/// JS for Element Clear: returns 'not editable' for an element W3C can't clear.
+fn clear_element_script(js_var: &str) -> String {
+    element_events_script(&format!(
+        r"var el = window.{js_var};
+              if (!el || !el.isConnected) {{
+                  throw new Error('stale element reference');
+              }}
+              return wdioClearElement(el);"
+    ))
+}
+
+#[cfg(test)]
+mod element_script_tests {
+    use super::*;
+    use crate::platform::key_input::{after_helpers, helpers_taken};
+
+    #[test]
+    fn click_scrolls_and_presses_then_releases_in_a_later_script() {
+        let press = click_press_script("__wd_el_abc");
+        let body = after_helpers(&press);
+        let scroll = body.find("el.scrollIntoView(").unwrap();
+        assert!(scroll < body.find("wdioPress(el);").unwrap());
+        assert!(body.contains("el.scrollIntoView({ behavior: 'instant',"));
+        assert!(!body.contains("wdioRelease("));
+        let release = click_release_script("__wd_el_abc");
+        let body = after_helpers(&release);
+        assert!(body.contains("wdioRelease(window.__wd_el_abc);"));
+    }
+
+    #[test]
+    fn clear_returns_the_shared_helpers_status() {
+        let script = clear_element_script("__wd_el_abc");
+        assert_eq!(helpers_taken(&script), ["wdioClearElement"]);
+        let stale = script
+            .find("throw new Error('stale element reference');")
+            .unwrap();
+        assert!(stale < script.find("return wdioClearElement(el);").unwrap());
+    }
+
+    /// Runs `script` through `run_with_element_events` on a page that answers each script it's given
+    /// with the next of `answers`, and returns the result and the scripts the page ran.
+    async fn run_on_page(
+        script: &str,
+        answers: Vec<Value>,
+    ) -> (Result<Value, WebDriverErrorResponse>, Vec<String>) {
+        let answers = std::sync::Mutex::new(answers.into_iter());
+        let ran = std::sync::Mutex::new(Vec::new());
+        let result = run_with_element_events(script, |script| {
+            ran.lock().unwrap().push(script.to_string());
+            let answer = answers.lock().unwrap().next().unwrap();
+            async move { Ok(serde_json::json!({ "success": true, "value": answer })) }
+        })
+        .await;
+        (result, ran.into_inner().unwrap())
+    }
+
+    /// A script that checks for the helpers.
+    fn checked() -> String {
+        element_events_script("return wdioDeepActiveElement();")
+    }
+
+    fn missing() -> Value {
+        Value::String(ELEMENT_EVENTS_MISSING.to_string())
+    }
+
+    #[tokio::test]
+    async fn runs_a_script_once_when_the_page_has_the_helpers() {
+        let script = checked();
+        let (result, ran) = run_on_page(&script, vec![Value::Bool(true)]).await;
+        assert_eq!(result.unwrap()["value"], true);
+        assert_eq!(ran, [script]);
+    }
+
+    #[tokio::test]
+    async fn installs_the_helpers_and_reruns_a_script_that_found_none() {
+        let script = checked();
+        let answers = vec![missing(), Value::Bool(true), Value::from("done")];
+        let (result, ran) = run_on_page(&script, answers).await;
+        assert_eq!(result.unwrap()["value"], "done");
+        assert_eq!(
+            ran,
+            [
+                script.as_str(),
+                install_element_events_js(),
+                script.as_str()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fails_when_the_helpers_dont_install() {
+        let (result, ran) = run_on_page(&checked(), vec![missing(), Value::Null]).await;
+        let message = result.err().map(|e| e.message).unwrap_or_default();
+        assert!(message.contains("didn't install"), "{message}");
+        assert_eq!(ran.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fails_when_the_helpers_are_still_missing_after_installing_them() {
+        let (result, ran) =
+            run_on_page(&checked(), vec![missing(), Value::Bool(true), missing()]).await;
+        assert!(result.is_err());
+        assert_eq!(ran.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn returns_the_marker_from_a_script_that_doesnt_check_for_the_helpers() {
+        let (result, ran) = run_on_page("return document.title;", vec![missing()]).await;
+        assert_eq!(result.unwrap()["value"], ELEMENT_EVENTS_MISSING);
+        assert_eq!(ran, ["return document.title;"]);
+    }
+}
+
 /// Extract string value from JavaScript result
 fn extract_string_value(result: &Value) -> Result<String, WebDriverErrorResponse> {
     if let Some(success) = result.get("success").and_then(Value::as_bool) {
@@ -1870,9 +2037,9 @@ pub fn wrap_script_for_frame_context(script: &str, frame_context: &[FrameId]) ->
             FrameId::Element(js_var) => {
                 let _ = writeln!(frame_nav, "  var frame{i} = window.{js_var};");
                 let _ = writeln!(
-                    frame_nav,
-                    "  if (!frame{i} || !doc.contains(frame{i})) throw new Error('stale element reference');"
-                );
+          frame_nav,
+          "  if (!frame{i} || !doc.contains(frame{i})) throw new Error('stale element reference');"
+        );
                 let _ = writeln!(
                     frame_nav,
                     "  if (frame{i}.tagName !== 'IFRAME' && frame{i}.tagName !== 'FRAME') throw new Error('element is not a frame');"

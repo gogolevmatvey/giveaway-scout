@@ -67,7 +67,7 @@ pub struct UpdateUi {
     automatic: Option<tokio::task::JoinHandle<()>>,
 }
 pub(super) enum Change {
-    Checked(u64, Result<(Check, bool), String>),
+    Checked(u64, Result<(Box<Check>, bool), String>),
     Dismissed(String),
     #[cfg(not(target_os = "linux"))]
     Bytes(u64, Option<u64>),
@@ -286,7 +286,7 @@ impl UpdateUi {
                         }
                     }
                 }
-                Ok((check, dismissed))
+                Ok((Box::new(check), dismissed))
             }
             .await;
             let _ = tx.send(Event::Update(Change::Checked(epoch, result)));

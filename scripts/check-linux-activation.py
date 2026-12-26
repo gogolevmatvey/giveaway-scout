@@ -116,6 +116,7 @@ def private_session(binary):
     watcher = "org.kde.StatusNotifierWatcher"
     info = Gio.DBusNodeInfo.new_for_xml(f"""<node><interface name="{watcher}">
       <method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>
+      <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
     </interface></node>""")
     registered = []
 
@@ -123,8 +124,12 @@ def private_session(binary):
         registered.append(parameters.unpack()[0])
         invocation.return_value(GLib.Variant("()", ()))
 
+    def get_property(_bus, _sender, _path, _interface, name):
+        assert name == "IsStatusNotifierHostRegistered"
+        return GLib.Variant("b", True)
+
     register_object = getattr(connection, "register_object_with_closures2", connection.register_object)
-    registration = register_object("/StatusNotifierWatcher", info.interfaces[0], register, None, None)
+    registration = register_object("/StatusNotifierWatcher", info.interfaces[0], register, get_property, None)
     state = log.with_name("tray")
     with subprocess.Popen([binary, "--ignored", "--exact", TRAY_TEST, "--nocapture"]) as process:
         wait_for(lambda: state.exists() and state.read_text() == "offline", "missing tray fallback")
@@ -134,6 +139,9 @@ def private_session(binary):
             Gio.DBusCallFlags.NONE, 5000, None,
         )
         wait_for(lambda: registered, "the indicator was not registered")
+        # ksni checks the host after registering the item. Wait for Scout to
+        # observe the reply before sending a click on the indicator.
+        wait_for(lambda: state.read_text() == "online", "the tray host was not detected")
         connection.call_sync(
             registered[0], "/StatusNotifierItem", "org.kde.StatusNotifierItem",
             "Activate", GLib.Variant("(ii)", (0, 0)), None, Gio.DBusCallFlags.NONE, 5000, None,
