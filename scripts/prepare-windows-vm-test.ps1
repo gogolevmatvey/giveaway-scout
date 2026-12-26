@@ -6,7 +6,9 @@ param(
     [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe', 'GpuiUi')]
     [string]$Suite = 'NativeUi',
 
-    [string]$Setup
+    [string]$Setup,
+    [switch]$StoreControlsOnly,
+    [string]$GogProfile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -91,6 +93,27 @@ if ($Suite -eq 'GpuiUi') {
     $app = Join-Path $target 'debug\giveaway-scout.exe'
     $cli = Join-Path $target 'release\giveaway-scout-cli.exe'
     Copy-StagedFile $app (Join-Path $stage 'giveaway-scout.exe')
+    if ($StoreControlsOnly -or $GogProfile) {
+        # Targeted checks never stage release binaries or run benchmarks.
+        foreach ($file in 'measure-guest.ps1', 'Capture.cs', 'screens.ps1') {
+            Copy-StagedFile (Join-Path $PSScriptRoot "gpui\$file") (Join-Path $stage $file)
+        }
+        if ($GogProfile) {
+            # Only the closed test fixture is transferable. Never copy a live profile.
+            $fixture = Get-Item -LiteralPath $GogProfile
+            if ($StoreControlsOnly -or $fixture.PSIsContainer -or $fixture.Extension -ne '.db' -or
+                !$fixture.FullName.StartsWith("$repository\artifacts\", [StringComparison]::OrdinalIgnoreCase) -or
+                ($fixture.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                (Test-Path -LiteralPath "$($fixture.FullName)-wal")) {
+                throw 'Expected a standalone GOG test database under artifacts.'
+            }
+            Copy-StagedFile $fixture.FullName (Join-Path $stage 'memoria.db')
+            Copy-StagedFile (Join-Path $target 'debug\giveaway-scout-cli.exe') (Join-Path $stage 'giveaway-scout-cli.exe')
+        } else {
+            New-Item -ItemType File -Path (Join-Path $stage 'store-controls.flag') | Out-Null
+        }
+        return
+    }
     Copy-StagedFile (Join-Path $target 'release\giveaway-scout.exe') (Join-Path $stage 'giveaway-scout-release.exe')
     foreach ($file in 'measure-guest.ps1', 'Capture.cs', 'screens.ps1', 'perf-guest.ps1') {
         Copy-StagedFile (Join-Path $PSScriptRoot "gpui\$file") (Join-Path $stage $file)

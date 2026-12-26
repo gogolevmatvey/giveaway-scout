@@ -304,6 +304,9 @@ impl Runtime {
         else {
             return Vec::new();
         };
+        if !settings.steam_notifications_enabled || settings.steam_country.is_none() {
+            return Vec::new();
+        }
         let Some(fetcher) = self.fetcher.lock().ok().map(|f| f.clone()) else {
             return Vec::new();
         };

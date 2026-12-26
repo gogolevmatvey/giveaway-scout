@@ -123,6 +123,7 @@ impl RedirectPipeline {
 
     pub(crate) fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.feed_started.notify_waiters();
     }
 
     pub(crate) async fn prepare_source_check(
@@ -168,6 +169,7 @@ impl RedirectPipeline {
         let _active = FeedGuard(&self.active_feeds);
         let generation = self.generation.load(Ordering::Acquire);
         let due: Vec<String> = match self.database.lock() {
+            Ok(database) if !steam_enabled(&database) => return (result, 0),
             Ok(database) => urls
                 .iter()
                 .filter(|url| match database.cached_redirect(url) {
@@ -185,13 +187,15 @@ impl RedirectPipeline {
         }
         // The enabled catalogue verifies its own products. A competing page
         // lookup cannot confirm discovery and may starve the shared WebView.
-        let catalogue_enabled = self
+        let verify_individually = self
             .database
             .lock()
             .ok()
             .and_then(|db| db.settings().ok())
-            .is_some_and(|s| s.allows_source(GiveawaySource::Fanatical));
-        if !catalogue_enabled {
+            .is_some_and(|s| {
+                s.steam_notifications_enabled && !s.allows_source(GiveawaySource::Fanatical)
+            });
+        if verify_individually {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(18),
                 self.verify_fanatical(&listings, generation, false),
@@ -248,6 +252,7 @@ impl RedirectPipeline {
             .database
             .lock()
             .ok()
+            .filter(|db| steam_enabled(db))
             .and_then(|db| db.due_fanatical_retries().ok())
             .unwrap_or_default();
         let mut urls: Vec<_> = due
@@ -312,6 +317,9 @@ impl RedirectPipeline {
             let Ok(database) = self.database.lock() else {
                 return;
             };
+            if !steam_enabled(&database) {
+                return;
+            }
             match database.pending_redirects(2) {
                 Ok(urls) => urls
                     .into_iter()
@@ -340,7 +348,7 @@ impl RedirectPipeline {
         };
         // Cleanup invalidates before taking this same DB mutex, and again before
         // releasing it. A source commit only makes us wait; it cannot drop URLs.
-        if self.generation.load(Ordering::Acquire) != generation {
+        if self.generation.load(Ordering::Acquire) != generation || !steam_enabled(&database) {
             return;
         }
         let retry_after = (OffsetDateTime::now_utc() + time::Duration::minutes(15))
@@ -367,6 +375,12 @@ impl RedirectPipeline {
             (self.observer)(RuntimeEvent::HistoryChanged);
         }
     }
+}
+
+fn steam_enabled(database: &giveaway_scout_core::Database) -> bool {
+    database
+        .settings()
+        .is_ok_and(|settings| settings.steam_notifications_enabled)
 }
 
 pub(crate) fn retry_due(value: Option<&str>) -> bool {

@@ -111,6 +111,12 @@ impl Scout {
         let mut draft = backend.settings.clone();
         let screen =
             if draft.initial_sync_mode.is_none() || (backend.demo && screen_arg == "onboarding") {
+                // Without a system region the direct Epic source starts off.
+                // Retain the default opt-in even if the shop is disabled before
+                // a country is chosen. It cannot run until both are enabled.
+                if draft.epic_games_country.is_none() {
+                    draft.epic_games_store_enabled = true;
+                }
                 if backend.full_setup {
                     draft.start_at_login = true;
                     draft.keep_running_in_tray = true;

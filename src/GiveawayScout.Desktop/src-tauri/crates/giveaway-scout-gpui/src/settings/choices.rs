@@ -9,7 +9,6 @@ pub(super) enum Choice {
     Time,
     Steam,
     Epic,
-    EnableEpic,
 }
 
 pub(super) struct Menu {
@@ -38,12 +37,52 @@ fn country_results(ru: bool, input: &str) -> Vec<(String, String)> {
 }
 
 impl Choice {
+    pub(super) fn store(self) -> Option<GameStore> {
+        match self {
+            Self::Steam => Some(GameStore::Steam),
+            Self::Epic => Some(GameStore::EpicGames),
+            _ => None,
+        }
+    }
+
+    pub(super) fn enabled(self, settings: &AppSettings) -> bool {
+        self.store()
+            .is_none_or(|store| settings.allows_store(store))
+    }
+
+    pub(super) fn country_error(self, s: &Scout) -> Option<&'static str> {
+        let store = self.store()?;
+        if !self.enabled(&s.draft) || !self.value(&s.draft).is_empty() {
+            return None;
+        }
+        // A pre-existing profile may lack a region. Allow unrelated edits until
+        // the user enables this store, enables a regional source or clears a country.
+        let saved = &s.backend.settings;
+        let direct_enabled = match self {
+            Self::Steam => s.draft.steam_db_enabled && !saved.steam_db_enabled,
+            Self::Epic => s.draft.epic_games_store_enabled && !saved.epic_games_store_enabled,
+            _ => false,
+        };
+        if s.screen != Screen::Onboarding
+            && saved.allows_store(store)
+            && self.value(saved).is_empty()
+            && !direct_enabled
+        {
+            return None;
+        }
+        Some(if self == Self::Steam {
+            "steamCountryRequired"
+        } else {
+            "epicGamesCountryRequired"
+        })
+    }
+
     pub(super) fn value(self, s: &AppSettings) -> &str {
         match self {
             Self::Date => s.date_format.storage_name(),
             Self::Time => s.time_format.storage_name(),
             Self::Steam => s.steam_country.as_deref().unwrap_or(""),
-            Self::Epic | Self::EnableEpic => s.epic_games_country.as_deref().unwrap_or(""),
+            Self::Epic => s.epic_games_country.as_deref().unwrap_or(""),
         }
     }
     fn options(self, s: &Scout, setup: bool) -> Vec<(String, String)> {
@@ -94,12 +133,7 @@ impl Scout {
                 }
             }
             Choice::Steam => self.draft.steam_country = (!key.is_empty()).then_some(key),
-            Choice::Epic | Choice::EnableEpic => {
-                self.draft.epic_games_country = (!key.is_empty()).then_some(key);
-                if c == Choice::EnableEpic {
-                    self.draft.epic_games_store_enabled = true;
-                }
-            }
+            Choice::Epic => self.draft.epic_games_country = (!key.is_empty()).then_some(key),
         }
         self.prefs.menu = None;
         self.prefs.onboarding_picker = None;
@@ -107,6 +141,9 @@ impl Scout {
         self.prefs.query.clear();
     }
     pub(super) fn show_picker(&mut self, choice: Choice, trigger: Option<Bounds<Pixels>>) {
+        if !choice.enabled(&self.draft) {
+            return;
+        }
         self.prefs.query.clear();
         self.prefs.options_scroll = ScrollHandle::new();
         let idx = choice
@@ -191,73 +228,79 @@ impl Scout {
         cx.notify();
         true
     }
-    pub(super) fn select(&self, choice: Choice, label: String, cx: &mut Context<Self>) -> Div {
+    pub(super) fn select(&self, choice: Choice, cx: &mut Context<Self>) -> Div {
         let open = self.prefs.menu.as_ref().is_some_and(|m| m.choice == choice);
-        let invalid = choice == Choice::Epic
-            && self.draft.epic_games_store_enabled
-            && self.draft.epic_games_country.is_none();
+        let problem = choice.country_error(self);
+        let enabled = choice.enabled(&self.draft);
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let dest = bounds.clone();
-        let mut d = col(6.)
-            .flex_1()
-            .child(caption(label, 12., INK, true))
-            .child(
-                row(8.)
-                    .relative()
-                    .id(("prefs-select", choice as usize))
-                    .keyboard()
-                    .w_full()
-                    .min_h(px(32.))
-                    .px(px(9.))
-                    .py(px(7.))
-                    .justify_between()
-                    .border_1()
-                    .border_color(rgb(if invalid {
-                        0xd96a73
-                    } else if open {
-                        0x7889db
-                    } else {
-                        0x465066
-                    }))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .bg(rgb(if open { 0x202838 } else { 0x191f2c }))
-                    .when(open, |s| {
-                        s.shadow(vec![
-                            BoxShadow::new(px(0.), px(0.), rgb(0x7889db).into())
-                                .spread_radius(px(3.)),
-                            BoxShadow::new(px(0.), px(0.), rgb(0x222938).into())
-                                .spread_radius(px(1.)),
-                        ])
-                    })
-                    .hover(|el| el.bg(rgb(0x202838)).border_color(rgb(0x7888a6)))
-                    .child(
-                        caption(choice.label(self), 12., 0xedf1f8, false)
-                            .flex_1()
-                            .min_w_0(),
-                    )
-                    .child(icon(
-                        if open { "chevron-up" } else { "chevron-down" },
-                        14.,
-                        0xb9c3d8,
-                    ))
-                    .child(
-                        canvas(move |b, _, _| dest.set(b), |_, _, _, _| {})
-                            .absolute()
-                            .inset_0(),
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.show_picker(choice, Some(bounds.get()));
-                        cx.notify();
-                    })),
-            );
-        if invalid {
-            d = d.child(caption(
-                self.t("epicGamesCountryRequired"),
-                12.,
-                ERROR,
-                false,
-            ));
+        let heading = match choice {
+            Choice::Date => caption(self.t("dateFormat"), 12., INK, true).into_any_element(),
+            Choice::Time => caption(self.t("timeFormat"), 12., INK, true).into_any_element(),
+            Choice::Steam => self.store_checkbox(GameStore::Steam, cx).into_any_element(),
+            Choice::Epic => self
+                .store_checkbox(GameStore::EpicGames, cx)
+                .into_any_element(),
+        };
+        let mut d = col(6.).flex_1().child(heading).child(
+            row(8.)
+                .relative()
+                .id(("prefs-select", choice as usize))
+                .debug_selector(move || match choice {
+                    Choice::Steam => "steam-country".into(),
+                    Choice::Epic => "epic-country".into(),
+                    Choice::Date => "date-format".into(),
+                    Choice::Time => "time-format".into(),
+                })
+                .w_full()
+                .min_h(px(32.))
+                .px(px(9.))
+                .py(px(7.))
+                .justify_between()
+                .border_1()
+                .border_color(rgb(if problem.is_some() {
+                    0xd96a73
+                } else if open {
+                    0x7889db
+                } else {
+                    0x465066
+                }))
+                .rounded(px(8.))
+                .bg(rgb(if open { 0x202838 } else { 0x191f2c }))
+                .when(open, |s| {
+                    s.shadow(vec![
+                        BoxShadow::new(px(0.), px(0.), rgb(0x7889db).into()).spread_radius(px(3.)),
+                        BoxShadow::new(px(0.), px(0.), rgb(0x222938).into()).spread_radius(px(1.)),
+                    ])
+                })
+                .child(
+                    caption(choice.label(self), 12., 0xedf1f8, false)
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .child(icon(
+                    if open { "chevron-up" } else { "chevron-down" },
+                    14.,
+                    0xb9c3d8,
+                ))
+                .child(
+                    canvas(move |b, _, _| dest.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0(),
+                )
+                .when(!enabled, |b| b.opacity(0.55))
+                .when(enabled, |b| {
+                    b.keyboard()
+                        .cursor_pointer()
+                        .hover(|el| el.bg(rgb(0x202838)).border_color(rgb(0x7888a6)))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.show_picker(choice, Some(bounds.get()));
+                            cx.notify();
+                        }))
+                }),
+        );
+        if let Some(message) = problem {
+            d = d.child(caption(self.t(message), 12., ERROR, false));
         }
         d
     }

@@ -228,19 +228,45 @@ fn enabling_later_is_silent_and_delivery_obeys_both_switches() {
     let card = db.pending_notifications().unwrap().remove(0);
     assert_eq!(card.detected_sources, [SOURCE]);
     assert_eq!(card.expires_at_utc.as_deref(), Some(END));
-    for (enabled, steam) in [(false, true), (true, false), (true, true)] {
+    // Pausing just Fanatical leaves the queued card eligible on return.
+    // Disabling Steam cancels that delivery permanently.
+    let mut expected = card.clone();
+    for (enabled, steam, queued) in [
+        (false, true, false),
+        (true, true, true),
+        (true, false, false),
+        (true, true, false),
+    ] {
         settings.fanatical_enabled = enabled;
         settings.steam_notifications_enabled = steam;
         db.update_settings(&settings).unwrap();
-        let allowed = enabled && steam;
         assert_eq!(
             db.pending_notifications().unwrap().len(),
-            usize::from(allowed)
+            usize::from(queued)
         );
         assert_eq!(
             db.notification_for_delivery(&card.id).unwrap().is_some(),
-            allowed
+            queued
         );
-        assert_eq!(db.notifications().unwrap().len(), 1);
+        if !steam {
+            expected.delivery_state = "suppressed".into();
+        }
+        assert_eq!(db.notifications().unwrap(), std::slice::from_ref(&expected));
     }
+    let active = offer("already-active-on-resume");
+    assert!(
+        db.process_discovered_items(std::slice::from_ref(&active), &[SOURCE])
+            .unwrap()
+            .new_items
+            .is_empty()
+    );
+    let next = offer("next-offer");
+    assert_eq!(
+        db.process_discovered_items(&[active, next.clone()], &[SOURCE])
+            .unwrap()
+            .new_items,
+        [next]
+    );
+    assert_eq!(db.notifications().unwrap().len(), 2);
+    assert_eq!(db.pending_notifications().unwrap().len(), 1);
 }

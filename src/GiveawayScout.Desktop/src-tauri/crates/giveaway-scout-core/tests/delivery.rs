@@ -292,7 +292,6 @@ fn failed_attempt_remains_pending_and_retries_the_same_uuid_only_when_enabled() 
 
 #[test]
 fn queue_and_single_record_eligibility_agree_for_every_source_and_store_filter_combination() {
-    let mut database = database_with_pending();
     let gog_items: Vec<_> = items()
         .into_iter()
         .filter(|item| item.store == GameStore::Unknown)
@@ -302,14 +301,17 @@ fn queue_and_single_record_eligibility_agree_for_every_source_and_store_filter_c
             item
         })
         .collect();
-    database
-        .process_discovered_items(&gog_items, &GiveawaySource::ALL)
-        .unwrap();
-    let history = database.notifications().unwrap();
     for givee in [false, true] {
         for games in [false, true] {
             for steam in [false, true] {
                 for epic in [false, true] {
+                    // Store cancellation is permanent. Each pair of store
+                    // switches needs its own fresh delivery queue.
+                    let mut database = database_with_pending();
+                    database
+                        .process_discovered_items(&gog_items, &GiveawaySource::ALL)
+                        .unwrap();
+                    let history = database.notifications().unwrap();
                     for gog in [false, true] {
                         let mut settings = database.settings().unwrap();
                         settings.givee_club_enabled = givee;

@@ -250,6 +250,35 @@ fn unresolved_first_wrapper_holds_the_second_even_with_a_verified_deadline() {
 }
 
 #[test]
+fn steam_switch_cancels_the_hidden_fanatical_retry_without_replaying_the_pair() {
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db);
+    db.cache_redirect(FSK, Some(PRODUCT), None).unwrap();
+    db.record_fanatical_page(SLUG, None).unwrap();
+    assert_eq!(discover(&mut db, FSK).len(), 1);
+    let first = db.pending_notifications().unwrap().remove(0);
+    db.record_notification_delivered(&first.id).unwrap();
+    assert!(discover(&mut db, GP).is_empty());
+    assert!(db.next_fanatical_retry().unwrap().is_some());
+
+    let mut settings = db.settings().unwrap();
+    settings.steam_notifications_enabled = false;
+    db.update_settings(&settings).unwrap();
+    assert!(db.next_fanatical_retry().unwrap().is_none());
+    assert!(db.pending_redirects(10).unwrap().is_empty());
+    settings.steam_notifications_enabled = true;
+    db.update_settings(&settings).unwrap();
+    assert!(discover(&mut db, GP).is_empty());
+    assert!(discover(&mut db, GP).is_empty());
+    assert!(db.next_fanatical_retry().unwrap().is_none());
+    assert!(db.pending_notifications().unwrap().is_empty());
+    let history = db.notifications().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, first.id);
+    assert_eq!(history[0].delivery_state, "delivered");
+}
+
+#[test]
 fn second_message_waits_once_across_restart_then_merges_or_becomes_deliverable() {
     for confirmed in [true, false] {
         let directory = tempfile::tempdir().unwrap();

@@ -2,7 +2,7 @@
 //! backend never starts a monitor, saves to disk or launches a browser.
 use super::{Backend, Scout, Screen, input};
 #[cfg(debug_assertions)]
-use giveaway_scout_core::{DateFormat, InitialSyncMode, TimeFormat};
+use giveaway_scout_core::{DateFormat, GameStore, GiveawaySource, InitialSyncMode, TimeFormat};
 use gpui::{
     Entity, Focusable, Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext,
     TouchPhase, VisualTestContext, point, px, size,
@@ -13,8 +13,16 @@ fn window<'a>(
     screen: &str,
     ru: bool,
 ) -> (Entity<Scout>, &'a mut VisualTestContext) {
-    cx.update(input::bind);
     let demo = Backend::demo_profile(ru, screen == "onboarding");
+    window_with_profile(cx, screen, demo)
+}
+
+fn window_with_profile<'a>(
+    cx: &'a mut TestAppContext,
+    screen: &str,
+    demo: Backend,
+) -> (Entity<Scout>, &'a mut VisualTestContext) {
+    cx.update(input::bind);
     let (view, cx) = cx.add_window_view(|w, cx| Scout::new(demo, screen, w, cx));
     cx.simulate_resize(size(px(1100.), px(740.)));
     draw(cx);
@@ -252,6 +260,127 @@ fn onboarding_waits_for_explicit_choice_before_showing_existing_giveaways(cx: &m
         assert!(scout.screen == Screen::Home);
         assert!(scout.backend.settings.initial_sync_mode == Some(InitialSyncMode::NotifyCurrent));
         assert!(!scout.backend.history.is_empty());
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn onboarding_requires_countries_only_for_enabled_stores(cx: &mut TestAppContext) {
+    let mut profile = Backend::demo_profile(true, true);
+    profile.settings.steam_country = None;
+    profile.settings.epic_games_country = None;
+    profile.settings.epic_games_store_enabled = false;
+    let (view, cx) = window_with_profile(cx, "onboarding", profile);
+    click(cx, "silent");
+    assert!(cx.debug_bounds("country-error").is_some());
+    click(cx, "steamNotifications");
+    click(cx, "notifyCurrent");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(scout.screen == Screen::Onboarding);
+        assert!(scout.backend.settings.initial_sync_mode.is_none());
+        assert!(scout.backend.settings.steam_notifications_enabled);
+    });
+    click(cx, "epicGamesNotifications");
+    assert!(cx.debug_bounds("country-error").is_none());
+    click(cx, "silent");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(scout.screen == Screen::Home);
+        let saved = &scout.backend.settings;
+        assert!(!saved.epic_games_notifications_enabled && !saved.steam_notifications_enabled);
+        assert!(saved.steam_db_enabled && saved.epic_games_store_enabled);
+        assert!(saved.allows_source(GiveawaySource::GamerPower));
+    });
+    click(cx, "settings");
+    click(cx, "epicGamesNotifications");
+    press(cx, "ctrl-s");
+    cx.read(|app| assert!(view.read(app).screen == Screen::Settings));
+    click(cx, "epic-country");
+    press(cx, "down enter");
+    press(cx, "ctrl-s");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(scout.screen == Screen::Home);
+        assert!(
+            scout
+                .backend
+                .settings
+                .allows_source(GiveawaySource::EpicGamesStore)
+        );
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn disabled_store_keeps_its_country_and_ignores_picker_clicks(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, "onboarding", false);
+    cx.simulate_resize(size(px(760.), px(600.)));
+    draw(cx);
+    click(cx, "steamNotifications");
+    click(cx, "steam-country");
+    assert!(cx.debug_bounds("epic-country").is_some());
+    click(cx, "epic-country");
+    assert!(cx.debug_bounds("steam-country").is_none());
+    press(cx, "escape");
+    click(cx, "notifyCurrent");
+    cx.read(|app| {
+        let backend = &view.read(app).backend;
+        let saved = &backend.settings;
+        assert_eq!(saved.steam_country.as_deref(), Some("RU"));
+        assert_eq!(saved.epic_games_country.as_deref(), Some("RU"));
+        assert!(!saved.steam_notifications_enabled && saved.epic_games_notifications_enabled);
+        assert!(backend.history.iter().all(|n| n.store != GameStore::Steam));
+        assert!(
+            backend
+                .history
+                .iter()
+                .any(|n| n.store == GameStore::EpicGames)
+        );
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn store_switches_share_a_draft_and_keep_manual_source_preferences(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, "home", false);
+    click(cx, "settings");
+    click(cx, "source-steamDb");
+    click(cx, "steamNotifications");
+    assert!(cx.debug_bounds("source-steamDb").is_none());
+    press(cx, "ctrl-tab");
+    click(cx, "epicGamesNotifications");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(!scout.draft.steam_notifications_enabled);
+        assert!(!scout.draft.epic_games_notifications_enabled);
+        assert!(scout.backend.settings.steam_notifications_enabled);
+    });
+    click(cx, "apply");
+    click(cx, "home-source-steamDb");
+    click(cx, "home-source-freeSteamKeys");
+    cx.read(|app| {
+        let saved = &view.read(app).backend.settings;
+        assert!(!saved.steam_db_enabled && saved.free_steam_keys_enabled);
+        assert!(!saved.allows_source(GiveawaySource::FreeSteamKeys));
+        assert!(saved.allows_source(GiveawaySource::GamesForFarm));
+    });
+    click(cx, "settings");
+    click(cx, "steamNotifications");
+    press(cx, "escape");
+    click(cx, "discard");
+    cx.read(|app| assert!(!view.read(app).backend.settings.steam_notifications_enabled));
+    click(cx, "settings");
+    press(cx, "ctrl-tab");
+    click(cx, "steamNotifications");
+    press(cx, "ctrl-shift-tab");
+    assert!(cx.debug_bounds("source-steamDb").is_some());
+    click(cx, "apply");
+    cx.read(|app| {
+        let saved = &view.read(app).backend.settings;
+        assert!(!saved.allows_source(GiveawaySource::SteamDb));
+        assert!(saved.allows_source(GiveawaySource::FreeSteamKeys));
+        assert!(!saved.allows_source(GiveawaySource::EpicGamesStore));
     });
 }
 

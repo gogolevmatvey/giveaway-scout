@@ -128,6 +128,9 @@ impl Backend {
         self.history = records
             .into_iter()
             .enumerate()
+            .filter(|(_, (_, source, store, ..))| {
+                self.settings.allows_store(*store) && self.settings.allows_source(*source)
+            })
             .map(|(i, (name, source, store, day, hour, minute, raffle))| {
                 let external = matches!(i, 9 | 10 | 12);
                 let received = timestamp(day, hour, minute);

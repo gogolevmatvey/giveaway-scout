@@ -545,13 +545,13 @@ impl Backend {
             self.log_restart = logging::LogConfiguration::from(&self.settings)
                 != logging::LogConfiguration::from(&settings)
                 || self.log_restart;
-            if self.settings.initial_sync_mode.is_none()
-                && settings.initial_sync_mode == Some(InitialSyncMode::NotifyCurrent)
-            {
-                self.populate_demo();
-            }
         }
+        let show_current = self.settings.initial_sync_mode.is_none()
+            && settings.initial_sync_mode == Some(InitialSyncMode::NotifyCurrent);
         self.settings = settings;
+        if show_current {
+            self.populate_demo();
+        }
         self.refresh_status()?;
         self.error = None;
         Ok(())

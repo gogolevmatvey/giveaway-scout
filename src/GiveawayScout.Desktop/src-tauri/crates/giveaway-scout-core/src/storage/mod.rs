@@ -5,11 +5,13 @@ mod history;
 mod mobile;
 mod origin_waits;
 mod source_status;
+mod store_filters;
 mod update_announcements;
 mod usage_statistics;
 
 pub use campaigns::RedirectCacheEntry;
 pub use campaigns::fanatical::FanaticalRetry;
+pub use campaigns::gog::{GogOffer, GogRetry, is_listing as is_gog_listing};
 use campaigns::steam_packages;
 pub use steam_packages::SteamCandidate;
 pub use usage_statistics::UsageStatisticsRequest;
@@ -64,12 +66,13 @@ WHERE prefs.id = 1 AND history.delivery_state NOT IN ('delivered', 'suppressed')
     AND EXISTS (SELECT 1 FROM campaign_members member WHERE member.campaign_id=campaign.id
         AND ((member.source = 'giveeClub' AND prefs.givee_club_enabled)
         OR (member.source = 'gamesForFarm' AND prefs.games_for_farm_enabled)
-        OR (member.source = 'zeros' AND prefs.zeros_enabled)
-        OR (member.source = 'freeSteamKeys' AND prefs.free_steam_keys_enabled)
+        OR (member.source = 'zeros' AND prefs.zeros_enabled AND prefs.steam_notifications_enabled)
+        OR (member.source = 'freeSteamKeys' AND prefs.free_steam_keys_enabled AND prefs.steam_notifications_enabled)
         OR (member.source = 'gamerPower' AND prefs.gamer_power_enabled)
-        OR (member.source = 'epicGamesStore' AND prefs.epic_games_store_enabled AND prefs.epic_games_country IS NOT NULL)
-        OR (member.source = 'fanatical' AND prefs.fanatical_enabled AND ?1)
-        OR (member.source = 'steamDb' AND prefs.steam_db_enabled)))
+        OR (member.source = 'epicGamesStore' AND prefs.epic_games_store_enabled
+            AND prefs.epic_games_notifications_enabled AND prefs.epic_games_country IS NOT NULL)
+        OR (member.source = 'fanatical' AND prefs.fanatical_enabled AND prefs.steam_notifications_enabled AND ?1)
+        OR (member.source = 'steamDb' AND prefs.steam_db_enabled AND prefs.steam_notifications_enabled)))
     AND (history.store != 'steam' OR prefs.steam_notifications_enabled)
     AND (history.store != 'epicGames' OR prefs.epic_games_notifications_enabled)
     AND (history.store != 'gog' OR prefs.gog_notifications_enabled)
@@ -364,6 +367,7 @@ impl Database {
         history::ensure_indexes(&database.connection)?;
         if !new_profile {
             Self::ensure_default_settings(&database.connection, &AppSettings::default())?;
+            store_filters::cancel_legacy_pending(&database)?;
             // Reuse previously recorded promotion periods before either client
             // reads the first history page. No network or delivery at startup.
             database.reconcile_epic_history(&[])?;
@@ -871,6 +875,11 @@ impl Database {
         {
             steam_packages::reset(&transaction)?;
         }
+        transaction.execute_batch(campaigns::gog::SCHEMA)?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at_utc) VALUES (33, ?1)",
+            [&applied_at_utc],
+        )?;
         transaction.commit()?;
         Ok(())
     }
@@ -1053,7 +1062,9 @@ impl Database {
             .epic_games_country
             .as_deref()
             .is_some_and(|country| !valid_epic_games_country(country))
-            || (settings.epic_games_store_enabled && settings.epic_games_country.is_none())
+            || (settings.epic_games_notifications_enabled
+                && settings.epic_games_store_enabled
+                && settings.epic_games_country.is_none())
         {
             return Err(StorageError::InvalidSettings(
                 "select a valid Epic Games Store country using an uppercase ISO country code"
@@ -1223,6 +1234,8 @@ impl Database {
             )?;
         }
         origin_waits::cancel_disabled(&transaction, settings)?;
+        campaigns::gog::cancel_disabled(&transaction, settings)?;
+        store_filters::settings_changed(&transaction, &previous, settings)?;
         steam_packages::settings_changed(&transaction, &previous, settings)?;
         if let Some(order) = &settings.source_display_order {
             let order = unique_source_display_order(order.iter().copied());
@@ -1375,6 +1388,11 @@ impl Database {
         &self,
         source: GiveawaySource,
     ) -> Result<bool, StorageError> {
+        if let Some(store) = source.exclusive_store()
+            && store_filters::pending(&self.connection, source, store, FeedCoverage::Primary)?
+        {
+            return Ok(false);
+        }
         Ok(self
             .connection
             .query_row(
@@ -1436,7 +1454,7 @@ impl Database {
         let epic_country = settings
             .epic_games_country
             .as_deref()
-            .filter(|_| settings.epic_games_store_enabled);
+            .filter(|_| settings.allows_source(GiveawaySource::EpicGamesStore));
         let mut promotions = epic_country
             .filter(|_| {
                 items
@@ -1501,7 +1519,9 @@ impl Database {
         let first_seen_utc = now_utc()?;
         origin_waits::expire(&transaction)?;
         let mut steam_discoveries = HashMap::new();
-        if settings.steam_db_enabled && successful_sources.contains(&GiveawaySource::SteamDb) {
+        if settings.allows_source(GiveawaySource::SteamDb)
+            && successful_sources.contains(&GiveawaySource::SteamDb)
+        {
             for (_, item) in &unique_items {
                 if campaigns::steam::identity(item).is_none() {
                     continue;
@@ -1563,6 +1583,12 @@ impl Database {
         } else {
             None
         };
+        let silent = store_filters::resume_baselines(
+            &transaction,
+            &settings,
+            &successful_sources,
+            coverage,
+        )?;
         let mut new_items = Vec::new();
         for (position, item) in unique_items {
             let item = item.as_ref();
@@ -1587,6 +1613,9 @@ impl Database {
             let tracking_key = item.tracking_key();
             if campaigns::steam::is_listing(item) {
                 campaigns::fanatical::roll_over(&transaction, item, &first_seen_utc)?;
+            }
+            if is_gog_listing(item) {
+                campaigns::gog::roll_over(&transaction, item, &first_seen_utc)?;
             }
             let tracked = tracking_key_exists(&transaction, &tracking_key)?;
             // Existing silent baseline entries are enriched too, because v12
@@ -1613,7 +1642,7 @@ impl Database {
                     &first_seen_utc,
                     observation_batch.as_deref(),
                 )?;
-                if settings.steam_db_enabled
+                if settings.allows_source(GiveawaySource::SteamDb)
                     && let Some((id, _)) = campaigns::steam::reconcile_listing(
                         &transaction,
                         &tracking_key,
@@ -1688,15 +1717,29 @@ impl Database {
                 && (!item.is_dlc || settings.dlc_notifications_enabled)
                 && (!item.mobile_platforms.is_mobile()
                     || settings.mobile_games_notifications_enabled);
-            let mut publish = !tracked && new_campaign && notify && allowed;
+            let resuming = silent.contains(&(
+                item.source,
+                item.source.exclusive_store().unwrap_or(item.store),
+            ));
+            let mut publish = !resuming && !tracked && new_campaign && notify && allowed;
+            let mut gog_partner = None;
+            if is_gog_listing(item) && settings.gog_notifications_enabled {
+                campaigns::gog::observe(&transaction, &tracking_key, &first_seen_utc)?;
+                match campaigns::gog::reconcile(&transaction, &tracking_key, publish)? {
+                    campaigns::gog::Decision::Merged => continue,
+                    campaigns::gog::Decision::Wait(partner) => gog_partner = Some(partner),
+                    campaigns::gog::Decision::Ordinary => {}
+                }
+            }
             if let Some(checks) = confirmation_checks.as_deref_mut() {
                 if !tracked
                     && allowed
                     && !matches!(fanatical, campaigns::fanatical::Decision::Ended)
                 {
                     let confirmed = origin_waits::confirm(&transaction, item, &campaign_id)?;
-                    publish |=
-                        confirmed && (notify || !matches!(coverage, FeedCoverage::Supplement(_)));
+                    publish |= !resuming
+                        && confirmed
+                        && (notify || !matches!(coverage, FeedCoverage::Supplement(_)));
                 }
                 if publish && origin_waits::defer(&transaction, item, &settings, checks)? {
                     continue;
@@ -1705,7 +1748,7 @@ impl Database {
             if publish {
                 let partner = match &fanatical {
                     campaigns::fanatical::Decision::Wait(partner) => Some(partner.as_str()),
-                    _ => None,
+                    _ => gog_partner.as_deref(),
                 };
                 enqueue_notification(
                     &transaction,
@@ -1853,7 +1896,8 @@ impl Database {
         let count = self.counts()?.unread_notifications;
         self.connection.execute(
             "UPDATE notification_history SET read_at_utc=?1 WHERE read_at_utc IS NULL
-             AND id NOT IN (SELECT notification_id FROM fanatical_waits)",
+             AND id NOT IN (SELECT notification_id FROM fanatical_waits)
+             AND id NOT IN (SELECT notification_id FROM gog_waits)",
             [now_utc()?],
         )?;
         Ok(count)
@@ -1867,6 +1911,10 @@ impl Database {
         steam_packages::reset(&transaction)?;
         transaction.execute("DELETE FROM fanatical_waits", [])?;
         transaction.execute("DELETE FROM fanatical_pages", [])?;
+        transaction.execute_batch(
+            "DELETE FROM gog_waits; DELETE FROM gog_links;
+            DELETE FROM gog_offers; DELETE FROM gog_banner;",
+        )?;
         transaction.execute("DELETE FROM games_for_farm_pages", [])?;
         transaction.execute("DELETE FROM notification_campaigns", [])?;
         transaction.execute("DELETE FROM campaign_members", [])?;
@@ -1874,6 +1922,10 @@ impl Database {
         transaction.execute("DELETE FROM redirect_cache", [])?;
         transaction.execute("DELETE FROM source_status", [])?;
         transaction.execute("DELETE FROM source_initial_policy", [])?;
+        transaction.execute(
+            "DELETE FROM app_metadata WHERE key GLOB 'store.resume.*'",
+            [],
+        )?;
         transaction.execute("DELETE FROM notification_history", [])?;
         transaction.execute("DELETE FROM tracked_giveaways", [])?;
         games_for_farm_adult::reset(&transaction)?;
@@ -2018,7 +2070,7 @@ fn enqueue_notification(
     received_at: &str,
     batch: i64,
     position: usize,
-    fanatical_partner: Option<&str>,
+    partner: Option<&str>,
 ) -> Result<String, StorageError> {
     let id = Uuid::new_v4().to_string();
     let position = i64::try_from(position).map_err(|_| StorageError::InvalidDiscoveryBatch)?;
@@ -2031,9 +2083,13 @@ fn enqueue_notification(
         "INSERT INTO notification_campaigns(notification_id,campaign_id) VALUES(?1,?2)",
         params![id, campaign],
     )?;
-    if let Some(partner) = fanatical_partner {
+    if let Some(partner) = partner {
         // A non-anchor alias is invisible both to history and delivery.
-        campaigns::fanatical::defer(tx, &id, partner, received_at)?;
+        if item.store == GameStore::Gog {
+            campaigns::gog::defer(tx, &id, partner, received_at)?;
+        } else {
+            campaigns::fanatical::defer(tx, &id, partner, received_at)?;
+        }
     } else {
         tx.execute(
             "UPDATE campaigns SET anchor_history_id=?1 WHERE id=?2",

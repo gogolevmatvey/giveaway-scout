@@ -163,32 +163,11 @@ impl Scout {
     }
     pub(super) fn notifications_panel(&self, cx: &mut Context<Self>) -> Div {
         let d = &self.draft;
-        let mut stores = row(24.).flex_wrap();
-        for (i, key) in [
-            "steamNotifications",
-            "epicGamesNotifications",
-            "gogNotifications",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let on = [
-                d.steam_notifications_enabled,
-                d.epic_games_notifications_enabled,
-                d.gog_notifications_enabled,
-            ][i];
-            stores = stores.child(check_label(key, self.t(key), on).on_click(cx.listener(
-                move |s, _, _, cx| {
-                    let flag = match i {
-                        0 => &mut s.draft.steam_notifications_enabled,
-                        1 => &mut s.draft.epic_games_notifications_enabled,
-                        _ => &mut s.draft.gog_notifications_enabled,
-                    };
-                    *flag = !*flag;
-                    cx.notify();
-                },
-            )));
-        }
+        let stores = row(24.)
+            .flex_wrap()
+            .child(self.store_checkbox(GameStore::Steam, cx))
+            .child(self.store_checkbox(GameStore::EpicGames, cx))
+            .child(self.store_checkbox(GameStore::Gog, cx));
         let test = row(7.)
             .id("test-notifications")
             .keyboard()
@@ -292,8 +271,8 @@ impl Scout {
             .child(title(self.t("dateTime")))
             .child(
                 formats
-                    .child(self.select(Choice::Date, self.t("dateFormat"), cx))
-                    .child(self.select(Choice::Time, self.t("timeFormat"), cx)),
+                    .child(self.select(Choice::Date, cx))
+                    .child(self.select(Choice::Time, cx)),
             )
             .child(
                 row(8.)

@@ -82,7 +82,7 @@ fn filters_both_sources_on_first_and_later_checks_without_replaying_skipped_item
 }
 
 #[test]
-fn disabled_stores_pause_pending_delivery_and_preserve_history() {
+fn disabled_steam_and_epic_cancel_delivery_and_preserve_history() {
     let mut database = Database::open_in_memory().unwrap();
     database
         .process_discovered_items(&[], &GiveawaySource::ALL)
@@ -90,6 +90,12 @@ fn disabled_stores_pause_pending_delivery_and_preserve_history() {
     database
         .process_discovered_items(&items(), &GiveawaySource::ALL)
         .unwrap();
+    let mut expected = database.notifications().unwrap();
+    for record in &mut expected {
+        if matches!(record.store, GameStore::Steam | GameStore::EpicGames) {
+            record.delivery_state = "suppressed".into();
+        }
+    }
     let mut settings = database.settings().unwrap();
     settings.steam_notifications_enabled = false;
     settings.epic_games_notifications_enabled = false;
@@ -98,8 +104,106 @@ fn disabled_stores_pause_pending_delivery_and_preserve_history() {
     assert_eq!(database.notifications().unwrap().len(), 8);
     assert_eq!(database.pending_notifications().unwrap().len(), 2);
     settings.steam_notifications_enabled = true;
+    settings.epic_games_notifications_enabled = true;
     database.update_settings(&settings).unwrap();
-    assert_eq!(database.pending_notifications().unwrap().len(), 4);
+    assert_eq!(database.pending_notifications().unwrap().len(), 2);
+    assert_eq!(database.notifications().unwrap(), expected);
+}
+
+#[test]
+fn resuming_one_store_silences_only_its_first_successful_check_in_each_mixed_feed() {
+    let path = tempfile::tempdir().unwrap();
+    let file = path.path().join("test.db");
+    let mut db = Database::open(&file).unwrap();
+    let mut settings = db.settings().unwrap();
+    settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    settings.steam_notifications_enabled = false;
+    db.update_settings(&settings).unwrap();
+    db.process_discovered_items(&[], &[GiveawaySource::GiveeClub])
+        .unwrap();
+    settings.steam_notifications_enabled = true;
+    db.update_settings(&settings).unwrap();
+    drop(db);
+
+    for source in [GiveawaySource::GiveeClub, GiveawaySource::GamesForFarm] {
+        let mut db = Database::open(&file).unwrap();
+        let current: Vec<_> = items()
+            .into_iter()
+            .filter(|item| item.source == source)
+            .collect();
+        let resumed = db.process_discovered_items(&current, &[source]).unwrap();
+        assert_eq!(resumed.new_items, current[1..]);
+        let mut next = current[0].clone();
+        next.source_id.push_str("/new");
+        let discovered = db
+            .process_discovered_items(&[current[0].clone(), next.clone()], &[source])
+            .unwrap();
+        assert_eq!(discovered.new_items, [next]);
+    }
+}
+
+#[test]
+fn legacy_store_filter_cancels_pending_delivery_and_preserves_read_and_delivered_cards() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("test.db");
+    let mut db = Database::open(&path).unwrap();
+    db.process_discovered_items(&[], &GiveawaySource::ALL)
+        .unwrap();
+    db.process_discovered_items(&items(), &GiveawaySource::ALL)
+        .unwrap();
+    let id = db
+        .notifications()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.store == GameStore::EpicGames)
+        .unwrap()
+        .id;
+    db.mark_notification_read(&id).unwrap();
+    db.record_notification_delivered(&id).unwrap();
+    let delivered = db.notification(&id).unwrap();
+    drop(db);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE settings SET epic_games_notifications_enabled=0", [])
+        .unwrap();
+
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(db.notification(&id).unwrap(), delivered);
+    let old = db
+        .notifications()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.store == GameStore::EpicGames && r.id != id)
+        .unwrap();
+    assert_eq!(old.delivery_state, "suppressed");
+    let mut settings = db.settings().unwrap();
+    settings.epic_games_notifications_enabled = true;
+    db.update_settings(&settings).unwrap();
+    assert!(db.notification_for_delivery(&old.id).unwrap().is_none());
+    let mut game = items()[1].clone();
+    game.source_id.push_str("/after-upgrade");
+    let source = game.source;
+    assert!(
+        db.process_discovered_items(&[game], &[source])
+            .unwrap()
+            .new_items
+            .is_empty()
+    );
+}
+
+#[test]
+fn epic_country_is_required_only_for_active_direct_monitoring() {
+    let db = Database::open_in_memory().unwrap();
+    let mut settings = db.settings().unwrap();
+    settings.epic_games_store_enabled = true;
+    settings.epic_games_notifications_enabled = false;
+    settings.epic_games_country = None;
+    db.update_settings(&settings).unwrap();
+    assert!(db.settings().unwrap().epic_games_store_enabled);
+    settings.epic_games_notifications_enabled = true;
+    assert!(db.update_settings(&settings).is_err());
+    settings.epic_games_store_enabled = false;
+    db.update_settings(&settings).unwrap();
 }
 
 #[test]

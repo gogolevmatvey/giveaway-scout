@@ -176,43 +176,60 @@ async fn monitor(
             "The profile already has an initial synchronization mode; use config set initialSyncMode to change it",
         ));
     }
-    if !GiveawaySource::ALL
-        .into_iter()
-        .any(|source| settings.allows_source(source))
-    {
-        return Err(Failure::usage(
-            "No sources are enabled; use config set <source>Enabled true",
-        ));
-    }
-    initialize_logging(&profile, &settings)?;
     let ru = output::russian(&settings);
     #[cfg(target_os = "linux")]
-    if settings.steam_country.is_none() || settings.epic_games_country.is_none() {
+    if settings.steam_notifications_enabled && settings.steam_country.is_none() {
         diagnostic!(
             "{}",
             output::text(
                 ru,
-                "Для региональных проверок укажите страны магазинов, например config set steamCountry RU и config set epicGamesCountry RU. Для Epic включите config set epicGamesStoreEnabled true.",
-                "Set store countries for regional checks, e.g. config set steamCountry US and config set epicGamesCountry US. Enable Epic with config set epicGamesStoreEnabled true."
+                "Укажите страну Steam, например config set steamCountry RU.",
+                "Set the Steam country, e.g. config set steamCountry US."
             )
         );
     }
-    if (settings.fanatical_enabled || settings.epic_games_store_enabled)
-        && !giveaway_scout_runtime::browser_available()
-    {
+    #[cfg(target_os = "linux")]
+    if settings.epic_games_notifications_enabled && settings.epic_games_country.is_none() {
+        diagnostic!(
+            "{}",
+            output::text(
+                ru,
+                "Укажите страну Epic Games, например config set epicGamesCountry RU. Для прямой проверки включите config set epicGamesStoreEnabled true.",
+                "Set the Epic Games country, e.g. config set epicGamesCountry US. For direct checks, use config set epicGamesStoreEnabled true."
+            )
+        );
+    }
+    let active = |source| giveaway_scout_runtime::source_enabled(&settings, source);
+    if !GiveawaySource::ALL.into_iter().any(active) {
+        return Err(Failure::usage(output::text(
+            ru,
+            "Нет активных источников. Проверьте настройки источников и уведомлений магазинов.",
+            "No sources are enabled. Check your source and store notification settings.",
+        )));
+    }
+    initialize_logging(&profile, &settings)?;
+    let fanatical = active(GiveawaySource::Fanatical);
+    let epic = active(GiveawaySource::EpicGamesStore);
+    if (fanatical || epic) && !giveaway_scout_runtime::browser_available() {
         let component = if cfg!(windows) {
             "WebView2"
         } else {
             "giveaway-scout-wpe"
         };
-        diagnostic!(
-            "{} {component}",
-            output::text(
+        let feature = match (fanatical, epic) {
+            (true, true) => output::text(
                 ru,
-                "Для Fanatical и расширенного поиска Epic установите",
-                "Fanatical and extended Epic search require"
-            )
-        );
+                "Fanatical и расширенного поиска Epic",
+                "Fanatical and extended Epic search",
+            ),
+            (true, false) => "Fanatical",
+            _ => output::text(ru, "расширенного поиска Epic", "extended Epic search"),
+        };
+        if ru {
+            diagnostic!("Для {feature} установите {component}.");
+        } else {
+            diagnostic!("Install {component} for {feature}.");
+        }
     }
     let output_failed = Arc::new(AtomicBool::new(false));
     let sink_failed = output_failed.clone();

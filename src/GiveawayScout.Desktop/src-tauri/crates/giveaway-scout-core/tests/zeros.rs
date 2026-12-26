@@ -188,7 +188,8 @@ fn enabling_zeros_on_existing_profile_is_silent_then_source_and_steam_filters_co
     );
     settings.steam_notifications_enabled = true;
     db.update_settings(&settings).unwrap();
-    assert_eq!(db.pending_notifications().unwrap().len(), 1);
+    assert!(db.pending_notifications().unwrap().is_empty());
+    assert_eq!(db.notifications().unwrap()[0].delivery_state, "suppressed");
     assert!(
         db.process_discovered_items(&third, &[GiveawaySource::Zeros])
             .unwrap()

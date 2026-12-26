@@ -94,14 +94,16 @@ fn source_setting_persists_and_filters_pending_records_without_erasing_history()
     );
     settings.steam_notifications_enabled = true;
     database.update_settings(&settings).unwrap();
-    assert_eq!(
-        database.pending_notifications().unwrap(),
-        std::slice::from_ref(&record)
+    assert!(database.pending_notifications().unwrap().is_empty());
+    assert!(
+        database
+            .notification_for_delivery(&record.id)
+            .unwrap()
+            .is_none()
     );
-    assert_eq!(
-        database.notification_for_delivery(&record.id).unwrap(),
-        Some(record)
-    );
+    let mut suppressed = record;
+    suppressed.delivery_state = "suppressed".into();
+    assert_eq!(database.notifications().unwrap(), [suppressed]);
 }
 
 #[test]
@@ -138,6 +140,23 @@ fn disabled_source_and_steam_filters_skip_new_notifications_but_keep_tracking() 
     );
     settings.steam_notifications_enabled = true;
     database.update_settings(&settings).unwrap();
+    assert!(
+        !database
+            .source_tracking_initialized(GiveawaySource::FreeSteamKeys)
+            .unwrap()
+    );
+    assert!(
+        database
+            .process_discovered_items(&[item("resumed")], &[GiveawaySource::FreeSteamKeys])
+            .unwrap()
+            .new_items
+            .is_empty()
+    );
+    assert!(
+        database
+            .source_tracking_initialized(GiveawaySource::FreeSteamKeys)
+            .unwrap()
+    );
     let new = item("new");
     assert_eq!(
         database
@@ -149,7 +168,7 @@ fn disabled_source_and_steam_filters_skip_new_notifications_but_keep_tracking() 
             .new_items,
         [new]
     );
-    assert_eq!(database.counts().unwrap().tracked_giveaways, 3);
+    assert_eq!(database.counts().unwrap().tracked_giveaways, 4);
     assert_eq!(database.counts().unwrap().notification_history, 1);
 }
 

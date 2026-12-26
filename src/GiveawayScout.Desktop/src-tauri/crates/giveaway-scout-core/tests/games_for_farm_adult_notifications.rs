@@ -199,25 +199,50 @@ fn settings_gate_delivery_and_reset_baseline_without_erasing_history() {
                 .unwrap()
                 .is_none()
         );
+        let mut expected = record.clone();
+        if !disabled.steam_notifications_enabled {
+            expected.delivery_state = "suppressed".into();
+        }
         assert_eq!(
-            database.notifications().unwrap().as_slice(),
-            std::slice::from_ref(&record)
+            database.notifications().unwrap(),
+            std::slice::from_ref(&expected)
         );
         database.update_settings(&enabled).unwrap();
-        assert!(
+        assert_eq!(
             database
                 .notification_for_delivery(&record.id)
                 .unwrap()
-                .is_some()
+                .is_some(),
+            disabled.steam_notifications_enabled
         );
+        let id = if disabled.steam_notifications_enabled {
+            200
+        } else {
+            201
+        };
         assert!(
             database
-                .process_discovered_items(&[hidden_card(200, GiveawayKind::Giveaway)], &[SOURCE])
+                .process_discovered_items(&[hidden_card(id, GiveawayKind::Giveaway)], &[SOURCE])
                 .unwrap()
                 .new_items
                 .is_empty()
         );
+        assert_eq!(database.notifications().unwrap(), [expected]);
     }
+
+    let next = database
+        .process_discovered_items(
+            &[
+                hidden_card(201, GiveawayKind::Giveaway),
+                hidden_card(202, GiveawayKind::Giveaway),
+            ],
+            &[SOURCE],
+        )
+        .unwrap();
+    assert_eq!(next.new_items.len(), 1);
+    assert!(next.new_items[0].is_hidden_games_for_farm_adult());
+    assert_eq!(database.notifications().unwrap().len(), 2);
+    assert_eq!(database.pending_notifications().unwrap().len(), 1);
 
     database.clear_giveaway_data().unwrap();
     assert!(

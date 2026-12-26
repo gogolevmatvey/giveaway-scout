@@ -2,6 +2,7 @@
 //! and delivery expose one card for each confirmed giveaway.
 pub(super) mod epic;
 pub(super) mod fanatical;
+pub(super) mod gog;
 pub(super) mod pairs;
 pub(super) mod steam;
 pub(super) mod steam_packages;
@@ -295,6 +296,26 @@ pub(super) fn upsert_member(
         .or_else(|| steam::identity(item))
         .or_else(|| epic::identity(item))
         .or_else(|| identify_campaign(item.source, &item.source_id, effective_url));
+    // A GamerPower article slug can be used again for another GOG giveaway.
+    // Preserve existing IDs, but never use a shared article as period evidence.
+    if gog::is_listing(item) {
+        if let Some(previous) = &previous
+            && previous
+                .identity
+                .as_deref()
+                .is_some_and(|id| id.starts_with("pair:gog:"))
+            && previous.url == item.url
+        {
+            write_member(transaction, item, &previous.campaign_id)?;
+            return Ok((previous.campaign_id.clone(), false));
+        }
+        if item.source == GiveawaySource::GamerPower
+            && let Some(offer) = &mut identity
+            && offer.origin_source == Some(item.source)
+        {
+            offer.key = format!("gog:post:{tracking}");
+        }
+    }
     // A single promotional URL can advertise separate PC, DLC and phone licenses.
     if item.is_dlc
         && let Some(offer) = &mut identity
@@ -643,7 +664,14 @@ pub(super) fn enrich(
     }
     let campaign = connection
         .query_row(
-            "SELECT c.id,c.origin_source,c.origin_name,c.expires_at_utc,p.claim_page_title FROM campaigns c
+            "SELECT c.id,c.origin_source,c.origin_name,c.expires_at_utc,p.claim_page_title,
+                EXISTS (
+                    SELECT 1 FROM gog_banner b JOIN campaign_members m ON m.campaign_id=c.id
+                    JOIN gog_offers o ON o.tracking_key=m.tracking_key
+                    WHERE c.identity='pair:gog:' || b.slug || ':' || c.id
+                    AND o.product_id=b.product_id AND o.slug=b.slug AND o.expires_at_utc=b.expires_at_utc
+                    AND b.expires_at_utc=c.expires_at_utc AND julianday(b.expires_at_utc)>julianday('now')
+                ) FROM campaigns c
          LEFT JOIN steam_package_offers p ON p.campaign_id=c.id
          JOIN notification_campaigns n ON n.campaign_id=c.id WHERE n.notification_id=?1",
             [&record.id],
@@ -654,11 +682,15 @@ pub(super) fn enrich(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             },
         )
         .optional()?;
-    if let Some((id, source, name, expires_at, claim_page_title)) = campaign {
+    if let Some((id, source, name, expires_at, claim_page_title, active_gog)) = campaign {
+        if active_gog {
+            record.url = "https://www.gog.com/en#giveaway".to_owned();
+        }
         record.campaign_id = Some(id.clone());
         record.origin_source = source.as_deref().and_then(parse_source);
         record.origin_name = name;
@@ -758,9 +790,11 @@ impl super::Database {
     }
     pub fn pending_redirects(&self, limit: usize) -> Result<Vec<String>, StorageError> {
         let mut statement=self.connection.prepare("SELECT DISTINCT m.url FROM campaign_members m LEFT JOIN redirect_cache r ON r.original_url=m.url
-            WHERE ((m.source='freeSteamKeys' AND m.url LIKE '%freesteamkeys.com/open/%')
-                OR (m.source='gamerPower' AND m.store='steam' AND m.kind='giveaway' AND m.mobile_platforms='none' AND m.url LIKE '%gamerpower.com/open/%'
-                    AND EXISTS(SELECT 1 FROM settings WHERE id=1 AND gamer_power_enabled)))
+            JOIN settings s ON s.id=1
+            WHERE s.steam_notifications_enabled AND (
+                 (m.source='freeSteamKeys' AND s.free_steam_keys_enabled AND m.url LIKE '%freesteamkeys.com/open/%')
+                OR (m.source='gamerPower' AND s.gamer_power_enabled AND m.store='steam' AND m.kind='giveaway'
+                    AND m.mobile_platforms='none' AND m.url LIKE '%gamerpower.com/open/%'))
               AND r.resolved_url IS NULL AND (r.retry_after_utc IS NULL OR r.retry_after_utc<=?1)
             ORDER BY m.rowid DESC LIMIT ?2")?;
         Ok(statement
@@ -775,7 +809,7 @@ impl super::Database {
         original_url: &str,
         resolved_url: &str,
     ) -> Result<(), StorageError> {
-        let steam_db_enabled = self.settings()?.steam_db_enabled;
+        let steam_db_enabled = self.settings()?.allows_source(GiveawaySource::SteamDb);
         let observed_at = now_utc()?;
         let transaction = self
             .connection

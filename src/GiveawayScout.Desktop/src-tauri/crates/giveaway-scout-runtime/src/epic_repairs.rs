@@ -93,6 +93,10 @@ impl Runtime {
             .database
             .lock()
             .ok()
+            .filter(|db| {
+                db.settings()
+                    .is_ok_and(|s| s.epic_games_notifications_enabled)
+            })
             .and_then(|db| db.due_epic_links().ok())
             .unwrap_or_default();
         self.epic_regions.prepare_links(&urls).await;
@@ -106,6 +110,13 @@ impl Runtime {
             .map_err(|_| "database lock is unavailable")?;
         // A reset, country change, source toggle or successful feed poll may
         // have invalidated some of these waits while the requests were in flight.
+        if !db
+            .settings()
+            .map_err(|e| e.to_string())?
+            .epic_games_notifications_enabled
+        {
+            return Ok(false);
+        }
         let due = db.due_epic_links().map_err(|e| e.to_string())?;
         let mut request = false;
         let mut released = Vec::new();

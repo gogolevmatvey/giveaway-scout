@@ -111,6 +111,32 @@ fn full_game_uses_dlc_page_and_is_deliverable_after_disabling_dlc() {
 }
 
 #[test]
+fn steam_resume_cancels_retries_and_waits_for_a_complete_package_check() {
+    let db = Database::open_in_memory().unwrap();
+    configure(&db, false, InitialSyncMode::NotifyCurrent);
+    let confirmed = candidate(GP, Some(true));
+    let unresolved = unknown(&confirmed);
+    assert!(apply(&db, &unresolved).is_empty());
+    assert!(db.next_steam_check().unwrap().is_some());
+    let mut settings = db.settings().unwrap();
+    settings.steam_notifications_enabled = false;
+    db.update_settings(&settings).unwrap();
+    assert!(db.next_steam_check().unwrap().is_none());
+    assert!(apply(&db, &confirmed).is_empty());
+
+    settings.steam_notifications_enabled = true;
+    db.update_settings(&settings).unwrap();
+    assert!(
+        db.apply_steam_offers(GP, "RU", &[], false)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(apply(&db, &confirmed).is_empty());
+    assert!(apply(&db, &confirmed).is_empty());
+    assert!(db.notifications().unwrap().is_empty());
+}
+
+#[test]
 fn retry_preserves_initial_rights_and_existing_card_through_restart() {
     for dlc in [true, false] {
         let dir = tempfile::tempdir().unwrap();

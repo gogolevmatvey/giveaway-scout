@@ -182,8 +182,8 @@ impl Scout {
         content = content.child(
             panel().child(title(self.t("storeCountries"))).child(
                 countries
-                    .child(self.select(Choice::Steam, "Steam".into(), cx))
-                    .child(self.select(Choice::Epic, "Epic Games Store".into(), cx)),
+                    .child(self.select(Choice::Steam, cx))
+                    .child(self.select(Choice::Epic, cx)),
             ),
         );
         let toolbar = row(10.)
@@ -200,20 +200,34 @@ impl Scout {
             );
         let mut list = col(8.).child(header.mb(px(4.))).child(toolbar.mb(px(10.)));
         for (i, src) in order(&self.draft).into_iter().enumerate() {
-            let enabled = if src == Source::EpicGamesStore {
-                self.draft.epic_games_store_enabled
+            let reason = self.source_lock_reason(&self.draft, src);
+            let mut left = col(5.).flex_1();
+            if let Some(reason) = reason.as_ref() {
+                left = left
+                    .child(row(9.).opacity(0.65).child(check(false)).child(caption(
+                        name(src),
+                        12.,
+                        INK,
+                        true,
+                    )))
+                    .child(hint(reason.clone()).ml(px(26.)));
             } else {
-                self.draft.allows_source(src)
-            };
-            let mut left = col(5.).flex_1().child(
-                check_label(("source-enabled", i), name(src).to_string(), enabled).on_click(
-                    cx.listener(move |s, _, _, cx| {
-                        toggle(&mut s.draft, src);
-                        cx.notify();
-                    }),
-                ),
-            );
-            if matches!(src, Source::Fanatical | Source::EpicGamesStore)
+                let enabled = if src == Source::EpicGamesStore {
+                    self.draft.epic_games_store_enabled
+                } else {
+                    self.draft.allows_source(src)
+                };
+                left = left.child(
+                    check_label(("source-enabled", i), name(src).to_string(), enabled)
+                        .debug_selector(move || format!("source-{}", src.storage_name()))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            toggle(&mut s.draft, src);
+                            cx.notify();
+                        })),
+                );
+            }
+            if reason.is_none()
+                && matches!(src, Source::Fanatical | Source::EpicGamesStore)
                 && !self.backend.browser
                 && !self.backend.demo
             {

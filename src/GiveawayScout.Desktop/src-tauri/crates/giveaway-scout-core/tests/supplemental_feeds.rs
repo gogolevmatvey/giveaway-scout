@@ -72,6 +72,43 @@ fn failure(source: GiveawaySource) -> SourceCheckResult {
 }
 
 #[test]
+fn resuming_steam_waits_for_each_gamer_power_feed_without_muting_other_stores() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("test.db");
+    let mut db = Database::open(&path).unwrap();
+    configure(&db, true);
+    apply_source_feeds_in_batch(&mut db, success(GP, &[]), Some(success(GP, &[])), 1).unwrap();
+    let mut settings = db.settings().unwrap();
+    settings.steam_notifications_enabled = false;
+    db.update_settings(&settings).unwrap();
+    settings.steam_notifications_enabled = true;
+    db.update_settings(&settings).unwrap();
+    let result =
+        apply_source_feeds_in_batch(&mut db, success(GP, &[]), Some(failure(GP)), 2).unwrap();
+    assert_eq!(result.failures.len(), 1);
+    drop(db);
+    let mut db = Database::open(&path).unwrap();
+    let mut gog = item("103", true);
+    gog.store = GameStore::Gog;
+    let result = apply_source_feeds_in_batch(
+        &mut db,
+        success(GP, &[item("101", false)]),
+        Some(success(GP, &[item("102", true), gog.clone()])),
+        3,
+    )
+    .unwrap();
+    assert_eq!(result.new_items, [item("101", false), gog]);
+    let result = apply_source_feeds_in_batch(
+        &mut db,
+        success(GP, &[]),
+        Some(success(GP, &[item("102", true), item("104", true)])),
+        4,
+    )
+    .unwrap();
+    assert_eq!(result.new_items, [item("104", true)]);
+}
+
+#[test]
 fn v29_and_v30_upgrades_baseline_new_feeds_only_after_success() {
     for version in [29, 30] {
         let directory = tempfile::tempdir().unwrap();
@@ -234,6 +271,26 @@ fn epic_catalog_and_weekly_feed_share_one_notification_and_survive_independent_f
         assert_eq!(result.failures.len(), 1);
     }
     assert_eq!(db.pending_notifications().unwrap().len(), 3);
+
+    let mut settings = db.settings().unwrap();
+    settings.epic_games_notifications_enabled = false;
+    db.update_settings(&settings).unwrap();
+    settings.epic_games_notifications_enabled = true;
+    db.update_settings(&settings).unwrap();
+    assert!(db.pending_notifications().unwrap().is_empty());
+    let resumed =
+        apply_source_feeds_in_batch(&mut db, failure(EPIC), Some(success(EPIC, &[epic("4")])), 3)
+            .unwrap();
+    assert!(resumed.new_items.is_empty());
+    let next = apply_source_feeds_in_batch(
+        &mut db,
+        success(EPIC, &[epic("5")]),
+        Some(success(EPIC, &[epic("6")])),
+        4,
+    )
+    .unwrap();
+    assert_eq!(next.new_items, [epic("6")]);
+    assert_eq!(db.notifications().unwrap().len(), 4);
 }
 
 #[test]

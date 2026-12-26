@@ -217,10 +217,28 @@ fn clear_and_store_filter_cancel_waits_without_replaying_old_discoveries() {
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn a_partial_first_sync_does_not_make_old_offers_new_on_recovery() {
+    check_partial_sync(false);
+    check_partial_sync(true);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn check_partial_sync(resume: bool) {
     let mut db = Database::open_in_memory().unwrap();
     let mut settings = db.settings().unwrap();
-    settings.initial_sync_mode = Some(InitialSyncMode::Silent);
+    settings.initial_sync_mode = Some(if resume {
+        InitialSyncMode::NotifyCurrent
+    } else {
+        InitialSyncMode::Silent
+    });
     db.update_settings(&settings).unwrap();
+    if resume {
+        check(&mut db, Fanatical, &[]);
+        assert!(db.source_tracking_initialized(Fanatical).unwrap());
+        settings.steam_notifications_enabled = false;
+        db.update_settings(&settings).unwrap();
+        settings.steam_notifications_enabled = true;
+        db.update_settings(&settings).unwrap();
+    }
     let offer = |slug| {
         giveaway_scout_core::sources::fanatical_giveaway(
             slug,
@@ -246,6 +264,7 @@ fn a_partial_first_sync_does_not_make_old_offers_new_on_recovery() {
     )
     .unwrap();
     assert!(result.baseline_deferred);
+    assert!(result.new_items.is_empty());
     assert_eq!(db.counts().unwrap().tracked_giveaways, 1);
     assert!(!db.source_tracking_initialized(Fanatical).unwrap());
     assert!(

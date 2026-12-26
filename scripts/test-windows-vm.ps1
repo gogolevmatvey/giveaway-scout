@@ -11,6 +11,8 @@ param(
     [switch]$DataSizesOnly,
     [switch]$DisplayPreferencesOnly,
     [switch]$LogLevelsOnly,
+    [switch]$StoreControlsOnly,
+    [string]$GogProfile,
     [switch]$UninstallConfirmation
 )
 
@@ -23,6 +25,8 @@ if ($NotificationTitlesOnly -and $Suite -ne 'NativeUi') { throw '-NotificationTi
 if ($DataSizesOnly -and $Suite -ne 'NativeUi') { throw '-DataSizesOnly applies only to NativeUi.' }
 if ($DisplayPreferencesOnly -and $Suite -ne 'NativeUi') { throw '-DisplayPreferencesOnly applies only to NativeUi.' }
 if ($LogLevelsOnly -and $Suite -ne 'NativeUi') { throw '-LogLevelsOnly applies only to NativeUi.' }
+if ($StoreControlsOnly -and $Suite -ne 'GpuiUi') { throw '-StoreControlsOnly applies only to GpuiUi.' }
+if ($GogProfile -and ($Suite -ne 'GpuiUi' -or $StoreControlsOnly)) { throw '-GogProfile requires GpuiUi without -StoreControlsOnly.' }
 if (@($HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly, $DisplayPreferencesOnly, $LogLevelsOnly).Where({ $_.IsPresent }).Count -gt 1) {
     throw 'Select only one NativeUi scenario.'
 }
@@ -125,6 +129,8 @@ try {
     }
 
     $prepare = @{ StageDirectory = $stageDirectory; Suite = $Suite }
+    if ($StoreControlsOnly) { $prepare.StoreControlsOnly = $true }
+    if ($GogProfile) { $prepare.GogProfile = $GogProfile }
     if ($Setup) { $prepare.Setup = $Setup }
     & (Join-Path $PSScriptRoot 'prepare-windows-vm-test.ps1') @prepare
     if ($Suite -eq 'GpuiUi') { $gpuiHash = (Get-FileHash -LiteralPath (Join-Path $stageDirectory 'giveaway-scout.exe')).Hash }
@@ -340,8 +346,9 @@ if ($Suite -eq 'GpuiUi') {
     $directory = Join-Path $runDirectory 'reports\gpui'
     $receipt = Get-Content -LiteralPath (Join-Path $directory 'result.json') -Raw | ConvertFrom-Json
     $expected = $gpuiHash
+    $count = if ($GogProfile) { 4 } elseif ($StoreControlsOnly) { 32 } else { 216 }
     if ($receipt.id -cne $runId -or $receipt.hash -cne $expected -or !$receipt.complete -or
-        @($receipt.shots).Count -ne 216 -or @($receipt.shots.file | Sort-Object -Unique).Count -ne 216) {
+        @($receipt.shots).Count -ne $count -or @($receipt.shots.file | Sort-Object -Unique).Count -ne $count) {
         throw 'GPUI receipt incomplete or mismatched'
     }
     foreach ($shot in $receipt.shots) {

@@ -6,6 +6,8 @@ mod epic_region_checks;
 mod epic_regions;
 mod epic_repairs;
 mod fanatical_page;
+mod gog_checks;
+mod gog_fetch;
 #[cfg(windows)]
 mod isolated_webview;
 #[cfg(target_os = "linux")]
@@ -59,7 +61,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-pub use coordinator::CheckStartResult;
+pub use coordinator::{CheckStartResult, enabled as source_enabled};
 use coordinator::{Coordinator, PreferredCheck, RunToken};
 use epic_region_checks::EpicRegionChecks;
 use epic_regions::EpicRegionLookup;
@@ -167,6 +169,7 @@ pub struct RuntimeDependencies {
     pub fetcher_factory: FetcherFactory,
     pub resolver: Arc<dyn RedirectResolver>,
     pub(crate) epic_region_lookup: Option<Arc<dyn EpicRegionLookup>>,
+    pub(crate) gog_lookup: Option<Arc<dyn gog_fetch::GogLookup>>,
     pub(crate) fanatical_lookup: Option<redirects::PageLookup>,
     fanatical_source: Option<FanaticalSource>,
     pub notification_sink: NotificationSink,
@@ -195,6 +198,7 @@ impl RuntimeDependencies {
             }),
             resolver: redirects::production_resolver(),
             epic_region_lookup: Some(epic_regions::production_epic_region_lookup()),
+            gog_lookup: Some(gog_fetch::production_gog_lookup()),
             fanatical_lookup: None,
             fanatical_source: None,
             notification_sink,
@@ -206,6 +210,7 @@ impl RuntimeDependencies {
     /// Fixture profiles have deterministic transports and never use the public catalog.
     pub fn disable_epic_region_lookup_for_fixtures(&mut self) {
         self.epic_region_lookup = None;
+        self.gog_lookup = None;
     }
 
     pub fn set_fanatical_lookup(&mut self, lookup: redirects::PageLookup) {
@@ -285,6 +290,7 @@ struct CompletedCheck {
     token: RunToken,
     steam: Option<steam_checks::SteamBatch>,
     epic_history: Option<epic_repairs::HistoryEvidence>,
+    gog: Option<gog_checks::Evidence>,
     epic_country: Option<String>,
     result: SourceCheckResult,
     supplement: Option<SourceCheckResult>,
@@ -313,7 +319,9 @@ pub struct Runtime {
     data_operation: Arc<DataOperationGate>,
     redirects: Arc<RedirectPipeline>,
     epic_regions: Arc<EpicRegionChecks>,
+    epic_filter_changed: Notify,
     next_history_lookup: Mutex<Option<Instant>>,
+    next_gog_history: Mutex<Option<Instant>>,
     completions: mpsc::UnboundedSender<CompletedCheck>,
     completion_receiver: Mutex<Option<mpsc::UnboundedReceiver<CompletedCheck>>>,
     schedule_changed: Notify,
@@ -375,7 +383,9 @@ impl Runtime {
             data_operation: Arc::new(DataOperationGate::default()),
             redirects,
             epic_regions,
+            epic_filter_changed: Notify::new(),
             next_history_lookup: Mutex::default(),
+            next_gog_history: Mutex::default(),
             completions,
             completion_receiver: Mutex::new(Some(completion_receiver)),
             schedule_changed: Notify::new(),
@@ -436,14 +446,7 @@ impl Runtime {
             .fetcher
             .lock()
             .map_err(|_| "HTTP client lock is unavailable")? = fetcher;
-        let mut coordinator = self
-            .coordinator
-            .lock()
-            .map_err(|_| "monitor status lock is unavailable")?;
-        if coordinator.reconfigure(&settings, ready, Instant::now()) {
-            self.persist_source_states(coordinator.states());
-        }
-        drop(coordinator);
+        self.update_schedule(&settings, ready)?;
         self.schedule_changed.notify_one();
         self.emit(RuntimeEvent::MonitorChanged);
         Ok(())
@@ -568,10 +571,13 @@ impl Runtime {
         let mut steam_not_before = Instant::now();
         let mut epic_retry = None;
         let mut epic_not_before = Instant::now();
+        let mut gog_retry = None;
+        let mut gog_not_before = Instant::now();
         if mode == RunMode::Once && !self.stop_requested.load(Ordering::Acquire) {
             self.start_source_checks(true)?;
         }
         let mut enrich_tick = tokio::time::interval(Duration::from_secs(60));
+        enrich_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if self.stop_requested.load(Ordering::Acquire) {
                 report.interrupted = true;
@@ -580,7 +586,7 @@ impl Runtime {
             if mode == RunMode::Watch {
                 self.start_source_checks(false)?;
             }
-            let (running, next, active_preferred) = {
+            let (running, next, active_preferred, steam, epic) = {
                 let coordinator = self
                     .coordinator
                     .lock()
@@ -589,8 +595,19 @@ impl Runtime {
                     coordinator.has_running(),
                     coordinator.next_deadline(),
                     coordinator.active_preferred_checks(),
+                    coordinator.steam_notifications,
+                    coordinator.epic_notifications,
                 )
             };
+            // Retries run outside source workers. Drop their network futures
+            // on a store change, just as reconfigure cancels source workers.
+            if !steam {
+                retry = None;
+                steam_retry = None;
+            }
+            if !epic {
+                epic_retry = None;
+            }
             let now = Instant::now();
             let release_due = waiting
                 .values()
@@ -599,6 +616,7 @@ impl Runtime {
                 .database
                 .lock()
                 .ok()
+                .filter(|_| steam)
                 .and_then(|db| db.next_fanatical_retry().ok().flatten())
                 .map(|at| {
                     now + Duration::try_from(at - OffsetDateTime::now_utc())
@@ -612,6 +630,7 @@ impl Runtime {
                 .database
                 .lock()
                 .ok()
+                .filter(|_| steam)
                 .and_then(|db| db.next_steam_check().ok().flatten())
                 .map(|epoch| {
                     now + Duration::from_secs(
@@ -624,9 +643,26 @@ impl Runtime {
             if steam_retry.is_none() && steam_due.is_some_and(|at| at <= now) {
                 steam_retry = Some(Box::pin(self.retry_steam()));
             }
-            let epic_due = self.next_epic_retry(now).map(|at| at.max(epic_not_before));
+            let epic_due = epic
+                .then(|| self.next_epic_retry(now))
+                .flatten()
+                .map(|at| at.max(epic_not_before));
             if epic_retry.is_none() && epic_due.is_some_and(|at| at <= now) {
                 epic_retry = Some(Box::pin(self.retry_epic_links()));
+            }
+            let gog_due = self
+                .dependencies
+                .gog_lookup
+                .as_ref()
+                .and_then(|_| self.database.lock().ok()?.next_gog_retry().ok().flatten())
+                .map(|at| {
+                    now + Duration::try_from(at - OffsetDateTime::now_utc()).unwrap_or_default()
+                })
+                .map(|at| at.max(gog_not_before));
+            if gog_due.is_none() {
+                gog_retry = None;
+            } else if gog_retry.is_none() && gog_due.is_some_and(|at| at <= now) {
+                gog_retry = Some(Box::pin(self.retry_gog()));
             }
             if mode == RunMode::Once
                 && !running
@@ -634,6 +670,7 @@ impl Runtime {
                 && retry.is_none()
                 && steam_retry.is_none()
                 && epic_retry.is_none()
+                && gog_retry.is_none()
             {
                 return Ok(report);
             }
@@ -645,6 +682,7 @@ impl Runtime {
                 .chain(fanatical_due.filter(|_| retry.is_none()))
                 .chain(steam_due.filter(|_| steam_retry.is_none()))
                 .chain(epic_due.filter(|_| epic_retry.is_none()))
+                .chain(gog_due.filter(|_| gog_retry.is_none()))
                 .min()
                 .map_or(Duration::from_secs(60), |due| {
                     due.saturating_duration_since(Instant::now())
@@ -652,6 +690,15 @@ impl Runtime {
             tokio::select! {
                 biased;
                 () = self.stop_changed.notified() => {},
+                () = self.schedule_changed.notified() => {},
+                result = async { gog_retry.as_mut().expect("active GOG retry").await }, if gog_retry.is_some() => {
+                    gog_retry = None;
+                    gog_not_before = Instant::now() + Duration::from_secs(1);
+                    let Some(_guard) = self.data_operation.try_acquire() else { continue };
+                    if let Some((jobs,evidence)) = result {
+                        self.apply_gog_retries(jobs,evidence)?;
+                    }
+                },
                 urls = async { epic_retry.as_mut().expect("active Epic retry").await }, if epic_retry.is_some() => {
                     epic_retry = None;
                     epic_not_before = Instant::now() + Duration::from_secs(2);
@@ -745,9 +792,8 @@ impl Runtime {
                         return Err(error);
                     }
                 },
-                () = self.schedule_changed.notified() => {},
                 () = tokio::time::sleep(delay), if mode == RunMode::Watch || delivery_deadline.is_some() => {},
-                _ = enrich_tick.tick(), if mode == RunMode::Watch => {
+                _ = enrich_tick.tick(), if mode == RunMode::Watch && steam => {
                     let redirects = self.redirects.clone();
                     self.spawn(async move { redirects.enrich_history().await; });
                 },
@@ -898,7 +944,10 @@ impl Runtime {
             }
         );
         let (mut result, mut unresolved_links) = self.redirects.prepare_source_check(result).await;
-        self.prepare_epic_regions(&result).await;
+        let (_, gog) = tokio::join!(
+            self.prepare_epic_regions(&result),
+            self.prepare_gog(source, &result, settings)
+        );
         let mut supplement = if let Some(mut extra) = extra {
             if !dlc_enabled && source != GiveawaySource::EpicGamesStore {
                 extra
@@ -934,6 +983,7 @@ impl Runtime {
         CompletedCheck {
             steam,
             epic_history,
+            gog,
             token,
             epic_country,
             result,
@@ -958,6 +1008,9 @@ impl Runtime {
         if !self.epic_regions.enabled() {
             return;
         }
+        // Even a Steam-only worker may be checking previously pending Epic
+        // notifications. Cancel that part without cancelling the Steam feed.
+        let changed = self.epic_filter_changed.notified();
         let (urls, timeout) = {
             let Ok(database) = self.database.lock() else {
                 return;
@@ -965,7 +1018,7 @@ impl Runtime {
             let Ok(settings) = database.settings() else {
                 return;
             };
-            if settings.epic_games_country.is_none() {
+            if !settings.epic_games_notifications_enabled || settings.epic_games_country.is_none() {
                 return;
             }
             let mut urls: Vec<_> = result
@@ -998,7 +1051,11 @@ impl Runtime {
             }
             (urls, settings.http_timeout_seconds)
         };
-        self.epic_regions.prepare(urls, timeout).await;
+        tokio::select! {
+            biased;
+            () = changed => {},
+            () = self.epic_regions.prepare(urls, timeout) => {},
+        }
     }
 
     fn reconcile_monitor(&self) -> Result<(AppSettings, bool), String> {
@@ -1014,14 +1071,30 @@ impl Runtime {
                     .map_err(|error| error.to_string())?,
             )
         };
+        self.update_schedule(&settings, ready)?;
+        Ok((settings, ready))
+    }
+
+    fn update_schedule(&self, settings: &AppSettings, ready: bool) -> Result<(), String> {
         let mut coordinator = self
             .coordinator
             .lock()
             .map_err(|_| "monitor status lock is unavailable")?;
-        if coordinator.reconfigure(&settings, ready, Instant::now()) {
+        if coordinator.steam_notifications != settings.steam_notifications_enabled {
+            self.redirects.invalidate();
+            *self
+                .steam_cache
+                .lock()
+                .map_err(|_| "Steam cache unavailable")? = Arc::default();
+        }
+        if coordinator.epic_notifications != settings.epic_games_notifications_enabled {
+            self.epic_filter_changed.notify_waiters();
+            self.epic_regions.clear();
+        }
+        if coordinator.reconfigure(settings, ready, Instant::now()) {
             self.persist_source_states(coordinator.states());
         }
-        Ok((settings, ready))
+        Ok(())
     }
 
     fn persist_source_states(&self, states: Vec<SourceStatus>) {
@@ -1059,6 +1132,14 @@ impl Runtime {
                 Ok(settings) if !coordinator::enabled(&settings, completed.token.source) => {
                     return Ok(None);
                 }
+                // Settings can commit before reconfigure cancels mixed workers.
+                // Their old responses must not consume a new store baseline.
+                Ok(settings)
+                    if completed.token.source.exclusive_store().is_none()
+                        && coordinator.stores_changed(&settings) =>
+                {
+                    return Ok(None);
+                }
                 Ok(settings)
                     if completed.token.source == GiveawaySource::EpicGamesStore
                         && settings.epic_games_country != completed.epic_country =>
@@ -1068,11 +1149,20 @@ impl Runtime {
                 Err(error) => Err(error.to_string()),
                 Ok(settings) => {
                     let mut source_result = completed.result;
+                    if settings.gog_notifications_enabled
+                        && let Some(evidence) = completed.gog
+                        && let Err(error) = evidence.save(&database)
+                    {
+                        log::warn!("Failed to save GOG evidence: {error}");
+                    }
                     let mut supplement = completed.supplement.filter(|_| {
                         completed.token.source == GiveawaySource::EpicGamesStore
                             || settings.dlc_notifications_enabled
                     });
-                    let country = settings.epic_games_country.as_deref();
+                    let country = settings
+                        .epic_games_country
+                        .as_deref()
+                        .filter(|_| settings.epic_games_notifications_enabled);
                     for feed in std::iter::once(&mut source_result).chain(supplement.iter_mut()) {
                         feed.items.retain(|item| {
                             item.store != GameStore::EpicGames
@@ -1094,7 +1184,8 @@ impl Runtime {
                         .iter()
                         .chain(supplement.iter().flat_map(|feed| &feed.items))
                         .filter(|item| {
-                            item.store == GameStore::EpicGames
+                            settings.epic_games_notifications_enabled
+                                && item.store == GameStore::EpicGames
                                 && item.kind == GiveawayKind::Giveaway
                                 && item.source != GiveawaySource::EpicGamesStore
                         })
@@ -1104,7 +1195,6 @@ impl Runtime {
                             } else if self.epic_regions.external(&item.url) {
                                 database.finish_external_epic_link(&item.url)?;
                             } else if settings.allows_source(GiveawaySource::EpicGamesStore)
-                                && settings.epic_games_notifications_enabled
                                 && !item.is_dlc
                                 && !item.mobile_platforms.is_mobile()
                                 && matches!(

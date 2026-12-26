@@ -31,7 +31,11 @@ impl Scout {
         let d = &self.draft;
         let (heading, labels, first) = if start {
             (
-                "firstLaunchWindowMode",
+                if cfg!(windows) {
+                    "firstLaunchWindowMode"
+                } else {
+                    "firstLaunchSystemLogin"
+                },
                 ["firstLaunchOpenWindow", "firstLaunchStartInTray"],
                 !d.start_in_tray,
             )
@@ -72,53 +76,49 @@ impl Scout {
         if enabled { group } else { group.opacity(0.65) }
     }
     fn store_row(&self, choice: Choice, cx: &mut Context<Self>) -> Div {
-        let steam = choice == Choice::Steam;
-        let enabled = self.draft.epic_games_store_enabled;
-        let left = if steam {
-            caption("Steam", 12., INK, true).flex_1().into_any_element()
-        } else {
-            check_label("onboard-epic", self.t("firstLaunchEpicEnabled"), enabled)
-                .flex_1()
-                .on_click(cx.listener(|s, _, _, cx| {
-                    if !s.draft.epic_games_store_enabled && s.draft.epic_games_country.is_none() {
-                        s.show_picker(Choice::EnableEpic, None);
-                    } else {
-                        s.draft.epic_games_store_enabled ^= true;
-                    }
-                    cx.notify();
-                }))
-                .into_any_element()
-        };
-        let mut line = row(8.).w_full().min_h(px(32.)).child(left);
-        if steam || enabled {
-            let button = row(8.)
-                .id(("onboard-country", choice as usize))
-                .keyboard()
-                .w_full()
-                .min_h(px(32.))
-                .px(px(10.))
-                .py(px(7.))
-                .border_1()
-                .border_color(rgb(0x46547e))
-                .bg(rgb(0x252e50))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .hover(|e| e.bg(rgb(0x303b62)).border_color(rgb(0x6172a7)))
-                .child(
-                    caption(choice.label(self), 12., ACCENT, true)
-                        .flex_1()
-                        .min_w_0(),
-                )
-                .child(icon("chevron-right", 15., ACCENT))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.show_picker(choice, None);
-                    cx.notify();
-                }));
-            line = line.child(div().flex_1().min_w_0().child(button));
-        } else {
-            line = line.child(caption(self.t("firstLaunchEpicOff"), 12., 0xb6bfd1, false).flex_1());
-        }
-        line
+        let enabled = choice.enabled(&self.draft);
+        let invalid = self.prefs.setup_attempted && choice.country_error(self).is_some();
+        let left = self
+            .store_checkbox(choice.store().expect("store country"), cx)
+            .flex_1();
+        let button = row(8.)
+            .id(("onboard-country", choice as usize))
+            .debug_selector(move || {
+                if choice == Choice::Steam {
+                    "steam-country".into()
+                } else {
+                    "epic-country".into()
+                }
+            })
+            .w_full()
+            .min_h(px(32.))
+            .px(px(10.))
+            .py(px(7.))
+            .border_1()
+            .border_color(rgb(if invalid { 0xd96a73 } else { 0x46547e }))
+            .bg(rgb(0x252e50))
+            .rounded(px(8.))
+            .child(
+                caption(choice.label(self), 12., ACCENT, true)
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .child(icon("chevron-right", 15., ACCENT))
+            .when(!enabled, |b| b.opacity(0.55))
+            .when(enabled, |b| {
+                b.keyboard()
+                    .cursor_pointer()
+                    .hover(|e| e.bg(rgb(0x303b62)).border_color(rgb(0x6172a7)))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.show_picker(choice, None);
+                        cx.notify();
+                    }))
+            });
+        row(8.)
+            .w_full()
+            .min_h(px(32.))
+            .child(left)
+            .child(div().flex_1().min_w_0().child(button))
     }
     fn setup_choices(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let columns = width > 400.;
@@ -158,7 +158,17 @@ impl Scout {
         let stores = box_panel()
             .child(title(self.t("storeCountries")))
             .child(self.store_row(Choice::Steam, cx))
-            .child(self.store_row(Choice::Epic, cx));
+            .child(self.store_row(Choice::Epic, cx))
+            .when_some(
+                self.country_problem()
+                    .filter(|_| self.prefs.setup_attempted),
+                |panel, key| {
+                    panel.child(
+                        caption(self.t(key), 12., ERROR, false)
+                            .debug_selector(|| "country-error".into()),
+                    )
+                },
+            );
         let mut initial = col(8.)
             .w_full()
             .flex_shrink_0()
@@ -185,6 +195,12 @@ impl Scout {
                 .px(px(12.))
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if s.backend.saving {
+                        return;
+                    }
+                    s.prefs.setup_attempted = true;
+                    if s.country_problem().is_some() {
+                        s.prefs.scroll.scroll_to_item(0);
+                        cx.notify();
                         return;
                     }
                     s.draft.initial_sync_mode = Some(mode);
@@ -216,7 +232,9 @@ impl Scout {
             .when(self.backend.full_setup, |el| el.child(startup))
             .child(stores)
             .child(initial);
-        if let Some(e) = &self.backend.error {
+        if !self.error.is_empty() {
+            body = body.child(caption(self.error.clone(), 12., ERROR, false));
+        } else if let Some(e) = &self.backend.error {
             body = body.child(caption(e.clone(), 12., ERROR, false));
         }
         body

@@ -82,7 +82,8 @@ impl Entry {
 pub(crate) struct Coordinator {
     entries: Vec<Entry>,
     steam_country: Option<String>,
-    steam_notifications: bool,
+    pub(crate) steam_notifications: bool,
+    pub(crate) epic_notifications: bool,
     dlc_notifications: bool,
     epic_country: Option<String>,
     preferred_checks: [Option<PreferredCheck>; 2],
@@ -92,7 +93,8 @@ pub(crate) struct Coordinator {
     next_id: u64,
 }
 
-pub(crate) fn enabled(settings: &AppSettings, source: GiveawaySource) -> bool {
+/// Effective monitoring state, including store filters and platform requirements.
+pub fn enabled(settings: &AppSettings, source: GiveawaySource) -> bool {
     // A neutral locale on Ubuntu supplies no territory. Do not query SteamDB
     // for the VPN exit or clear the preference while waiting for a choice.
     if cfg!(target_os = "linux")
@@ -185,6 +187,7 @@ impl Coordinator {
             epic_country: settings.epic_games_country.clone(),
             steam_country: settings.steam_country.clone(),
             steam_notifications: settings.steam_notifications_enabled,
+            epic_notifications: settings.epic_games_notifications_enabled,
             dlc_notifications: settings.dlc_notifications_enabled,
             preferred_checks: [None, None],
             http_timeout: Duration::from_secs(u64::from(settings.http_timeout_seconds)),
@@ -202,6 +205,11 @@ impl Coordinator {
         Duration::from_secs(u64::from(settings.check_interval_for(source).max(5)) * 60)
     }
 
+    pub(crate) fn stores_changed(&self, settings: &AppSettings) -> bool {
+        self.steam_notifications != settings.steam_notifications_enabled
+            || self.epic_notifications != settings.epic_games_notifications_enabled
+    }
+
     pub(crate) fn reconfigure(
         &mut self,
         settings: &AppSettings,
@@ -210,8 +218,8 @@ impl Coordinator {
     ) -> bool {
         let became_ready = ready && !self.ready;
         let epic_region_changed = self.epic_country != settings.epic_games_country;
+        let stores_changed = self.stores_changed(settings);
         let steam_changed = self.steam_country != settings.steam_country
-            || self.steam_notifications != settings.steam_notifications_enabled
             || self.dlc_notifications != settings.dlc_notifications_enabled;
         let mut changed = false;
         for entry in &mut self.entries {
@@ -219,17 +227,20 @@ impl Coordinator {
             let interval_changed = interval != entry.interval;
             entry.interval = interval;
             let source_enabled = enabled(settings, entry.status.source);
-            let region_changed = entry.status.source == GiveawaySource::EpicGamesStore
+            // Mixed feeds remain enabled. Discard in-flight lookups made under
+            // the old store filters and fetch a fresh feed for the new selection.
+            let check_changed = entry.status.source == GiveawaySource::EpicGamesStore
                 && epic_region_changed
-                || super::steam_checks::relevant(entry.status.source) && steam_changed;
+                || super::steam_checks::relevant(entry.status.source) && steam_changed
+                || entry.status.source.exclusive_store().is_none() && stores_changed;
             if !source_enabled && entry.enabled {
                 Self::cancel(entry);
                 entry.status.phase = SourcePhase::Disabled;
                 entry.due = None;
                 entry.status.next_check_at_utc = None;
                 changed = true;
-            } else if source_enabled && (!entry.enabled || region_changed) {
-                if region_changed {
+            } else if source_enabled && (!entry.enabled || check_changed) {
+                if check_changed {
                     Self::cancel(entry);
                     entry.status = SourceStatus::new(entry.status.source);
                 }
@@ -259,6 +270,7 @@ impl Coordinator {
         self.epic_country.clone_from(&settings.epic_games_country);
         self.steam_country.clone_from(&settings.steam_country);
         self.steam_notifications = settings.steam_notifications_enabled;
+        self.epic_notifications = settings.epic_games_notifications_enabled;
         self.dlc_notifications = settings.dlc_notifications_enabled;
         self.http_timeout = Duration::from_secs(u64::from(settings.http_timeout_seconds));
         self.ready = ready;
@@ -654,6 +666,71 @@ mod tests {
         coordinator.reconfigure(&settings, true, now);
         let (next, _) = coordinator.start(false, now);
         assert!(next.started_sources.contains(&GiveawaySource::SteamDb));
+    }
+
+    #[test]
+    fn store_toggles_cancel_obsolete_checks_and_only_restore_selected_sources() {
+        use GiveawaySource::*;
+        let now = Instant::now();
+        let mut settings = AppSettings {
+            steam_country: Some("RU".into()),
+            epic_games_country: Some("RU".into()),
+            epic_games_store_enabled: true,
+            steam_db_enabled: true,
+            gamer_power_enabled: true,
+            fanatical_enabled: true,
+            zeros_enabled: false,
+            ..settings()
+        };
+        let mut coordinator = Coordinator::new(&settings, vec![], true, now);
+        let (_, initial) = coordinator.start(false, now);
+        settings.steam_notifications_enabled = false;
+        assert!(coordinator.reconfigure(&settings, true, now));
+        for request in &initial {
+            assert_eq!(
+                coordinator.accepts(request.token),
+                request.token.source == EpicGamesStore
+            );
+        }
+        let mixed = [GiveeClub, GamesForFarm, GamerPower];
+        let (report, _) = coordinator.start(false, now);
+        assert_eq!(report.started_sources, mixed);
+        settings.epic_games_notifications_enabled = false;
+        assert!(coordinator.reconfigure(&settings, true, now));
+        assert!(
+            coordinator
+                .active_preferred_checks()
+                .into_iter()
+                .all(|c| c.is_none())
+        );
+        for source in [SteamDb, FreeSteamKeys, Fanatical, Zeros, EpicGamesStore] {
+            coordinator.request_retry_confirmation(source, now);
+        }
+        assert_eq!(coordinator.start(true, now).0.started_sources, mixed);
+        for status in coordinator.states() {
+            if !mixed.contains(&status.source) {
+                assert_eq!(status.phase, SourcePhase::Disabled);
+                assert!(status.next_check_at_utc.is_none());
+            }
+        }
+        settings.steam_notifications_enabled = true;
+        assert!(coordinator.reconfigure(&settings, true, now));
+        let (report, _) = coordinator.start(false, now);
+        assert!(report.started_sources.contains(&SteamDb));
+        assert!(report.started_sources.contains(&FreeSteamKeys));
+        assert_eq!(
+            report.started_sources.contains(&Fanatical),
+            settings.allows_source(Fanatical)
+        );
+        assert!(!report.started_sources.contains(&Zeros));
+        assert!(!report.started_sources.contains(&EpicGamesStore));
+        assert!(initial.into_iter().all(|request| !coordinator.finish(
+            request.token,
+            None,
+            1,
+            0,
+            now
+        )));
     }
 
     #[test]

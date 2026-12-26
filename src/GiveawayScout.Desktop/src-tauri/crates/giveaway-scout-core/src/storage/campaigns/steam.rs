@@ -161,7 +161,7 @@ pub(in crate::storage) fn reconcile_listing(
          LEFT JOIN redirect_cache r ON r.original_url=m.url
          JOIN settings s ON s.id=1
          WHERE m.tracking_key=?1 AND m.source IN ('freeSteamKeys','gamerPower')
-           AND s.steam_db_enabled
+           AND s.steam_db_enabled AND s.steam_notifications_enabled
            AND ((m.source='freeSteamKeys' AND s.free_steam_keys_enabled)
                 OR (m.source='gamerPower' AND s.gamer_power_enabled))
            AND m.kind='giveaway' AND m.store='steam' AND m.mobile_platforms='none' AND NOT m.is_dlc AND c.origin_source IS NOT 'steamDb'",

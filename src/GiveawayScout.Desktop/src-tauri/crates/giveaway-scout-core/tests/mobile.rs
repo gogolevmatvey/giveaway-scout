@@ -58,22 +58,25 @@ fn disabled_by_default_tracks_without_alerts_then_only_new_offers_notify() {
     assert!(discover(&mut db, &new).is_empty());
     // A feed refresh with the store alone must not erase the known devices.
     assert!(discover(&mut db, &offer(3, "Epic Games Store")).is_empty());
+    let mut saved = db.pending_notifications().unwrap().remove(0);
+    assert_eq!(saved.title, "The Dark Meadow");
+    assert_eq!(saved.store, GameStore::EpicGames);
+    assert_eq!(saved.mobile_platforms, MobilePlatforms::Both);
     enable(&db, true, false);
     assert!(discover(&mut db, &offer(3, "Android, iOS")).is_empty());
     assert!(db.pending_notifications().unwrap().is_empty());
     enable(&db, true, true);
-    let pending = db.pending_notifications().unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].title, "The Dark Meadow");
-    assert_eq!(pending[0].store, GameStore::EpicGames);
-    assert_eq!(pending[0].mobile_platforms, MobilePlatforms::Both);
-    assert_eq!(db.notification_history_page(None).unwrap().items, pending);
+    assert!(db.pending_notifications().unwrap().is_empty());
+    assert!(db.notification_for_delivery(&saved.id).unwrap().is_none());
+    saved.delivery_state = "suppressed".into();
+    assert_eq!(db.notification_history_page(None).unwrap().items, [saved]);
+    assert!(discover(&mut db, &offer(4, "Epic Games Store, Android")).is_empty());
     assert_eq!(
-        db.notification_for_delivery(&pending[0].id)
-            .unwrap()
-            .as_ref(),
-        pending.first()
+        discover(&mut db, &offer(5, "Epic Games Store, Android")).len(),
+        1
     );
+    assert_eq!(db.pending_notifications().unwrap().len(), 1);
+    assert_eq!(db.notifications().unwrap().len(), 2);
 }
 
 #[test]

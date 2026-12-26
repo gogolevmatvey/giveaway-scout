@@ -97,6 +97,7 @@ pub(in crate::storage) fn settings_changed(
     }
     let changed = old.steam_country != new.steam_country
         || old.steam_notifications_enabled != new.steam_notifications_enabled;
+    let resuming = !old.steam_notifications_enabled && new.steam_notifications_enabled;
     for source in SOURCES {
         if changed || (old.allows_source(source) && !new.allows_source(source)) {
             tx.execute(
@@ -118,9 +119,9 @@ pub(in crate::storage) fn settings_changed(
                     .query_map(
                         params![
                             source.storage_name(),
-                            new.steam_db_enabled,
-                            new.free_steam_keys_enabled,
-                            new.gamer_power_enabled
+                            new.allows_source(GiveawaySource::SteamDb),
+                            new.allows_source(GiveawaySource::FreeSteamKeys),
+                            new.allows_source(GiveawaySource::GamerPower)
                         ],
                         |row| row.get::<_, String>(0),
                     )?
@@ -129,7 +130,7 @@ pub(in crate::storage) fn settings_changed(
                     suppress(tx, &id)?;
                 }
             }
-            if initialized {
+            if initialized || resuming {
                 set_metadata(tx, &baseline_key(source), "silent")?;
             }
         }
@@ -143,7 +144,7 @@ pub(in crate::storage) fn settings_changed(
              JOIN steam_package_offers p ON n.campaign_id=p.campaign_id)",
             [],
         )?;
-        if initialized {
+        if initialized || resuming {
             set_metadata(
                 tx,
                 &supplement_baseline_key(GiveawaySource::SteamDb),

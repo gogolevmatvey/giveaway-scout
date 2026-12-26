@@ -396,6 +396,37 @@ fn log_levels_are_independent_and_verbose_logging_only_changes_debug() {
 }
 
 #[test]
+fn check_refuses_when_only_store_blocked_sources_are_selected() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    for (name, value) in [
+        ("languageCode", "en"),
+        ("giveeClubEnabled", "false"),
+        ("gamesForFarmEnabled", "false"),
+        ("gamerPowerEnabled", "false"),
+        ("steamNotificationsEnabled", "false"),
+        ("epicGamesNotificationsEnabled", "false"),
+    ] {
+        document(&cli(profile, &["config", "set", name, value]));
+    }
+    let result = cli(profile, &["check"]);
+    assert_eq!(result.status.code(), Some(2));
+    let errors = String::from_utf8(result.stderr).unwrap();
+    assert!(errors.contains("No sources are enabled"), "{errors}");
+    for hint in [
+        "steamCountry",
+        "epicGamesCountry",
+        "WebView2",
+        "giveaway-scout-wpe",
+    ] {
+        assert!(!errors.contains(hint), "{errors}");
+    }
+    let saved = document(&cli(profile, &["config", "show"]));
+    assert_eq!(saved["steamDbEnabled"], true);
+    assert_eq!(saved["steamNotificationsEnabled"], false);
+}
+
+#[test]
 fn fanatical_uses_platform_defaults_and_keeps_user_choice_after_invalid_input() {
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path();

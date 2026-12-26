@@ -91,13 +91,17 @@ struct EpicCatalogLookup {
     client: Option<Client>,
 }
 
-pub(crate) fn production_epic_region_lookup() -> Arc<dyn EpicRegionLookup> {
-    let client = Client::builder()
+pub(super) fn lookup_client() -> reqwest::Result<Client> {
+    Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(REQUEST_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .user_agent(concat!("GiveawayScout/", env!("CARGO_PKG_VERSION")))
-        .build();
+        .build()
+}
+
+pub(crate) fn production_epic_region_lookup() -> Arc<dyn EpicRegionLookup> {
+    let client = lookup_client();
     if let Err(error) = &client {
         log::warn!("Epic region lookup client unavailable: {error}");
     }
@@ -112,17 +116,13 @@ impl EpicRegionLookup for EpicCatalogLookup {
             if let Some(product) = canonical_epic_product_url(original) {
                 return Some(product);
             }
-            let client = self.client.as_ref()?;
-            if let Some(wrapper) = gamer_power_wrapper(original) {
-                let response = client.get(wrapper.clone()).send().await.ok()?;
-                let target = redirect_url(&wrapper, response.status(), response.headers())?;
-                return Some(target.into());
-            }
-
-            let event = GiveeEvent::parse(original)?;
-            tokio::time::timeout(REQUEST_TIMEOUT, event.destination(client))
-                .await
-                .ok()?
+            source_destination(
+                self.client.as_ref()?,
+                original,
+                |href| Some(href.to_owned()),
+                givee_destination,
+            )
+            .await
         })
     }
 
@@ -135,7 +135,27 @@ impl EpicRegionLookup for EpicCatalogLookup {
     }
 }
 
-async fn read_bounded(mut response: Response, limit: usize) -> Option<Vec<u8>> {
+/// Inspect only the first GamerPower redirect or the links inside the same
+/// Givee event. Never follow a destination supplied by either source.
+pub(super) async fn source_destination(
+    client: &Client,
+    original: &str,
+    classify: fn(&str) -> Option<String>,
+    parse_event: fn(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some(wrapper) = gamer_power_wrapper(original) {
+        let response = client.get(wrapper.clone()).send().await.ok()?;
+        let target = redirect_url(&wrapper, response.status(), response.headers())?;
+        return classify(target.as_str());
+    }
+
+    let event = GiveeEvent::parse(original)?;
+    tokio::time::timeout(REQUEST_TIMEOUT, event.destination(client, parse_event))
+        .await
+        .ok()?
+}
+
+pub(super) async fn read_bounded(mut response: Response, limit: usize) -> Option<Vec<u8>> {
     if response.status() != StatusCode::OK
         || response
             .content_length()
@@ -335,16 +355,27 @@ impl GiveeEvent {
         Some(())
     }
 
-    async fn destination(mut self, client: &Client) -> Option<String> {
+    async fn destination(
+        mut self,
+        client: &Client,
+        parse_event: fn(&str) -> Option<String>,
+    ) -> Option<String> {
         loop {
             let response = client.get(self.url.clone()).send().await.ok()?;
             if response.status() == StatusCode::OK {
                 let body = read_bounded(response, MAX_EVENT_BYTES).await?;
-                return givee_destination(std::str::from_utf8(&body).ok()?);
+                return parse_event(std::str::from_utf8(&body).ok()?);
             }
             self.redirect(response.status(), response.headers())?;
         }
     }
+}
+
+fn epic_link(href: &str) -> Option<String> {
+    Some(match ResolvedLink::from_url(href)? {
+        ResolvedLink::Product(url) => url,
+        ResolvedLink::External => href.to_owned(),
+    })
 }
 
 fn givee_destination(html: &str) -> Option<String> {
@@ -354,10 +385,7 @@ fn givee_destination(html: &str) -> Option<String> {
     let mut destination = None;
     for anchor in document.select(&selector) {
         let href = anchor.value().attr("href")?;
-        let link = match ResolvedLink::from_url(href)? {
-            ResolvedLink::Product(url) => url,
-            ResolvedLink::External => href.to_owned(),
-        };
+        let link = epic_link(href)?;
         if destination.as_ref().is_some_and(|first| first != &link) {
             return None;
         }

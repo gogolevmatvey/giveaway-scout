@@ -333,7 +333,8 @@ pub(crate) fn epic_store_product_slug(value: &str) -> Option<String> {
     valid_store_slug(slug).then(|| slug.to_ascii_lowercase())
 }
 
-pub(crate) fn gog_store_product_slug(value: &str) -> Option<String> {
+/// A GOG product page identifies the game but not which promotion offered it.
+pub fn gog_store_product_slug(value: &str) -> Option<String> {
     let url = Url::parse(value.trim()).ok()?;
     if !is_web_campaign_address(&url)
         || url.scheme() != "https"

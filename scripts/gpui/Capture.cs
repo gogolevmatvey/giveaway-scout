@@ -210,6 +210,21 @@ public static class ScoutCapture {
         }
     }
     public static string Save(IntPtr h,int w,int height,string path) {
+        return CaptureClient(h,w,height,path,null);
+    }
+    // Read-only checks can capture the app directly without input or focus.
+    // Never fall back to the desktop when the test window is in the background.
+    public static string SaveOwnedClient(Process app,IntPtr h,int w,int height,string path) {
+        if(app==null)throw new ArgumentNullException("app");
+        return CaptureClient(h,w,height,path,app);
+    }
+    static void CheckOwner(Process app,IntPtr h) {
+        uint pid;
+        if(app.HasExited||!IsWindowVisible(h)||GetWindowThreadProcessId(h,out pid)==0||pid!=app.Id)
+            throw new Exception("Test window owner changed");
+    }
+    static string CaptureClient(IntPtr h,int w,int height,string path,Process app) {
+        if(app!=null)CheckOwner(app,h);
         var area=Area(h);
         if(area.Width!=w||area.Height!=height)throw new Exception("Size changed: "+area);
         using(Bitmap b=new Bitmap(w,height,PixelFormat.Format24bppRgb)){
@@ -218,6 +233,10 @@ public static class ScoutCapture {
                 IntPtr dc=g.GetHdc(); try{ok=PrintWindow(h,dc,3);} finally{g.ReleaseHdc(dc);}
             }
             string method="PrintWindow";
+            if(app!=null){
+                CheckOwner(app,h);
+                if(Area(h).Size!=area.Size||!ok||!Valid(b))throw new Exception("Invalid test window frame");
+            }
             if(!ok||!Valid(b)){
                 method="CopyFromScreen";
                 Tile(h,b);

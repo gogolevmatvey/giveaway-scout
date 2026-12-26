@@ -22,17 +22,67 @@ function Send-Esc {
     Start-Sleep -Milliseconds 320
 }
 function Save-Scene([string]$key) {
-    [ScoutCapture]::Check($window,$width,$height)
     $file="$lang-$dimName-$key.png"
     $path="$reports\$file"
     if(Test-Path -LiteralPath $path){throw "Duplicate $file"}
-    $method=[ScoutCapture]::Save($window,$width,$height,$path)
+    if($mode -eq 'gog'){
+        $method=[ScoutCapture]::SaveOwnedClient($app,$window,$width,$height,$path)
+    }else{
+        [ScoutCapture]::Check($window,$width,$height)
+        $method=[ScoutCapture]::Save($window,$width,$height,$path)
+    }
     $meta.shots+=@([ordered]@{tag=$tag;file=$file;method=$method;sha256=(Get-FileHash -LiteralPath $path).Hash})
 }
 function Save-Sizes([string]$key) {
     foreach($dim in $stage.sizes){Select-Dim $dim;Save-Scene $key}
 }
 function Invoke-Scenes {
+    if($mode -eq 'stores'){
+        Save-Sizes 'onboarding'
+        foreach($dim in $stage.sizes){
+            Select-Dim $dim
+            $y=[int]($height/2)
+            Send-Point ($center-216) ($y+10)
+            Save-Scene 'steam-off'
+            Send-Point ($center-216) ($y+52)
+            Save-Scene 'both-off'
+            Send-Point ($center-216) ($y+10)
+            Save-Scene 'epic-off'
+            Send-Point ($center-216) ($y+52)
+            # Check each box independently, including the box that must stay unchanged.
+            $prefix="$reports\$lang-$dimName"
+            foreach($state in 'steam-off','both-off','epic-off'){
+                $steam=[ScoutCapture]::Changes("$prefix-onboarding.png","$prefix-$state.png",($center-228),($y-2),24,24)
+                $epic=[ScoutCapture]::Changes("$prefix-onboarding.png","$prefix-$state.png",($center-228),($y+40),24,24)
+                if((($steam -gt 100) -ne ($state -ne 'epic-off')) -or
+                   (($epic -gt 100) -ne ($state -ne 'steam-off'))){
+                    throw "Unexpected store selection in $lang-$dimName-$state"
+                }
+            }
+        }
+        Select-Dim '1100x740'
+        Send-Point 334 380
+        Send-Point 525 535
+        Save-Sizes 'home'
+        Select-Dim '1100x740'
+        Send-Point 1006 60
+        Save-Sizes 'sources'
+        Select-Dim '1100x740'
+        Send-Point $side 152
+        Save-Sizes 'notifications'
+        Select-Dim '1100x740'
+        Send-Point $checkX 172
+        Send-Point $side 110
+        Save-Sizes 'restored'
+        foreach($dim in $stage.sizes){
+            $prefix="$reports\$lang-$dim"
+            $x=if($dim -eq '1100x740'){358}else{204}
+            if([ScoutCapture]::Changes("$prefix-sources.png","$prefix-restored.png",($x-12),129,24,24) -le 100){
+                throw "Notifications did not restore Steam in Sources ($lang-$dim)"
+            }
+        }
+        return
+    }
     if($mode -eq 'check'){
         # A cold VM may show the window before the monitor connects. Keep the
         # local proxy bound and wait for the real request before taking frames.

@@ -1,7 +1,8 @@
 //! Draft-only edits in the modal. The live profile changes only on Save.
 use super::*;
 use giveaway_scout_core::{
-    AppSettings, AutostartTarget, DateFormat, GiveawaySource, InitialSyncMode, TimeFormat,
+    AppSettings, AutostartTarget, DateFormat, GameStore, GiveawaySource, InitialSyncMode,
+    TimeFormat,
 };
 use gpui::{prelude::*, *};
 
@@ -33,6 +34,7 @@ pub(super) struct SettingsUi {
     scroll: ScrollHandle,
     menu: Option<Menu>,
     onboarding_picker: Option<Choice>,
+    setup_attempted: bool,
     query: String,
     refresh_picker: bool,
     picker_navigated: bool,
@@ -283,6 +285,46 @@ impl NumberSetting {
     }
 }
 impl Scout {
+    fn store_checkbox(&self, store: GameStore, cx: &mut Context<Self>) -> Stateful<Div> {
+        let key = match store {
+            GameStore::Steam => "steamNotifications",
+            GameStore::EpicGames => "epicGamesNotifications",
+            GameStore::Gog => "gogNotifications",
+            GameStore::Unknown => unreachable!("Unidentified stores are not configurable"),
+        };
+        check_label(key, self.t(key), self.draft.allows_store(store))
+            .debug_selector(move || key.into())
+            .on_click(cx.listener(move |s, _, _, cx| {
+                let d = &mut s.draft;
+                let flag = match store {
+                    GameStore::Steam => &mut d.steam_notifications_enabled,
+                    GameStore::EpicGames => &mut d.epic_games_notifications_enabled,
+                    GameStore::Gog => &mut d.gog_notifications_enabled,
+                    GameStore::Unknown => return,
+                };
+                *flag = !*flag;
+                cx.notify();
+            }))
+    }
+
+    pub(super) fn source_lock_reason(
+        &self,
+        settings: &AppSettings,
+        src: GiveawaySource,
+    ) -> Option<String> {
+        match settings.source_blocked_by_store(src)? {
+            GameStore::Steam => Some(self.t("steamNotificationsOff")),
+            GameStore::EpicGames => Some(self.t("epicNotificationsOff")),
+            _ => None,
+        }
+    }
+
+    fn country_problem(&self) -> Option<&'static str> {
+        [Choice::Steam, Choice::Epic]
+            .into_iter()
+            .find_map(|c| c.country_error(self))
+    }
+
     fn login_available(&self) -> bool {
         self.backend.demo
             || self.backend.installed
@@ -378,10 +420,7 @@ impl Scout {
                 return Some((error, tab));
             }
         }
-        if d.epic_games_store_enabled && d.epic_games_country.is_none() {
-            return Some(("epicGamesCountryRequired", 0));
-        }
-        None
+        self.country_problem().map(|message| (message, 0))
     }
     fn settings_dirty(&self) -> bool {
         self.backend.settings != self.draft || !self.prefs.invalid.is_empty()

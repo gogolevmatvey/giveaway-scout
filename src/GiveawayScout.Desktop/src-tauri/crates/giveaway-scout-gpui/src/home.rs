@@ -94,14 +94,17 @@ impl Scout {
         cx.notify();
     }
     fn switch(&mut self, s: GiveawaySource, cx: &mut Context<Self>) {
-        if self.backend.saving {
+        if self.backend.saving || self.backend.settings.source_blocked_by_store(s).is_some() {
             return;
         }
         let mut value = self.backend.settings.clone();
         let on = !value.allows_source(s);
-        if s == GiveawaySource::EpicGamesStore && on && value.epic_games_country.is_none() {
+        if on
+            && ((s == GiveawaySource::EpicGamesStore && value.epic_games_country.is_none())
+                || (s == GiveawaySource::SteamDb && value.steam_country.is_none()))
+        {
             self.open_settings(cx);
-            self.draft.epic_games_store_enabled = true;
+            set_source(&mut self.draft, s, true);
             return;
         }
         set_source(&mut value, s, on);
@@ -259,6 +262,8 @@ impl Scout {
         for (ix, s) in self.backend.statuses.iter().enumerate() {
             let src = s.source;
             let on = self.backend.settings.allows_source(src);
+            let reason = self.source_lock_reason(&self.backend.settings, src);
+            let blocked = reason.is_some();
             let (key, color) = match s.phase {
                 SourcePhase::Ok => ("ok", 0x7fd6ac),
                 SourcePhase::Checking => ("checking", 0xabbcff),
@@ -274,6 +279,7 @@ impl Scout {
                 .size(px(23.))
                 .flex_shrink_0()
                 .rounded(px(7.))
+                .when(blocked, |el| el.opacity(0.5))
                 .justify_center()
                 .border_1()
                 .bg(rgb(if on { 0x536fd4 } else { 0x191f2c }))
@@ -297,7 +303,7 @@ impl Scout {
                         )),
                 )
                 .child(text(
-                    self.t(&format!("{}Description", src.storage_name())),
+                    reason.unwrap_or_else(|| self.t(&format!("{}Description", src.storage_name()))),
                     12.,
                     18.,
                     SUB,
@@ -306,18 +312,21 @@ impl Scout {
             item = item.child(
                 row()
                     .id(("source", ix))
+                    .debug_selector(move || format!("home-source-{}", src.storage_name()))
                     .min_h(px(62.))
                     .px(px(if narrow { 6. } else { 8. }))
                     .py(px(10.))
                     .gap(px(if narrow { 8. } else { 10. }))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x252d40)))
-                    .active(|s| s.bg(rgb(0x2b354b)))
                     .child(check)
                     .child(label)
-                    .on_click(cx.listener(move |v, _, _, cx| v.switch(src, cx))),
+                    .when(!blocked, |item| {
+                        item.cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x252d40)))
+                            .active(|s| s.bg(rgb(0x2b354b)))
+                            .on_click(cx.listener(move |v, _, _, cx| v.switch(src, cx)))
+                    }),
             );
-            if s.last_error.is_some() || s.unresolved_links > 0 {
+            if !blocked && (s.last_error.is_some() || s.unresolved_links > 0) {
                 let expanded = self.expanded == Some(src);
                 let mut detail = column()
                     .pl(px(41.))

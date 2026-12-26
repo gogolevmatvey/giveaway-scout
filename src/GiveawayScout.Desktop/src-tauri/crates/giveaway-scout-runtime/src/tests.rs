@@ -8,6 +8,7 @@ use crate::epic_regions::{EpicRegionLookup, Restrictions};
 
 mod epic_repairs;
 mod games_for_farm;
+mod gog;
 
 #[tokio::test]
 #[ignore = "Live Steam PICS and regional store check during the December 2026 promotions"]
@@ -269,6 +270,7 @@ fn dependencies(
         observer,
         fail_on_delivery_error: false,
         epic_region_lookup: None,
+        gog_lookup: None,
         fanatical_lookup: Some(|_| Box::pin(async { None })),
         fanatical_source: Some(|| Box::pin(async { Ok(Vec::new()) })),
     }
@@ -304,11 +306,12 @@ async fn supplemental_feeds_follow_enabled_sources_region_and_dlc_switch() {
     }
     let db = database(Some(InitialSyncMode::Silent));
     let probe = Arc::new(Probe::default());
-    for (enabled, steam, country) in [
-        (false, false, "RU"),
-        (true, false, "RU"),
-        (true, true, "RO"),
-        (false, true, "RO"),
+    for (enabled, steam, epic, country) in [
+        (false, false, true, "RU"),
+        (true, false, true, "RU"),
+        (true, true, true, "RO"),
+        (false, true, true, "RO"),
+        (false, false, false, "RU"),
     ] {
         {
             let db = db.lock().unwrap();
@@ -318,6 +321,7 @@ async fn supplemental_feeds_follow_enabled_sources_region_and_dlc_switch() {
             settings.dlc_notifications_enabled = enabled;
             settings.steam_country = Some("RU".into());
             settings.steam_notifications_enabled = steam;
+            settings.epic_games_notifications_enabled = epic;
             settings.epic_games_country = Some(country.into());
             settings.epic_games_store_enabled = country == "RU";
             db.update_settings(&settings).unwrap();
@@ -331,6 +335,148 @@ async fn supplemental_feeds_follow_enabled_sources_region_and_dlc_switch() {
     }
     assert_eq!(*probe.regions.lock().unwrap(), ["RU", "RU"]);
     assert_eq!(*probe.dlc.lock().unwrap(), [GiveawaySource::GamerPower; 3]);
+}
+
+#[tokio::test]
+async fn stale_mixed_response_between_save_and_reconfigure_keeps_store_baseline() {
+    let source = GiveawaySource::GiveeClub;
+    for store in [GameStore::Steam, GameStore::EpicGames] {
+        let db = database(Some(InitialSyncMode::NotifyCurrent));
+        let mut settings = db.lock().unwrap().settings().unwrap();
+        settings.steam_notifications_enabled = store != GameStore::Steam;
+        settings.epic_games_notifications_enabled = store != GameStore::EpicGames;
+        {
+            let mut db = db.lock().unwrap();
+            db.update_settings(&settings).unwrap();
+            db.process_discovered_items(&[], &[source]).unwrap();
+        }
+        let current = GiveawayItem {
+            store,
+            ..item(source, "101")
+        };
+        let runtime = Runtime::new(
+            db.clone(),
+            dependencies(
+                Arc::new(StaticFetcher(vec![current.clone()])),
+                Arc::new(|_, _| Ok(())),
+                Arc::new(|_| {}),
+            ),
+        )
+        .unwrap();
+        let (_, launches) = runtime
+            .coordinator
+            .lock()
+            .unwrap()
+            .start(false, Instant::now());
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].token.source, source);
+        let old = runtime
+            .fetch_check(&StaticFetcher(vec![]), launches[0].token, None, &settings)
+            .await;
+
+        settings.steam_notifications_enabled = true;
+        settings.epic_games_notifications_enabled = true;
+        db.lock().unwrap().update_settings(&settings).unwrap();
+        assert!(
+            runtime
+                .apply_completed_check(old, &mut DeliveryWait::new(), [None; 2])
+                .unwrap()
+                .is_none()
+        );
+        runtime.reconfigure().unwrap();
+
+        let report = runtime.run(RunMode::Once).await.unwrap();
+        assert_eq!(report.completions.len(), 1);
+        let mut db = db.lock().unwrap();
+        assert_eq!(db.counts().unwrap().tracked_giveaways, 1);
+        assert!(db.notifications().unwrap().is_empty());
+        let next = GiveawayItem {
+            store,
+            ..item(source, "102")
+        };
+        let result = db
+            .process_discovered_items(&[current, next.clone()], &[source])
+            .unwrap();
+        assert_eq!(result.new_items, [next]);
+    }
+}
+
+#[tokio::test]
+async fn disabled_stores_skip_indirect_lookups_but_preserve_mixed_feeds() {
+    #[derive(Default)]
+    struct Probe(AtomicUsize);
+    impl RedirectResolver for Probe {
+        fn resolve_batch(&self, _: Vec<String>) -> RedirectLookup<'_> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { vec![] })
+        }
+    }
+    static PAGES: AtomicUsize = AtomicUsize::new(0);
+    let db = database(None);
+    {
+        let db = db.lock().unwrap();
+        let settings = AppSettings {
+            initial_sync_mode: Some(InitialSyncMode::NotifyCurrent),
+            steam_country: Some("RU".into()),
+            epic_games_country: Some("RU".into()),
+            steam_notifications_enabled: false,
+            epic_games_notifications_enabled: false,
+            epic_games_store_enabled: true,
+            gamer_power_enabled: true,
+            free_steam_keys_enabled: true,
+            steam_db_enabled: true,
+            fanatical_enabled: true,
+            zeros_enabled: true,
+            ..db.settings().unwrap()
+        };
+        db.update_settings(&settings).unwrap();
+    }
+    let mut entries = skull_listings().to_vec();
+    entries.extend([
+        GiveawayItem {
+            url: "https://www.gamerpower.com/open/letter-quest-steam-key-giveaway".into(),
+            ..item(GiveawaySource::GamerPower, "3843")
+        },
+        GiveawayItem {
+            url: "https://www.fanatical.com/en/game/letter-quest".into(),
+            ..item(GiveawaySource::GamerPower, "3844")
+        },
+        GiveawayItem {
+            store: GameStore::Gog,
+            ..item(GiveawaySource::GiveeClub, "980")
+        },
+    ]);
+    let redirects = Arc::new(Probe::default());
+    let epic = Arc::new(FixtureEpicRegions::default());
+    let mut deps = dependencies(
+        Arc::new(StaticFetcher(entries)),
+        Arc::new(|_, _| Ok(())),
+        Arc::new(|_| {}),
+    );
+    deps.resolver = redirects.clone();
+    deps.epic_region_lookup = Some(epic.clone());
+    deps.set_fanatical_lookup(|_| {
+        PAGES.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { None })
+    });
+    let runtime = Runtime::new(db.clone(), deps).unwrap();
+    let report = runtime.clone().run(RunMode::Once).await.unwrap();
+    assert_eq!(report.completions.len(), 2);
+    for completion in report.completions {
+        assert!(matches!(
+            completion.source,
+            GiveawaySource::GamerPower | GiveawaySource::GiveeClub
+        ));
+        assert_eq!(completion.unresolved_links, 0);
+        assert!(completion.outcome.unwrap().failures.is_empty());
+    }
+    runtime.redirects.enrich_history().await;
+    assert_eq!(redirects.0.load(Ordering::SeqCst), 0);
+    assert_eq!(PAGES.load(Ordering::SeqCst), 0);
+    assert_eq!(epic.restriction_calls.load(Ordering::SeqCst), 0);
+    let history = db.lock().unwrap().notifications().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].store, GameStore::Gog);
 }
 
 #[tokio::test]
@@ -761,6 +907,7 @@ async fn fanatical_partial_check_keeps_verified_items_and_reports_the_error() {
             token,
             steam: None,
             epic_history: None,
+            gog: None,
             epic_country: None,
             supplement: None,
             result: SourceCheckResult {
@@ -1250,6 +1397,51 @@ async fn epic_region_uses_the_country_changed_during_an_inflight_lookup() {
     let database = database.lock().unwrap();
     assert!(database.notifications().unwrap().is_empty());
     assert_eq!(database.counts().unwrap().tracked_giveaways, 0);
+}
+
+#[tokio::test]
+async fn turning_off_epic_aborts_pending_region_work_on_unrelated_checks() {
+    let db = database(None);
+    set_epic_region(&db, "US", false);
+    let [_, givee] = skull_listings();
+    db.lock()
+        .unwrap()
+        .process_discovered_items(&[givee], &[GiveawaySource::GiveeClub])
+        .unwrap();
+    let started = Arc::new(Notify::new());
+    let mut deps = dependencies(
+        Arc::new(StaticFetcher(vec![])),
+        Arc::new(|_, _| Ok(())),
+        Arc::new(|_| {}),
+    );
+    deps.epic_region_lookup = Some(Arc::new(FixtureEpicRegions {
+        blocked_lookup: Some((started.clone(), Arc::new(Notify::new()))),
+        ..Default::default()
+    }));
+    let runtime = Runtime::new(db.clone(), deps).unwrap();
+    let worker = runtime.clone();
+    let task = tokio::spawn(async move {
+        worker
+            .prepare_epic_regions(&SourceCheckResult {
+                checked_sources: vec![GiveawaySource::SteamDb],
+                ..Default::default()
+            })
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(4), started.notified())
+        .await
+        .unwrap();
+    {
+        let db = db.lock().unwrap();
+        let mut settings = db.settings().unwrap();
+        settings.epic_games_notifications_enabled = false;
+        db.update_settings(&settings).unwrap();
+    }
+    runtime.reconfigure().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

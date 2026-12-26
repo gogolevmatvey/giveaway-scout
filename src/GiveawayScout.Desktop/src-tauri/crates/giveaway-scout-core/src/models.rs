@@ -28,6 +28,18 @@ impl GiveawaySource {
         Self::Fanatical,
     ];
 
+    /// Only single-store sources can be paused as a whole by a store filter.
+    /// Mixed feeds still need to record skipped offers and detect other stores.
+    pub const fn exclusive_store(self) -> Option<GameStore> {
+        match self {
+            Self::SteamDb | Self::FreeSteamKeys | Self::Zeros | Self::Fanatical => {
+                Some(GameStore::Steam)
+            }
+            Self::EpicGamesStore => Some(GameStore::EpicGames),
+            Self::GiveeClub | Self::GamesForFarm | Self::GamerPower => None,
+        }
+    }
+
     pub const fn tracking_prefix(self) -> &'static str {
         match self {
             Self::GiveeClub => "GiveeClub",
@@ -447,7 +459,19 @@ impl AppSettings {
         self.source_check_intervals.for_source(source)
     }
 
+    pub const fn source_blocked_by_store(&self, source: GiveawaySource) -> Option<GameStore> {
+        match source.exclusive_store() {
+            Some(store) if !self.allows_store(store) => Some(store),
+            _ => None,
+        }
+    }
+
+    /// Source preferences survive store toggles. Use this for scheduling and
+    /// delivery, and the individual preference for saving a user's choice.
     pub const fn allows_source(&self, source: GiveawaySource) -> bool {
+        if self.source_blocked_by_store(source).is_some() {
+            return false;
+        }
         match source {
             GiveawaySource::GiveeClub => self.givee_club_enabled,
             GiveawaySource::GamesForFarm => self.games_for_farm_enabled,

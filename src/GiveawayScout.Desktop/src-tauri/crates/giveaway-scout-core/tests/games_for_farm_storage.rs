@@ -81,6 +81,7 @@ fn v25_history_is_updated_in_place_only_after_confirmation() {
     assert_eq!(db.pending_notifications().unwrap(), [expected[1].clone()]);
     settings.epic_games_notifications_enabled = false;
     db.update_settings(&settings).unwrap();
+    expected[1].delivery_state = "suppressed".into();
     assert!(db.pending_notifications().unwrap().is_empty());
     db.apply_games_for_farm_stores(&HashMap::from([(GAME.to_owned(), GameStore::Unknown)]))
         .unwrap();
