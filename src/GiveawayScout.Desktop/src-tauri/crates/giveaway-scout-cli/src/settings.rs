@@ -1,29 +1,47 @@
-use giveaway_scout_core::{AppSettings, GiveawaySource};
+use giveaway_scout_core::AppSettings;
 
 pub fn changed(settings: &AppSettings, key: &str, value: &str) -> Result<AppSettings, String> {
     if key == "sourceDisplayOrder" && value.trim() == "null" {
         return Err("sourceDisplayOrder expects a JSON array. Use [] to reset.".into());
     }
-    let next = giveaway_scout_platform::settings_with_value(settings, key, value)
-        .map_err(|error| error.to_string())?;
-    if value.trim() == "true"
-        && let Some(name) = key.strip_suffix("Enabled")
-        && let Some(source) = GiveawaySource::ALL
-            .into_iter()
-            .find(|s| s.storage_name() == name)
-        && let Some(store) = settings.source_blocked_by_store(source)
-    {
-        return Err(format!(
-            "Enable {}NotificationsEnabled before enabling {key}",
-            store.storage_name()
-        ));
-    }
-    Ok(next)
+    giveaway_scout_platform::settings_with_value(settings, key, value)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use giveaway_scout_core::GiveawaySource;
+    use giveaway_scout_runtime::source_enabled;
+
+    #[test]
+    fn source_preference_can_be_set_before_or_after_its_store() {
+        let current = AppSettings {
+            steam_country: Some("RU".into()),
+            ..AppSettings::defaults_for_epic_country(Some("RO"))
+        };
+        for source in GiveawaySource::ALL {
+            let Some(store) = source.exclusive_store() else {
+                continue;
+            };
+            let preference = format!("{}Enabled", source.storage_name());
+            let notifications = format!("{}NotificationsEnabled", store.storage_name());
+            let paused = changed(&current, &notifications, "false").unwrap();
+            let off = changed(&paused, &preference, "false").unwrap();
+            let first = changed(&off, &preference, "true").unwrap();
+            assert!(!first.allows_store(store));
+            assert!(!source_enabled(&first, source));
+            let resumed = changed(&first, &notifications, "true").unwrap();
+            let manual = changed(&off, &notifications, "true").unwrap();
+            assert!(!source_enabled(&manual, source));
+            assert_eq!(resumed, changed(&manual, &preference, "true").unwrap());
+            assert_eq!(
+                source_enabled(&resumed, source),
+                source != GiveawaySource::Fanatical || cfg!(any(windows, target_os = "linux"))
+            );
+        }
+    }
+
     #[test]
     fn store_toggles_preserve_manual_sources_and_countries() {
         let current = AppSettings {
@@ -35,14 +53,8 @@ mod tests {
         assert!(paused.steam_db_enabled);
         assert!(!paused.allows_source(GiveawaySource::SteamDb));
         assert!(paused.allows_source(GiveawaySource::EpicGamesStore));
-        assert!(
-            changed(&paused, "zerosEnabled", "true")
-                .unwrap_err()
-                .contains("steamNotificationsEnabled")
-        );
         let both = changed(&paused, "epicGamesNotificationsEnabled", "false").unwrap();
         assert!(!both.allows_source(GiveawaySource::EpicGamesStore));
-        assert!(changed(&both, "epicGamesStoreEnabled", "true").is_err());
         assert!(both.allows_source(GiveawaySource::GamerPower));
         let epic = changed(&both, "epicGamesNotificationsEnabled", "true").unwrap();
         assert_eq!(epic, paused);

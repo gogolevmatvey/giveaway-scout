@@ -74,7 +74,15 @@ async fn read(page: &str, query: &str, input: Value) -> Result<String, SourceFai
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     crate::isolated_webview::read(page.to_owned(), script(query, input), deadline)
         .await
-        .map_err(|_| unavailable())
+        .map_err(page_failure)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn page_failure(error: crate::isolated_webview::ReadError) -> SourceFailure {
+    match error.reason() {
+        SourceFailureReason::Http { status } => http_failure("page", status),
+        _ => unavailable(),
+    }
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -94,6 +102,17 @@ fn unavailable() -> SourceFailure {
     }
 }
 
+fn http_failure(stage: &'static str, status: u16) -> SourceFailure {
+    if !matches!(status, 403 | 429) {
+        return unavailable();
+    }
+    SourceFailure {
+        source: GiveawaySource::EpicGamesStore,
+        reason: SourceFailureReason::Http { status },
+        message: format!("Epic discount catalogue {stage} returned HTTP {status}"),
+    }
+}
+
 fn unverified() -> SourceFailure {
     SourceFailure {
         source: GiveawaySource::EpicGamesStore,
@@ -103,10 +122,16 @@ fn unverified() -> SourceFailure {
 }
 
 #[derive(Deserialize)]
-struct Snapshot {
-    status: String,
-    country: String,
-    offers: Vec<Value>,
+#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+enum Snapshot {
+    Loaded {
+        country: String,
+        offers: Vec<Value>,
+    },
+    Failed {
+        #[serde(rename = "httpStatus")]
+        http_status: u16,
+    },
 }
 
 fn parse(
@@ -114,17 +139,22 @@ fn parse(
     country: &str,
     now: OffsetDateTime,
 ) -> Result<Vec<GiveawayItem>, SourceFailure> {
-    let snapshot: Snapshot = serde_json::from_str(raw).map_err(|_| unavailable())?;
-    if snapshot.status != "loaded" || snapshot.offers.len() > 60 {
+    let (reported_country, offers) = match serde_json::from_str(raw).map_err(|_| unavailable())? {
+        Snapshot::Loaded { country, offers } => (country, offers),
+        Snapshot::Failed { http_status } => {
+            return Err(http_failure("GraphQL request", http_status));
+        }
+    };
+    if offers.len() > 60 {
         return Err(unavailable());
     }
-    if !valid_epic_games_country(country) || snapshot.country != country {
+    if !valid_epic_games_country(country) || reported_country != country {
         return Err(unverified());
     }
 
     let mut verified = Vec::new();
     let mut uncertain = false;
-    for mut offer in snapshot.offers {
+    for mut offer in offers {
         if offer["offerType"].as_str().ok_or_else(unavailable)? != "BASE_GAME" {
             continue;
         }

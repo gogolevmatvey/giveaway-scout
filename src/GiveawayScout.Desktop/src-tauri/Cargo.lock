@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "giveaway-scout"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "base64 0.23.1",
  "fern",
@@ -2604,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "giveaway-scout-cli"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "chrono",
  "fern",
@@ -2647,7 +2647,7 @@ dependencies = [
 
 [[package]]
 name = "giveaway-scout-gpui"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "fern",
@@ -2728,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "giveaway-scout-runtime"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "fern",
  "flate2",

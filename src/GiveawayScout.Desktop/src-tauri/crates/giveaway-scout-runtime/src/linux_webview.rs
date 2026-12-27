@@ -32,6 +32,7 @@ fn executable(path: &str) -> bool {
 pub(super) enum ReadError {
     Timeout,
     Connection,
+    Http(u16),
     InvalidResult,
     Unavailable,
     Incompatible,
@@ -42,6 +43,7 @@ impl ReadError {
         match self {
             Self::Timeout => SourceFailureReason::Timeout,
             Self::Connection => SourceFailureReason::Connection,
+            Self::Http(status) => SourceFailureReason::Http { status },
             Self::InvalidResult => SourceFailureReason::InvalidFeed,
             Self::Unavailable | Self::Incompatible => SourceFailureReason::Unknown,
         }
@@ -160,6 +162,8 @@ async fn inspect(
         Some(68) => Err(ReadError::Connection),
         Some(69) => Err(ReadError::Incompatible),
         Some(75) => Err(ReadError::Timeout),
+        Some(77) => Err(ReadError::Http(403)),
+        Some(78) => Err(ReadError::Http(429)),
         _ => Err(ReadError::Unavailable),
     }
 }
@@ -280,6 +284,8 @@ printf '%s\n{"fallback":true}\n' "$1""#,
             ("68", ReadError::Connection),
             ("70", ReadError::Unavailable),
             ("75", ReadError::Timeout),
+            ("77", ReadError::Http(403)),
+            ("78", ReadError::Http(429)),
         ] {
             assert_eq!(
                 read_with_readers(&wpe, &chromium, CATALOG, code, until).await,

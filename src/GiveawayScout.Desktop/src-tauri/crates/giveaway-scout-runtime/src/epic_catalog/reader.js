@@ -14,6 +14,7 @@
   const query = __QUERY__;
   const pageSize = 20;
   const maxBytes = 256 * 1024;
+  let httpStatus;
   async function load(operation, variables) {
     const response = await fetch("https://store.epicgames.com/graphql", {
       method: "POST",
@@ -22,6 +23,10 @@
       body: JSON.stringify({ query: operation, variables }),
       signal: AbortSignal.timeout(7000),
     });
+    if (response.status === 403 || response.status === 429) {
+      httpStatus = response.status;
+      throw new Error();
+    }
     if (
       !response.ok ||
       !/^application\/json\b/i.test(response.headers.get("content-type") || "") ||
@@ -113,7 +118,7 @@
       window[key] = result;
     },
     () => {
-      window[key] = { status: "failed" };
+      window[key] = httpStatus ? { status: "failed", httpStatus } : { status: "failed" };
     },
   );
   return window[key];

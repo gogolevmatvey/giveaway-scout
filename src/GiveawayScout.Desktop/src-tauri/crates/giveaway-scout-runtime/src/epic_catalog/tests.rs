@@ -116,6 +116,36 @@ fn ignores_addons_free_to_play_partial_discounts_and_unrelated_campaigns() {
 }
 
 #[test]
+fn graphql_refusals_are_not_empty_catalogues() {
+    let now = instant(START);
+    for status in [403, 429] {
+        let raw = json!({"status":"failed","httpStatus":status});
+        let failure = parse(&raw.to_string(), "RU", now).unwrap_err();
+        assert_eq!(failure.reason, SourceFailureReason::Http { status });
+        assert_eq!(
+            failure.message,
+            format!("Epic discount catalogue GraphQL request returned HTTP {status}")
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wpe_page_refusals_are_distinct_from_invalid_results() {
+    use crate::isolated_webview::ReadError;
+
+    for status in [403, 429] {
+        let failure = page_failure(ReadError::Http(status));
+        assert_eq!(failure.reason, SourceFailureReason::Http { status });
+        assert_eq!(
+            failure.message,
+            format!("Epic discount catalogue page returned HTTP {status}")
+        );
+    }
+    assert_eq!(page_failure(ReadError::InvalidResult), unavailable());
+}
+
+#[test]
 fn only_a_complete_catalogue_can_return_no_promotions() {
     let now = instant(START);
     assert!(
@@ -127,6 +157,11 @@ fn only_a_complete_catalogue_can_return_no_promotions() {
     malformed["promotions"] = json!("unexpected");
     for raw in [
         r#"{"status":"failed"}"#,
+        r#"{"status":"failed","httpStatus":"403"}"#,
+        r#"{"status":"failed","httpStatus":200}"#,
+        r#"{"status":"failed","httpStatus":503}"#,
+        r#"{"status":"failed","httpStatus":403,"offers":[]}"#,
+        r#"{"status":"loaded","httpStatus":429,"country":"RO","offers":[]}"#,
         "null",
         "<html>403</html>",
         "{}",

@@ -406,6 +406,9 @@ fn check_refuses_when_only_store_blocked_sources_are_selected() {
         ("gamerPowerEnabled", "false"),
         ("steamNotificationsEnabled", "false"),
         ("epicGamesNotificationsEnabled", "false"),
+        ("steamDbEnabled", "false"),
+        ("steamDbEnabled", "true"),
+        ("epicGamesStoreEnabled", "true"),
     ] {
         document(&cli(profile, &["config", "set", name, value]));
     }
@@ -424,6 +427,8 @@ fn check_refuses_when_only_store_blocked_sources_are_selected() {
     let saved = document(&cli(profile, &["config", "show"]));
     assert_eq!(saved["steamDbEnabled"], true);
     assert_eq!(saved["steamNotificationsEnabled"], false);
+    assert_eq!(saved["epicGamesStoreEnabled"], true);
+    assert_eq!(saved["epicGamesNotificationsEnabled"], false);
 }
 
 #[test]
