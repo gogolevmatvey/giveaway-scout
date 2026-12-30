@@ -530,8 +530,9 @@ fn published_v110_schema9_migrates_intervals_without_losing_or_repeating_history
                         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                     )
                     .unwrap(),
-                (34, 35)
+                (35, 36)
             );
+            assert!(raw_rows(&connection, "SELECT * FROM epic_link_checks").is_empty());
         }
     }
 }

@@ -914,8 +914,11 @@ mod tests {
         assert!(summary.contains("http=403 cf=unobserved"));
         assert!(summary.contains("unclassified_http=403 unclassified_cf=challenge"));
         assert!(!summary.contains("nav_ms=unknown"));
+        let finished = trace.doc.finished_at.unwrap();
+        let deadline = finished + Duration::from_millis(100);
+        assert!(trace.doc.failure(finished, deadline).is_none());
         assert!(matches!(
-            trace.doc.failure(Instant::now(), Instant::now()),
+            trace.doc.failure(deadline, deadline),
             Some(InspectError::Refusal(ReadError::Http {
                 status: 403,
                 challenge: false
