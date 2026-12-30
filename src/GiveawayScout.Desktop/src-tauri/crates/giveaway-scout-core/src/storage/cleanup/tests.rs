@@ -90,10 +90,22 @@ fn reappearing_post_cancels_both_countdowns_and_an_alias_does_not_notify() {
     let start = first(&mut db, GiveeClub) + 1;
     missing(&mut db, GiveeClub, FeedCoverage::Primary, start);
     missing(&mut db, GiveeClub, FeedCoverage::Primary, start + DAY);
-    first(&mut db, GiveeClub);
+    let reappeared = first(&mut db, GiveeClub);
+    let cleared: bool = db
+        .connection
+        .query_row(
+            "SELECT missing_since IS NULL AND absent_at IS NULL FROM campaign_members",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(cleared);
     assert_eq!(force(&mut db, start + RETENTION).campaigns, 0);
+    // The second absence must start after both the cleanup and the new observation.
+    let start = (start + RETENTION).max(reappeared) + 1;
     missing(&mut db, GiveeClub, FeedCoverage::Primary, start);
     missing(&mut db, GiveeClub, FeedCoverage::Primary, start + DAY);
+    assert_eq!(force(&mut db, start + RETENTION - 1).campaigns, 0);
     assert_eq!(force(&mut db, start + RETENTION).campaigns, 1);
     db.process_discovered_items(&[], &[FreeSteamKeys]).unwrap();
     for source in [GiveeClub, FreeSteamKeys] {

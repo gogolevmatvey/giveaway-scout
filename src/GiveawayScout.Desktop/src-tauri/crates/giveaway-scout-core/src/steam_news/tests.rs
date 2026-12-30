@@ -100,7 +100,10 @@ fn authenticates_app_and_post_before_applying_a_newer_revision() {
     let data = reply(std::slice::from_ref(&p));
     assert!(verify(&data, 23, GID, "Egg").is_err());
     assert!(verify(&data.replace(FEED, "third_party"), 4145110, GID, "Egg").is_err());
-    assert_eq!(verify(&data, 4145110, NEXT_GID, "Egg"), Ok(Verdict::Missing));
+    assert_eq!(
+        verify(&data, 4145110, NEXT_GID, "Egg"),
+        Ok(Verdict::Missing)
+    );
     assert!(verify(&reply(&[p.clone(), p.clone()]), 4145110, GID, "Egg").is_err());
     for (newer, result) in [
         (
