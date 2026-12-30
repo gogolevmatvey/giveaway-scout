@@ -1,11 +1,11 @@
 //! Exercise the real Scout view on GPUI's in-memory TestWindow. The demo
 //! backend never starts a monitor, saves to disk or launches a browser.
-use super::{Backend, Scout, Screen, input};
+use super::{Backend, HistoryAction, Scout, Screen, input};
 #[cfg(debug_assertions)]
 use giveaway_scout_core::{DateFormat, GameStore, GiveawaySource, InitialSyncMode, TimeFormat};
 use gpui::{
-    Entity, Focusable, Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext,
-    TouchPhase, VisualTestContext, point, px, size,
+    Entity, Focusable, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource,
+    TestAppContext, TouchPhase, VisualTestContext, point, px, size,
 };
 
 fn window<'a>(
@@ -50,6 +50,18 @@ fn press(cx: &mut VisualTestContext, keys: &str) {
     draw(cx);
 }
 
+fn wheel_down(cx: &mut VisualTestContext, position: Point<Pixels>) {
+    cx.simulate_mouse_move(position, None, Modifiers::default());
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    draw(cx);
+}
+
 // GPUI only records debug selectors in debug builds. Derive hit targets from
 // the rendered geometry instead of assuming a font, scale or screen position.
 #[cfg(debug_assertions)]
@@ -65,6 +77,249 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     draw(cx);
 }
 
+#[cfg(debug_assertions)]
+mod scrollbars {
+    use super::*;
+    use crate::Track;
+    use gpui::MouseButton::Left;
+
+    fn grab(view: &Entity<Scout>, cx: &mut VisualTestContext, id: &'static str) -> Track {
+        let thumb = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        cx.simulate_mouse_move(thumb.center(), None, Modifiers::default());
+        cx.simulate_mouse_down(thumb.center(), Left, Modifiers::default());
+        draw(cx);
+        cx.read(|app| {
+            let drag = view
+                .read(app)
+                .bar
+                .as_ref()
+                .unwrap_or_else(|| panic!("missed {id}"));
+            drag.handle.clone()
+        })
+    }
+
+    // Leave the thumb horizontally and cross both ends of the viewport
+    // before releasing over an unrelated control or outside the menu.
+    fn drag_to_edges(view: &Entity<Scout>, cx: &mut VisualTestContext, id: &'static str) -> Track {
+        let track = grab(view, cx, id);
+        let bounds = track.bounds();
+        let bottom = point(bounds.center().x, bounds.bottom() + px(5.));
+        let top = point(bounds.center().x, bounds.top() - px(5.));
+        assert!(track.max_offset().y > px(0.));
+        cx.simulate_mouse_move(bottom, Left, Modifiers::default());
+        draw(cx);
+        assert!(
+            (track.offset().y + track.max_offset().y).abs() <= px(1.),
+            "{id}"
+        );
+        cx.simulate_mouse_move(top, Left, Modifiers::default());
+        draw(cx);
+        assert_eq!(track.offset().y, px(0.), "{id}");
+        cx.simulate_mouse_up(top, Left, Modifiers::default());
+        draw(cx);
+        cx.read(|app| assert!(view.read(app).bar.is_none()));
+        cx.simulate_mouse_move(bottom, None, Modifiers::default());
+        draw(cx);
+        assert_eq!(track.offset().y, px(0.), "{id}");
+        track
+    }
+
+    #[gpui::test]
+    fn country_drag_preserves_the_open_menu_selection_and_background(cx: &mut TestAppContext) {
+        let (view, cx) = window(cx, "sources", false);
+        let background = cx.debug_bounds("settings-scroll").unwrap();
+        for country in ["steam-country", "epic-country"] {
+            click(cx, country);
+            let options = drag_to_edges(&view, cx, "options-scroll");
+            wheel_down(cx, options.bounds().center());
+            let after_wheel = options.offset().y;
+            assert!(after_wheel < px(0.));
+            press(cx, "end");
+            assert!(options.offset().y < after_wheel);
+            assert_eq!(cx.debug_bounds("settings-scroll").unwrap(), background);
+            cx.read(|app| {
+                let scout = view.read(app);
+                assert!(scout.draft == scout.backend.settings);
+                assert_eq!(scout.source_scroll.offset().y, px(0.));
+            });
+            press(cx, "escape");
+        }
+        drag_to_edges(&view, cx, "settings-scroll");
+    }
+
+    #[gpui::test]
+    fn narrow_setup_scroll_and_country_picker_do_not_commit_choices(cx: &mut TestAppContext) {
+        let mut profile = Backend::demo_profile(true, true);
+        // The extra recovery notice makes the initial setup itself overflow.
+        profile.recovery = Some("scout-backup.db".into());
+        let (view, cx) = window_with_profile(cx, "onboarding", profile);
+        cx.simulate_resize(size(px(760.), px(600.)));
+        draw(cx);
+        drag_to_edges(&view, cx, "setup-scroll");
+        click(cx, "steam-country");
+        drag_to_edges(&view, cx, "options-scroll");
+        press(cx, "escape");
+        cx.read(|app| {
+            let scout = view.read(app);
+            assert!(scout.screen == Screen::Onboarding);
+            assert!(scout.draft.initial_sync_mode.is_none());
+            assert_eq!(scout.draft.steam_country.as_deref(), Some("RU"));
+        });
+    }
+
+    #[gpui::test]
+    fn narrow_home_tracks_scroll_independently_and_release_on_blur(cx: &mut TestAppContext) {
+        let (view, cx) = window(cx, "home", true);
+        cx.update(|w, _| w.activate_window());
+        cx.simulate_resize(size(px(760.), px(600.)));
+        draw(cx);
+        drag_to_edges(&view, cx, "sources-track");
+        let history = grab(&view, cx, "history-track");
+        cx.read(|app| assert!(view.read(app).history_scroll.is_scrollbar_dragging()));
+        let end = history.bounds().bottom_right();
+        cx.simulate_mouse_move(end, Left, Modifiers::default());
+        draw(cx);
+        cx.read(|app| {
+            let scout = view.read(app);
+            let last = scout
+                .history_scroll
+                .bounds_for_item(scout.backend.history.len() - 1)
+                .expect("dragging to the end should reveal the last notification");
+            assert!((last.bottom() - history.bounds().bottom()).abs() <= px(1.));
+            assert_eq!(scout.source_scroll.offset().y, px(0.));
+            assert_eq!(scout.backend.unread, 3);
+        });
+        cx.simulate_mouse_move(history.bounds().origin, Left, Modifiers::default());
+        draw(cx);
+        cx.read(|app| {
+            let first = view.read(app).history_scroll.logical_scroll_top();
+            assert_eq!(first.item_ix, 0);
+            assert_eq!(first.offset_in_item, px(0.));
+        });
+        cx.deactivate_window();
+        draw(cx);
+        cx.read(|app| {
+            let scout = view.read(app);
+            assert!(scout.bar.is_none());
+            assert!(!scout.history_scroll.is_scrollbar_dragging());
+        });
+    }
+
+    #[gpui::test]
+    fn returning_without_the_left_button_cancels_a_missed_release(cx: &mut TestAppContext) {
+        let (view, cx) = window(cx, "sources", false);
+        click(cx, "steam-country");
+        let menu = grab(&view, cx, "options-scroll");
+        let before = menu.offset();
+        // The native window never received mouse-up outside its client area.
+        cx.simulate_mouse_move(menu.bounds().origin, None, Modifiers::default());
+        draw(cx);
+        cx.read(|app| assert!(view.read(app).bar.is_none()));
+        cx.simulate_mouse_move(menu.bounds().bottom_right(), Left, Modifiers::default());
+        cx.simulate_mouse_up(menu.bounds().center(), Left, Modifiers::default());
+        draw(cx);
+        assert_eq!(menu.offset(), before);
+        assert!(cx.debug_bounds("options-scroll").is_some());
+        cx.read(|app| assert!(view.read(app).draft == view.read(app).backend.settings));
+    }
+
+    #[gpui::test]
+    fn closing_a_popup_or_switching_tabs_releases_the_thumb(cx: &mut TestAppContext) {
+        let (view, cx) = window(cx, "sources", false);
+        for key in ["escape", "tab"] {
+            click(cx, "steam-country");
+            let menu = grab(&view, cx, "options-scroll");
+            press(cx, key);
+            cx.read(|app| assert!(view.read(app).bar.is_none()));
+            cx.simulate_mouse_up(menu.bounds().center(), Left, Modifiers::default());
+            draw(cx);
+        }
+        grab(&view, cx, "settings-scroll");
+        press(cx, "ctrl-tab");
+        cx.read(|app| {
+            let scout = view.read(app);
+            assert_eq!(scout.prefs.tab, 1);
+            assert!(scout.bar.is_none());
+        });
+    }
+}
+
+#[gpui::test]
+fn steam_news_tab_cycle_opens_announcement_separately(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, "steam-news", false);
+    press(cx, "tab tab");
+    cx.read(|app| assert_eq!(view.read(app).keyboard_action, HistoryAction::Announcement));
+    press(cx, "tab");
+    cx.read(|app| assert_eq!(view.read(app).keyboard_action, HistoryAction::MarkRead));
+    press(cx, "shift-tab");
+    cx.read(|app| assert_eq!(view.read(app).keyboard_action, HistoryAction::Announcement));
+    press(cx, "enter");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert_eq!(scout.backend.unread, 2);
+        assert!(scout.backend.history[0].read_at_utc.is_some());
+        assert_eq!(scout.keyboard_action, HistoryAction::Open);
+    });
+    press(cx, "tab tab");
+    cx.read(|app| assert_eq!(view.read(app).keyboard, Some(1)));
+    press(cx, "shift-tab");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert_eq!(scout.keyboard, Some(0));
+        assert_eq!(scout.keyboard_action, HistoryAction::Announcement);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn steam_news_announcement_click_does_not_activate_store_link(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, "steam-news", true);
+    cx.simulate_resize(size(px(760.), px(600.)));
+    view.update(cx, |scout, cx| {
+        scout.backend.history[0]
+            .steam_news
+            .as_mut()
+            .unwrap()
+            .announcement_url = "https://example.com/".into();
+        cx.notify();
+    });
+    draw(cx);
+    // The failed announcement must leave the item unread. A bubbling click
+    // would activate the valid game URL and inadvertently mark the card read.
+    click(cx, "announcement-0");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(!scout.error.is_empty());
+        assert_eq!(scout.backend.unread, 3);
+    });
+    click(cx, "announcement-1");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(scout.error.is_empty());
+        assert_eq!(scout.backend.unread, 2);
+        assert!(scout.backend.history[0].read_at_utc.is_none());
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn steam_news_obeys_the_store_filter_and_keeps_its_preference(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, "steam-news-settings", false);
+    click(cx, "source-steamNews");
+    cx.read(|app| assert!(!view.read(app).draft.steam_news_enabled));
+    click(cx, "source-steamNews");
+    click(cx, "steamNotifications");
+    assert!(cx.debug_bounds("source-steamNews").is_none());
+    click(cx, "apply");
+    cx.read(|app| {
+        let saved = &view.read(app).backend.settings;
+        assert!(saved.steam_news_enabled);
+        assert!(!saved.allows_source(GiveawaySource::SteamNews));
+    });
+}
+
 #[gpui::test]
 fn keyboard_distinguishes_notification_from_its_read_button(cx: &mut TestAppContext) {
     let (view, cx) = window(cx, "home", false);
@@ -78,17 +333,17 @@ fn keyboard_distinguishes_notification_from_its_read_button(cx: &mut TestAppCont
     cx.read(|app| {
         let scout = view.read(app);
         assert_eq!(scout.keyboard, Some(0));
-        assert!(scout.keyboard_read);
+        assert_eq!(scout.keyboard_action, HistoryAction::MarkRead);
     });
     press(cx, "shift-tab");
-    cx.read(|app| assert!(!view.read(app).keyboard_read));
+    cx.read(|app| assert_eq!(view.read(app).keyboard_action, HistoryAction::Open));
     press(cx, "tab enter");
     cx.read(|app| {
         let scout = view.read(app);
         assert_eq!(scout.backend.unread, 2);
         assert!(scout.backend.history[0].read_at_utc.is_some());
         assert!(scout.backend.history[1].read_at_utc.is_none());
-        assert!(!scout.keyboard_read);
+        assert_eq!(scout.keyboard_action, HistoryAction::Open);
     });
     press(cx, "tab");
     cx.read(|app| assert_eq!(view.read(app).keyboard, Some(1)));
@@ -114,15 +369,7 @@ fn narrow_history_reveals_selection_and_scroll_clears_keyboard_focus(cx: &mut Te
         assert_eq!(scout.history_scroll.logical_scroll_top().item_ix, 0);
         scout.history_scroll.viewport_bounds().center()
     });
-    cx.simulate_mouse_move(position, None, Modifiers::default());
-    cx.simulate_event(ScrollEvent {
-        position,
-        delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
-        modifiers: Modifiers::default(),
-        touch_phase: TouchPhase::Moved,
-        source: ScrollSource::Pointer,
-    });
-    draw(cx);
+    wheel_down(cx, position);
     cx.read(|app| {
         let scout = view.read(app);
         assert!(scout.history_scroll.logical_scroll_top().item_ix > 0);
@@ -186,6 +433,42 @@ fn closing_dirty_settings_asks_before_discard_and_restores_home_focus(cx: &mut T
         assert!(!scout.ru());
         assert!(scout.draft == scout.backend.settings);
     });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cleanup_is_enabled_by_default_and_changes_only_on_save(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, "updates", true);
+    cx.simulate_resize(size(px(760.), px(600.)));
+    draw(cx);
+    click(cx, "autoCleanupEnabled");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(scout.backend.settings.auto_cleanup_enabled);
+        assert!(!scout.draft.auto_cleanup_enabled);
+    });
+    click(cx, "autoCleanupEnabled");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert_eq!(scout.draft, scout.backend.settings);
+    });
+    click(cx, "autoCleanupEnabled");
+    click(cx, "apply");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(scout.screen == Screen::Home);
+        assert!(!scout.backend.settings.auto_cleanup_enabled);
+    });
+    click(cx, "settings");
+    click(cx, "defaults");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(scout.draft.auto_cleanup_enabled);
+        assert!(!scout.backend.settings.auto_cleanup_enabled);
+    });
+    press(cx, "escape");
+    click(cx, "discard");
+    cx.read(|app| assert!(!view.read(app).backend.settings.auto_cleanup_enabled));
 }
 
 #[cfg(debug_assertions)]
@@ -396,4 +679,59 @@ fn silent_onboarding_leaves_history_empty(cx: &mut TestAppContext) {
         assert!(scout.backend.history.is_empty());
         assert_eq!(scout.backend.unread, 0);
     });
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[gpui::test]
+fn chromium_first_setup_can_continue_without_installing(cx: &mut TestAppContext) {
+    let mut demo = Backend::demo_profile(true, true);
+    demo.browser = false;
+    let (view, cx) = window_with_profile(cx, "onboarding", demo);
+    click(cx, "silent");
+    press(cx, "escape");
+    cx.read(|app| assert!(view.read(app).backend.settings.initial_sync_mode.is_none()));
+    click(cx, "silent");
+    click(cx, "chromium-back");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(scout.screen == Screen::Home);
+        assert!(scout.backend.settings.fanatical_enabled);
+        assert!(!scout.backend.browser);
+    });
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[gpui::test]
+fn chromium_manual_source_switches_do_not_install_implicitly(cx: &mut TestAppContext) {
+    let mut demo = Backend::demo_profile(false, false);
+    demo.browser = false;
+    demo.settings.fanatical_enabled = false;
+    demo.settings.epic_games_store_enabled = false;
+    demo.settings.source_display_order = Some(vec![
+        GiveawaySource::Fanatical,
+        GiveawaySource::EpicGamesStore,
+    ]);
+    demo.save(demo.settings.clone()).unwrap();
+    let (view, cx) = window_with_profile(cx, "home", demo);
+    click(cx, "home-source-fanatical");
+    click(cx, "chromium-back");
+    click(cx, "home-source-epicGamesStore");
+    click(cx, "chromium-back");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(!scout.backend.settings.fanatical_enabled);
+        assert!(scout.backend.settings.epic_games_store_enabled);
+        assert!(!scout.backend.browser);
+    });
+    click(cx, "settings");
+    click(cx, "source-fanatical");
+    click(cx, "chromium-install");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(scout.backend.browser);
+        assert!(scout.draft.fanatical_enabled);
+        assert!(!scout.backend.settings.fanatical_enabled);
+    });
+    click(cx, "apply");
+    cx.read(|app| assert!(view.read(app).backend.settings.fanatical_enabled));
 }

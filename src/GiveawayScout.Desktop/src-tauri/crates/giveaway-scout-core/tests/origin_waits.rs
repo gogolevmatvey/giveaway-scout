@@ -364,6 +364,188 @@ fn a_redirect_resolved_on_retry_still_requires_the_enabled_catalogue() {
     assert_eq!(db.notifications().unwrap().len(), 2);
 }
 
+fn epic_post(source: GiveawaySource, id: &str, url: &str) -> GiveawayItem {
+    let mut listing = entry(source, id, url);
+    listing.store = GameStore::EpicGames;
+    listing
+}
+
+#[test]
+fn migrated_wait_requires_a_fresh_post_and_survives_restart_and_country_change() {
+    use giveaway_scout_core::storage::EpicProductStatus::{Rejected, Unavailable};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v35.db");
+    let url = "https://store.epicgames.com/p/old";
+    let post = epic_post(GamerPower, "120", url);
+    {
+        let mut db = Database::open(&path).unwrap();
+        configure(&db);
+        discover(&mut db, &post);
+    }
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE epic_link_checks; DELETE FROM schema_migrations WHERE version=36;",
+        )
+        .unwrap();
+    let unavailable = [(url.to_owned(), Unavailable)];
+    let mut db = Database::open(&path).unwrap();
+    assert!(
+        db.settle_epic_products("US", &unavailable)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(discover(&mut db, &post).new_items.is_empty());
+    assert_eq!(
+        db.settle_epic_products("US", &unavailable).unwrap().len(),
+        1
+    );
+    let id = db.pending_notifications().unwrap()[0].id.clone();
+    drop(db);
+
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(db.pending_epic_products("US").unwrap(), [url]);
+    assert!(
+        db.settle_epic_products("US", &unavailable)
+            .unwrap()
+            .is_empty()
+    );
+    let mut settings = db.settings().unwrap();
+    settings.epic_games_country = Some("RU".into());
+    db.update_settings(&settings).unwrap();
+    let rejected = [(url.to_owned(), Rejected)];
+    db.settle_epic_products("US", &rejected).unwrap();
+    assert_eq!(db.notifications().unwrap()[0].id, id);
+    assert_eq!(db.pending_epic_products("RU").unwrap(), [url]);
+    db.settle_epic_products("RU", &rejected).unwrap();
+    assert!(db.notification(&id).unwrap().is_none());
+    assert!(db.pending_notifications().unwrap().is_empty());
+    assert_eq!(db.counts().unwrap().unread_notifications, 0);
+    assert_eq!(db.counts().unwrap().tracked_giveaways, 1);
+    db.clear_giveaway_data().unwrap();
+}
+
+#[test]
+fn late_epic_redirects_merge_visible_aliases_and_preserve_read_receipts() {
+    use giveaway_scout_core::storage::EpicProductStatus::{Rejected, Unavailable};
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db);
+    let posts = [
+        epic_post(GiveeClub, "event/65", "https://givee.club/en/event/65"),
+        epic_post(
+            GamerPower,
+            "130",
+            "https://www.gamerpower.com/open/game-giveaway",
+        ),
+    ];
+    let url = "https://store.epicgames.com/p/actual-game";
+    let mut ids = Vec::new();
+    for post in &posts {
+        db.postpone_epic_link(&post.url).unwrap();
+        discover(&mut db, post);
+        assert_eq!(
+            db.publish_unresolved_epic_links("US", post.source)
+                .unwrap()
+                .len(),
+            1
+        );
+        let row = db.notifications().unwrap().remove(0);
+        db.record_notification_delivered(&row.id).unwrap();
+        ids.push(row.id);
+    }
+    assert_eq!(db.notifications().unwrap().len(), 2);
+    db.mark_notification_read(&ids[1]).unwrap();
+    for post in &posts {
+        db.resolve_epic_link(&post.url, url).unwrap();
+    }
+    for post in &posts {
+        discover(&mut db, post);
+    }
+    assert!(
+        db.settle_epic_products("US", &[(url.to_owned(), Unavailable)])
+            .unwrap()
+            .is_empty()
+    );
+    let history = db.notifications().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, ids[0]);
+    assert_eq!(history[0].url, url);
+    assert!(history[0].read_at_utc.is_some());
+    assert_eq!(db.notification(&ids[1]).unwrap().unwrap().url, url);
+    assert_eq!(db.counts().unwrap().unread_notifications, 0);
+    assert!(db.pending_notifications().unwrap().is_empty());
+    db.settle_epic_products("US", &[(url.to_owned(), Rejected)])
+        .unwrap();
+    assert!(db.notifications().unwrap().is_empty());
+    for id in &ids {
+        assert!(db.notification(id).unwrap().is_none());
+    }
+    for post in &posts {
+        assert!(discover(&mut db, post).new_items.is_empty());
+    }
+    assert!(db.pending_epic_products("US").unwrap().is_empty());
+}
+
+#[test]
+fn epic_unavailable_does_not_release_unattempted_or_missing_posts() {
+    use giveaway_scout_core::storage::EpicProductStatus::Unavailable;
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db);
+    let a = epic_post(GamerPower, "100", "https://store.epicgames.com/p/one");
+    let b = epic_post(GamerPower, "200", "https://store.epicgames.com/p/two");
+    let c = epic_post(GiveeClub, "event/3", "https://store.epicgames.com/p/three");
+    check(&mut db, GamerPower, &[a.clone(), b.clone()]);
+    discover(&mut db, &c);
+    check(&mut db, GiveeClub, &[]);
+    let released = db
+        .settle_epic_products("US", &[(a.url.clone(), Unavailable), (c.url, Unavailable)])
+        .unwrap();
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].url, a.url);
+    assert_eq!(db.notifications().unwrap().len(), 1);
+    assert_eq!(
+        db.settle_epic_products("US", &[(b.url, Unavailable)])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(db.notifications().unwrap().len(), 2);
+}
+
+#[test]
+fn paused_epic_fallback_keeps_the_link_and_resumes_without_a_second_notification() {
+    use giveaway_scout_core::storage::EpicProductStatus::{Rejected, Unavailable};
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db);
+    let wrapper = "https://givee.club/en/event/95";
+    let url = "https://store.epicgames.com/p/game";
+    let other = "https://store.epicgames.com/p/other";
+    let post = epic_post(GiveeClub, "event/95", wrapper);
+    let direct = epic_post(GamerPower, "99", url);
+    db.resolve_epic_link(wrapper, url).unwrap();
+    discover(&mut db, &post);
+    discover(&mut db, &direct);
+    db.settle_epic_products("US", &[(url.into(), Unavailable)])
+        .unwrap();
+    let id = db.notifications().unwrap()[0].id.clone();
+    let mut settings = db.settings().unwrap();
+    settings.epic_games_store_enabled = false;
+    db.update_settings(&settings).unwrap();
+    assert!(db.pending_epic_products("US").unwrap().is_empty());
+    assert_eq!(db.notification(&id).unwrap().unwrap().url, url);
+    settings.epic_games_store_enabled = true;
+    db.update_settings(&settings).unwrap();
+    assert_eq!(db.pending_epic_products("US").unwrap(), [url]);
+    assert!(db.resolve_epic_link(wrapper, other).unwrap());
+    discover(&mut db, &post);
+    assert_eq!(db.pending_epic_products("US").unwrap().len(), 2);
+    db.settle_epic_products("US", &[(other.into(), Rejected)])
+        .unwrap();
+    assert_eq!(db.notifications().unwrap().len(), 1);
+    assert_eq!(db.notification(&id).unwrap().unwrap().url, url);
+    assert_eq!(db.pending_epic_products("US").unwrap(), [url]);
+}
+
 #[test]
 fn epic_confirmation_uses_the_active_pc_promotion() {
     let mut db = Database::open_in_memory().unwrap();
@@ -380,6 +562,8 @@ fn epic_confirmation_uses_the_active_pc_promotion() {
         discover(&mut db, &link).confirmation_checks,
         [EpicGamesStore]
     );
+    assert_eq!(db.pending_epic_products("US").unwrap(), [url]);
+    assert!(db.pending_epic_products("RU").unwrap().is_empty());
     assert!(db.notifications().unwrap().is_empty());
     let now = OffsetDateTime::now_utc();
     let mut direct = entry(
@@ -393,11 +577,59 @@ fn epic_confirmation_uses_the_active_pc_promotion() {
     direct.store = GameStore::EpicGames;
     direct.details = Some((now + Duration::days(1)).format(&Rfc3339).unwrap());
     assert_eq!(discover(&mut db, &direct).new_items.len(), 1);
+    assert!(db.pending_epic_products("US").unwrap().is_empty());
     assert_eq!(
         db.notifications().unwrap()[0].origin_source,
         Some(EpicGamesStore)
     );
     assert_eq!(db.notifications().unwrap()[0].detected_sources.len(), 2);
+}
+
+#[test]
+fn pending_epic_products_keep_the_newest_64_distinct_current_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.db");
+    let mut db = Database::open(&path).unwrap();
+    configure(&db);
+    let listings = (1..=68)
+        .map(|id| {
+            let mut item = entry(
+                GamerPower,
+                &id.to_string(),
+                &format!("https://www.gamerpower.com/open/game-{id}"),
+            );
+            item.store = GameStore::EpicGames;
+            db.cache_epic_product_link(
+                &item.url,
+                &format!("https://store.epicgames.com/fr-FR/p/GAME-{id}/?ref=feed"),
+            )
+            .unwrap();
+            item
+        })
+        .collect::<Vec<_>>();
+    assert!(check(&mut db, GamerPower, &listings).new_items.is_empty());
+    // One wrapper changed destination and another campaign has expired.
+    db.cache_epic_product_link(&listings[67].url, "https://store.epicgames.com/p/other")
+        .unwrap();
+    drop(db);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE campaigns SET expires_at_utc='2000-01-01T00:00:00Z'
+             WHERE id=(SELECT campaign_id FROM campaign_members WHERE source_id='67')",
+            [],
+        )
+        .unwrap();
+    let db = Database::open(&path).unwrap();
+    let expected = (3..=66)
+        .rev()
+        .map(|id| format!("https://store.epicgames.com/p/game-{id}"))
+        .collect::<Vec<_>>();
+    assert_eq!(db.pending_epic_products("US").unwrap(), expected);
+    let mut settings = db.settings().unwrap();
+    settings.gamer_power_enabled = false;
+    db.update_settings(&settings).unwrap();
+    assert!(db.pending_epic_products("US").unwrap().is_empty());
 }
 
 #[test]
@@ -527,10 +759,12 @@ fn unresolved_epic_links_keep_the_first_deadline_and_request_one_check_after_res
     drop(db);
     let mut db = Database::open(&path).unwrap();
     assert_eq!(db.next_epic_link_retry().unwrap(), Some(due));
+    assert!(db.pending_epic_products("US").unwrap().is_empty());
     assert!(db.due_epic_links().unwrap().is_empty());
     let url = "https://store.epicgames.com/p/game";
     assert!(db.resolve_epic_link(&givee.url, url).unwrap());
     assert!(!db.resolve_epic_link(&gp.url, url).unwrap());
+    assert_eq!(db.pending_epic_products("US").unwrap(), [url]);
     assert!(db.next_epic_link_retry().unwrap().is_none());
     assert!(check(&mut db, EpicGamesStore, &[]).new_items.is_empty());
     assert!(db.notifications().unwrap().is_empty());
@@ -551,6 +785,7 @@ fn unresolved_epic_links_keep_the_first_deadline_and_request_one_check_after_res
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].detected_sources.len(), 3);
     assert_eq!(db.pending_notifications().unwrap().len(), 1);
+    assert!(db.pending_epic_products("US").unwrap().is_empty());
 }
 
 #[test]

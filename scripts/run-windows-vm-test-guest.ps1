@@ -1,18 +1,20 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RunDirectory,
-    [Parameter(Mandatory)][ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe', 'GpuiUi')][string]$Suite,
+    [Parameter(Mandatory)][ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe', 'GpuiUi', 'WebView2Diagnostics')][string]$Suite,
     [ValidateSet('auto', 'ru', 'en')][string]$Language = 'auto',
     [switch]$HistoryFocusOnly,
     [switch]$NotificationTitlesOnly,
     [switch]$DataSizesOnly,
     [switch]$DisplayPreferencesOnly,
     [switch]$LogLevelsOnly,
+    [switch]$EpicProductsOnly,
     [switch]$UninstallConfirmation
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($EpicProductsOnly -and $Suite -ne 'WebView2Diagnostics') { throw '-EpicProductsOnly applies only to WebView2Diagnostics.' }
 if ($HistoryFocusOnly -and $Suite -ne 'NativeUi') { throw '-HistoryFocusOnly applies only to NativeUi.' }
 if ($NotificationTitlesOnly -and $Suite -ne 'NativeUi') { throw '-NotificationTitlesOnly applies only to NativeUi.' }
 if ($DataSizesOnly -and $Suite -ne 'NativeUi') { throw '-DataSizesOnly applies only to NativeUi.' }
@@ -39,6 +41,7 @@ $reportDirectory = switch ($Suite) {
     'InstallerUi' { 'artifacts/installer-ui' }
     'PreviewDiagnostics' { 'reports/preview' }
     'FanaticalProbe' { 'reports/fanatical' }
+    'WebView2Diagnostics' { 'reports/webview2' }
 }
 $stdout = Join-Path $RunDirectory 'reports/stdout.log'
 $stderr = Join-Path $RunDirectory 'reports/stderr.log'
@@ -87,6 +90,9 @@ function Assert-GuestDesktop {
     if (-not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
         throw 'Sign in to the guest desktop and run the task in that user session.'
     }
+    # This fixture never interacts with desktop input. It still requires a signed-in
+    # user in the guest, but can run while that desktop is locked or disconnected.
+    if ($Suite -eq 'WebView2Diagnostics') { return }
 
     Add-Type -TypeDefinition @'
 using System;
@@ -192,6 +198,110 @@ function Require-BundleFile([string]$RelativePath) {
     return $file
 }
 
+function Get-RemainingBrowserProfiles([string]$TempPath) {
+    # TEMP is unique to this test. Count both legacy profiles and the new managed
+    # root. A slot marker left behind after deleting a folder is also a leak.
+    $count = @(Get-ChildItem -LiteralPath $TempPath -Directory -Force | Where-Object {
+        $_.Name -match '^giveaway-scout-(epic|fanatical)-'
+    }).Count
+    $root = Join-Path $TempPath 'GiveawayScout\WebView2'
+    if (Test-Path -LiteralPath $root) {
+        $count += @(Get-ChildItem -LiteralPath $root -Force).Count
+    }
+    return $count
+}
+
+function Get-BrowserSample([int]$TestId) {
+    # Scope the measurement to descendants of this test. WebView2 can be used
+    # by other applications in the same Windows session.
+    $rows = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -Property ProcessId,ParentProcessId,WorkingSetSize,CommandLine)
+    $ids = [Collections.Generic.HashSet[uint32]]::new()
+    $null = $ids.Add($TestId)
+    $bytes = 0L
+    $disabled = $false
+    do {
+        $count = $ids.Count
+        foreach ($row in $rows) {
+            if ($ids.Contains($row.ParentProcessId) -and $ids.Add($row.ProcessId)) {
+                $bytes += [long]$row.WorkingSetSize
+                if ($row.ParentProcessId -eq $TestId -and $row.CommandLine -match '(?:^|\s)--disable-gpu(?:\s|$)') {
+                    $disabled = $true
+                }
+            }
+        }
+    } while ($count -ne $ids.Count)
+    return @{ bytes = $bytes; disableGpuObserved = $disabled }
+}
+
+function Invoke-WebView2Diagnostics([switch]$EpicProductsOnly) {
+    $executable = Require-BundleFile 'webview2-test.exe'
+    $output = Join-Path $RunDirectory $reportDirectory
+    $env:GIVEAWAY_SCOUT_VM_PROBE = Split-Path -Leaf $RunDirectory
+    $receipt = [ordered]@{
+        runId = $env:GIVEAWAY_SCOUT_VM_PROBE
+        testSha256 = (Get-FileHash -LiteralPath $executable).Hash
+        adapters = @(Get-CimInstance Win32_VideoController -Property Name,DriverVersion | Select-Object Name, DriverVersion)
+        runs = @()
+    }
+    if ($EpicProductsOnly) {
+        $test = 'isolated_webview::tests::epic_products_vm'
+        $modes = @('default')
+        $reads = 2
+        $marker = '\bSCOUT_EPIC_PRODUCTS_OK reads=2(?=\s|$)'
+    } else {
+        $test = 'isolated_webview::tests::webview2_vm_diagnostics'
+        $modes = @('default', 'off')
+        $reads = 50
+        $marker = '\bSCOUT_WEBVIEW2_OK reads=50(?=\s|$)'
+    }
+    $arguments = @('--ignored', '--exact', $test, '--nocapture', '--test-threads=1')
+    foreach ($mode in $modes) {
+        $env:GIVEAWAY_SCOUT_VM_GPU = $mode
+        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = if ($mode -eq 'off') { '--disable-gpu' } else { $null }
+        $path = Join-Path $output $mode
+        $env:GIVEAWAY_SCOUT_VM_REPORT = (New-Item -ItemType Directory -Path $path).FullName
+        $outFile = Join-Path $path 'stdout.log'
+        $errFile = Join-Path $path 'stderr.log'
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $process = Start-Process -FilePath $executable -ArgumentList $arguments -WorkingDirectory $RunDirectory `
+            -WindowStyle Hidden -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru
+        $null = $process.Handle
+        $peak = 0L
+        $disabled = $false
+        $samples = 0
+        try {
+            do {
+                $sample = Get-BrowserSample $process.Id
+                $samples++
+                $peak = [Math]::Max($peak, $sample.bytes)
+                $disabled = $disabled -or $sample.disableGpuObserved
+            } until ($process.WaitForExit(200))
+        } finally {
+            $process.WaitForExit()
+        }
+        $watch.Stop()
+        # A misspelled --exact filter also exits successfully with zero tests.
+        $log = [IO.File]::ReadAllText($outFile, $utf8)
+        $passed = $log -cmatch $marker -and $log -cmatch 'test result: ok\. 1 passed; 0 failed;'
+        $run = [ordered]@{
+            mode = $mode
+            exitCode = $process.ExitCode
+            reads = if ($passed -and $process.ExitCode -eq 0) { $reads } else { 0 }
+            elapsedMs = $watch.ElapsedMilliseconds
+            peakWebView2WorkingSetBytes = $peak
+            samples = $samples
+            disableGpuObserved = $disabled
+            remainingProfiles = Get-RemainingBrowserProfiles $temp
+            stdoutSha256 = (Get-FileHash -LiteralPath $outFile).Hash
+        }
+        $receipt.runs += @($run)
+        [IO.File]::WriteAllText((Join-Path $output 'diagnostic.json'), ($receipt | ConvertTo-Json -Depth 6), $utf8)
+        if ($run.reads -ne $reads -or $run.remainingProfiles -ne 0 -or $peak -le 0 -or $run.elapsedMs -le 0) {
+            throw "WebView2 $mode verification failed. See reports/webview2/$mode and diagnostic.json."
+        }
+    }
+}
+
 Write-RunStatus
 try {
     $temp = Join-Path $RunDirectory 'temp'
@@ -203,6 +313,12 @@ try {
     $env:TMP = $temp
 
     Assert-GuestDesktop
+    if ($Suite -eq 'WebView2Diagnostics') {
+        Invoke-WebView2Diagnostics -EpicProductsOnly:$EpicProductsOnly
+        $status.exitCode = 0
+        $status.state = 'succeeded'
+        exit 0
+    }
     if ($Suite -notin 'FanaticalProbe', 'GpuiUi') { $dotnet = Require-BundleFile 'tools/dotnet/dotnet.exe' }
     if ($Suite -eq 'GpuiUi') {
         $workDirectory = $RunDirectory
@@ -282,7 +398,7 @@ try {
                 focusChanged = $focusChanged
                 newVisibleWindows = $newVisibleWindows
                 # TEMP and TMP point at this run's private directory.
-                remainingProfiles = @(Get-ChildItem -LiteralPath $temp -Directory -Force -Filter 'giveaway-scout-fanatical-*').Count
+                remainingProfiles = Get-RemainingBrowserProfiles $temp
             }
             [IO.File]::WriteAllText((Join-Path $output 'diagnostic.json'), ($receipt | ConvertTo-Json -Depth 12), $utf8)
         }

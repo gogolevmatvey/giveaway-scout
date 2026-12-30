@@ -1,6 +1,8 @@
 use giveaway_scout_core::{
     Database, GameStore, GiveawayItem, GiveawayKind, GiveawaySource, InitialSyncMode,
-    SourceCheckResult, SourceFailure, SourceFailureReason, monitoring::apply_source_feeds_in_batch,
+    SourceCheckResult, SourceFailure, SourceFailureReason, StorageError,
+    apply_source_check_in_batch, apply_supplement_in_batch,
+    monitoring::apply_source_feeds_in_batch,
 };
 use rusqlite::Connection;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
@@ -29,8 +31,12 @@ async fn live_dlc_feeds_parse_without_a_profile() {
 }
 
 fn configure(db: &Database, dlc: bool) {
+    configure_with_mode(db, dlc, InitialSyncMode::NotifyCurrent);
+}
+
+fn configure_with_mode(db: &Database, dlc: bool, mode: InitialSyncMode) {
     let mut settings = db.settings().unwrap();
-    settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
+    settings.initial_sync_mode = Some(mode);
     settings.gamer_power_enabled = true;
     settings.epic_games_country = Some("RU".into());
     settings.epic_games_store_enabled = true;
@@ -243,12 +249,8 @@ fn enabling_dlc_after_initial_sync_does_not_replay_existing_addons() {
     assert_eq!(history.iter().filter(|n| n.is_dlc).count(), 1);
 }
 
-#[test]
-fn epic_catalog_and_weekly_feed_share_one_notification_and_survive_independent_failures() {
-    let mut db = Database::open_in_memory().unwrap();
-    configure(&db, true);
-    let now = OffsetDateTime::now_utc();
-    let epic = |id: &str| GiveawayItem {
+fn epic_offer(id: &str, now: OffsetDateTime) -> GiveawayItem {
+    GiveawayItem {
         source: EPIC,
         store: GameStore::EpicGames,
         source_id: format!(
@@ -258,7 +260,81 @@ fn epic_catalog_and_weekly_feed_share_one_notification_and_survive_independent_f
         url: format!("https://store.epicgames.com/p/game-{id}"),
         details: Some((now + Duration::hours(2)).format(&Rfc3339).unwrap()),
         ..item(id, false)
-    };
+    }
+}
+
+#[test]
+fn epic_supplement_rejects_mismatched_results_before_recording_a_baseline() {
+    let mut db = Database::open_in_memory().unwrap();
+    configure_with_mode(&db, false, InitialSyncMode::Silent);
+    let first = apply_source_check_in_batch(&mut db, success(EPIC, &[]), Some(1)).unwrap();
+    for extra in [
+        SourceCheckResult::default(),
+        success(GP, &[]),
+        success(EPIC, &[item("1", false)]),
+        SourceCheckResult {
+            checked_sources: vec![EPIC, GP],
+            ..Default::default()
+        },
+        SourceCheckResult {
+            checked_sources: vec![EPIC],
+            ..failure(GP)
+        },
+    ] {
+        assert!(matches!(
+            apply_supplement_in_batch(&mut db, first.clone(), extra, EPIC, 1),
+            Err(StorageError::InvalidDiscoveryBatch)
+        ));
+    }
+    let active = success(EPIC, &[epic_offer("1", OffsetDateTime::now_utc())]);
+    let applied = apply_supplement_in_batch(&mut db, first, active, EPIC, 1).unwrap();
+    assert!(applied.new_items.is_empty());
+    assert!(db.notifications().unwrap().is_empty());
+}
+
+#[test]
+fn epic_silent_baseline_advances_on_empty_or_populated_supplement_but_not_failure() {
+    let now = OffsetDateTime::now_utc();
+    for extra in [
+        success(EPIC, &[]),
+        success(EPIC, &[epic_offer("1", now)]),
+        SourceCheckResult {
+            items: vec![epic_offer("partial", now)],
+            ..failure(EPIC)
+        },
+        failure(EPIC),
+    ] {
+        let mut db = Database::open_in_memory().unwrap();
+        configure_with_mode(&db, false, InitialSyncMode::Silent);
+        let first = apply_source_check_in_batch(
+            &mut db,
+            success(EPIC, &[epic_offer("weekly", now)]),
+            Some(1),
+        )
+        .unwrap();
+        let first = apply_supplement_in_batch(&mut db, first, extra, EPIC, 1).unwrap();
+        assert!(first.new_items.is_empty());
+        assert!(db.notifications().unwrap().is_empty());
+        let next = apply_source_check_in_batch(&mut db, success(EPIC, &[]), Some(2)).unwrap();
+        let next = apply_supplement_in_batch(
+            &mut db,
+            next,
+            success(EPIC, &[epic_offer("2", now)]),
+            EPIC,
+            2,
+        )
+        .unwrap();
+        assert_eq!(next.new_items.len(), usize::from(first.failures.is_empty()));
+        assert_eq!(db.notifications().unwrap().len(), next.new_items.len());
+    }
+}
+
+#[test]
+fn epic_products_and_weekly_feed_share_one_notification_and_survive_independent_failures() {
+    let mut db = Database::open_in_memory().unwrap();
+    configure(&db, true);
+    let now = OffsetDateTime::now_utc();
+    let epic = |id: &str| epic_offer(id, now);
     let primary = success(EPIC, &[epic("1")]);
     let result = apply_source_feeds_in_batch(&mut db, primary.clone(), Some(primary), 1).unwrap();
     assert_eq!(result.new_items.len(), 1);
@@ -294,7 +370,7 @@ fn epic_catalog_and_weekly_feed_share_one_notification_and_survive_independent_f
 }
 
 #[test]
-fn vaulted_weekly_offer_and_catalogue_offer_share_only_the_same_product_and_period() {
+fn vaulted_weekly_offer_and_product_offer_share_only_the_same_product_and_period() {
     let start = OffsetDateTime::now_utc() - Duration::hours(2);
     let weekly = GiveawayItem {
         source: EPIC,
@@ -304,24 +380,34 @@ fn vaulted_weekly_offer_and_catalogue_offer_share_only_the_same_product_and_peri
         details: Some((start + Duration::days(1)).format(&Rfc3339).unwrap()),
         ..item("1", false)
     };
-    let catalogue = GiveawayItem {
+    let product = GiveawayItem {
         source_id: format!("publisher:game:{}", start.unix_timestamp()),
         ..weekly.clone()
     };
-    for catalogue_first in [false, true] {
+    for product_first in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("test.db");
         let mut db = Database::open(&path).unwrap();
         configure(&db, false);
         let primary = success(EPIC, std::slice::from_ref(&weekly));
-        let extra = success(EPIC, std::slice::from_ref(&catalogue));
-        let first = if catalogue_first {
-            apply_source_feeds_in_batch(&mut db, failure(EPIC), Some(extra.clone()), 1)
+        let extra = success(EPIC, std::slice::from_ref(&product));
+        let weekly_feed = if product_first {
+            failure(EPIC)
         } else {
-            apply_source_feeds_in_batch(&mut db, primary.clone(), Some(extra.clone()), 1)
+            primary.clone()
+        };
+        let first = apply_source_check_in_batch(&mut db, weekly_feed, Some(1)).unwrap();
+        if !product_first {
+            let pending = db.pending_notifications().unwrap();
+            assert_eq!(pending.len(), 1);
+            db.record_notification_delivered(&pending[0].id).unwrap();
         }
-        .unwrap();
+        let first = apply_supplement_in_batch(&mut db, first, extra.clone(), EPIC, 1).unwrap();
         assert_eq!(first.new_items.len(), 1);
+        assert_eq!(
+            db.pending_notifications().unwrap().len(),
+            usize::from(product_first)
+        );
         let original = db.notifications().unwrap().remove(0);
         db.mark_notification_read(&original.id).unwrap();
         drop(db);

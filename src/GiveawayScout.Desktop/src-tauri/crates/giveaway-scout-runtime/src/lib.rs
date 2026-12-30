@@ -1,7 +1,9 @@
 //! Tauri-independent scheduling, ingestion and notification delivery.
+mod cleanup;
 mod coordinator;
 #[cfg(any(windows, target_os = "linux", test))]
 mod epic_catalog;
+mod epic_products;
 mod epic_region_checks;
 mod epic_regions;
 mod epic_repairs;
@@ -23,7 +25,9 @@ pub mod logging;
 pub mod operations;
 mod redirects;
 mod steam_checks;
+mod steam_news;
 mod steam_pics;
+mod url_batch;
 pub mod usage_statistics;
 
 /// Re-check at the point of use. Installing a reader does not require restarting
@@ -41,7 +45,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -51,7 +55,10 @@ use giveaway_scout_core::{
     MonitoringOutcome, NotificationRecord, PageFetcher, SourceCheckResult, SourceFailure,
     SourceFailureReason, SourceStatus, check_source_in_region,
     dispatch_pending_notifications_with_settings,
-    monitoring::{GamesForFarmCheck, apply_source_feeds_in_batch, check_dlc_feed},
+    monitoring::{
+        FeedCache, FeedUpdate, GamesForFarmCheck, apply_source_feeds_in_batch, check_dlc_feed,
+    },
+    steam_offers::SteamCatalog,
     steam_store_app_id,
 };
 use serde::Serialize;
@@ -61,8 +68,9 @@ use tokio::{
     task::JoinHandle,
 };
 
+use coordinator::{CheckIssue, Coordinator, PreferredCheck, RunToken};
 pub use coordinator::{CheckStartResult, enabled as source_enabled};
-use coordinator::{Coordinator, PreferredCheck, RunToken};
+use epic_products::{EpicBatch, EpicStep, Weekly};
 use epic_region_checks::EpicRegionChecks;
 use epic_regions::EpicRegionLookup;
 pub use giveaway_scout_core::GiveawaySource;
@@ -81,6 +89,10 @@ pub type FanaticalSource = fn() -> Pin<
 
 /// Object-safe boundary used by the native fixture harness and runtime tests.
 pub trait SourceFetcher: Send + Sync {
+    // Custom sources supply their own parsed lists and must never fall back to live HTTP.
+    fn aggregator_http(&self) -> Option<&HttpPageFetcher> {
+        None
+    }
     // Fixture transports must never reach live Steam servers.
     fn steam_pages(&self) -> Option<&HttpPageFetcher> {
         None
@@ -91,10 +103,6 @@ pub trait SourceFetcher: Send + Sync {
         None
     }
 
-    fn epic_catalog(&self, _country: String) -> Option<SourceFuture<'_>> {
-        None
-    }
-
     fn check_games_for_farm<'a>(&'a self, _pages: &'a mut GamesForFarmCheck) -> SourceFuture<'a> {
         self.check(GiveawaySource::GamesForFarm, None)
     }
@@ -102,12 +110,14 @@ pub trait SourceFetcher: Send + Sync {
 
 struct PageFetcherAdapter<F> {
     pages: F,
-    steam_pages: Option<HttpPageFetcher>,
-    live_catalog: bool,
+    http: Option<HttpPageFetcher>,
 }
 impl<F: PageFetcher + Send + Sync> SourceFetcher for PageFetcherAdapter<F> {
+    fn aggregator_http(&self) -> Option<&HttpPageFetcher> {
+        self.http.as_ref()
+    }
     fn steam_pages(&self) -> Option<&HttpPageFetcher> {
-        self.steam_pages.as_ref()
+        self.http.as_ref()
     }
     fn check(&self, source: GiveawaySource, epic_country: Option<String>) -> SourceFuture<'_> {
         Box::pin(async move {
@@ -122,34 +132,6 @@ impl<F: PageFetcher + Send + Sync> SourceFetcher for PageFetcherAdapter<F> {
     fn dlc_feed(&self, source: GiveawaySource) -> Option<SourceFuture<'_>> {
         Some(Box::pin(check_dlc_feed(&self.pages, source)))
     }
-
-    fn epic_catalog(&self, _country: String) -> Option<SourceFuture<'_>> {
-        if !self.live_catalog || !browser_available() {
-            return None;
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        return None;
-        #[cfg(any(windows, target_os = "linux"))]
-        Some(Box::pin(async move {
-            let source = GiveawaySource::EpicGamesStore;
-            let mut result = SourceCheckResult {
-                checked_sources: vec![source],
-                ..Default::default()
-            };
-            match tokio::time::timeout(Duration::from_secs(90), epic_catalog::check(&_country))
-                .await
-            {
-                Ok(Ok(items)) => result.items = items,
-                Ok(Err(failure)) => result.failures.push(failure),
-                Err(_) => result.failures.push(SourceFailure {
-                    source,
-                    reason: SourceFailureReason::EpicCatalogUnavailable,
-                    message: "Epic catalog timed out".into(),
-                }),
-            }
-            result
-        }))
-    }
 }
 
 pub fn source_fetcher<F: PageFetcher + Send + Sync + 'static>(
@@ -157,8 +139,7 @@ pub fn source_fetcher<F: PageFetcher + Send + Sync + 'static>(
 ) -> Arc<dyn SourceFetcher> {
     Arc::new(PageFetcherAdapter {
         pages: fetcher,
-        steam_pages: None,
-        live_catalog: false,
+        http: None,
     })
 }
 
@@ -189,9 +170,8 @@ impl RuntimeDependencies {
                 )
                 .map(|pages| {
                     Arc::new(PageFetcherAdapter {
-                        steam_pages: Some(pages.clone()),
+                        http: Some(pages.clone()),
                         pages,
-                        live_catalog: true,
                     }) as Arc<dyn SourceFetcher>
                 })
                 .map_err(|error| error.to_string())
@@ -267,6 +247,8 @@ pub enum RunMode {
 #[serde(rename_all = "camelCase")]
 pub struct SourceCompletion {
     pub source: GiveawaySource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steam_news_catch_up_pending: Option<bool>,
     pub outcome: Result<MonitoringOutcome, String>,
     pub unresolved_links: u64,
     pub delivery: DeliveryReport,
@@ -286,7 +268,18 @@ pub struct RunReport {
     pub interrupted: bool,
 }
 
+/// Dropped with the last worker of a single scheduler launch.
+#[derive(Default)]
+struct RequestBatch {
+    manual: bool,
+    catalog: SteamCatalog,
+    urls: url_batch::UrlBatch,
+}
+
 struct CompletedCheck {
+    news: Option<steam_news::Scan>,
+    feeds: [FeedUpdate; 2],
+    epic_step: EpicStep,
     token: RunToken,
     steam: Option<steam_checks::SteamBatch>,
     epic_history: Option<epic_repairs::HistoryEvidence>,
@@ -312,6 +305,7 @@ fn is_waiting(check: PreferredCheck, active: PreferredChecks, now: Instant) -> b
 /// runtime and all users of `database` have been dropped.
 pub struct Runtime {
     database: SharedDatabase,
+    feeds: FeedCache,
     steam_cache: Mutex<Arc<steam_checks::PackageCache>>,
     dependencies: RuntimeDependencies,
     fetcher: Mutex<Arc<dyn SourceFetcher>>,
@@ -356,6 +350,9 @@ impl Runtime {
             )
         };
         let fetcher = (dependencies.fetcher_factory)(&settings)?;
+        // Recover interrupted WebView2 sessions even if both sources are now disabled.
+        #[cfg(all(windows, not(test)))]
+        isolated_webview::start_cleanup();
         let mut redirects = RedirectPipeline::new(
             database.clone(),
             dependencies.resolver.clone(),
@@ -371,6 +368,7 @@ impl Runtime {
         let (completions, completion_receiver) = mpsc::unbounded_channel();
         Ok(Arc::new(Self {
             database,
+            feeds: FeedCache::default(),
             steam_cache: Mutex::default(),
             dependencies,
             fetcher: Mutex::new(fetcher),
@@ -456,6 +454,16 @@ impl Runtime {
         self.start_source_checks(true)
     }
 
+    /// Installation unblocks Fanatical. Do not disturb the normal Epic
+    /// schedule or trigger a manual refresh of unrelated sources.
+    #[cfg(target_os = "linux")]
+    pub fn browser_installed(&self) {
+        if let Ok(mut coordinator) = self.coordinator.lock() {
+            coordinator.request_retry_confirmation(GiveawaySource::Fanatical, Instant::now());
+            self.schedule_changed.notify_one();
+        }
+    }
+
     pub fn clear_giveaway_data(&self) -> Result<(), String> {
         let _guard = self
             .data_operation
@@ -472,6 +480,7 @@ impl Runtime {
             .lock()
             .map_err(|_| "monitor status lock is unavailable")?;
         coordinator.reset(Instant::now());
+        self.feeds.clear();
         let mut database = self
             .database
             .lock()
@@ -573,6 +582,7 @@ impl Runtime {
         let mut epic_not_before = Instant::now();
         let mut gog_retry = None;
         let mut gog_not_before = Instant::now();
+        let mut cleanup_not_before = Instant::now();
         if mode == RunMode::Once && !self.stop_requested.load(Ordering::Acquire) {
             self.start_source_checks(true)?;
         }
@@ -664,14 +674,19 @@ impl Runtime {
             } else if gog_retry.is_none() && gog_due.is_some_and(|at| at <= now) {
                 gog_retry = Some(Box::pin(self.retry_gog()));
             }
-            if mode == RunMode::Once
-                && !running
-                && !release_due
+            // Let the first checks refresh the profile before considering old
+            // records. One-shot CLI runs and monitors with no enabled sources
+            // also reach this idle point.
+            let idle = !running
+                && waiting.is_empty()
                 && retry.is_none()
                 && steam_retry.is_none()
                 && epic_retry.is_none()
-                && gog_retry.is_none()
-            {
+                && gog_retry.is_none();
+            if idle && now >= cleanup_not_before {
+                cleanup_not_before = self.check_cleanup().await;
+            }
+            if mode == RunMode::Once && idle {
                 return Ok(report);
             }
             let delivery_deadline = waiting.values().map(|check| check.deadline).min();
@@ -683,6 +698,7 @@ impl Runtime {
                 .chain(steam_due.filter(|_| steam_retry.is_none()))
                 .chain(epic_due.filter(|_| epic_retry.is_none()))
                 .chain(gog_due.filter(|_| gog_retry.is_none()))
+                .chain(idle.then_some(cleanup_not_before))
                 .min()
                 .map_or(Duration::from_secs(60), |due| {
                     due.saturating_duration_since(Instant::now())
@@ -850,7 +866,17 @@ impl Runtime {
             }
             (report, launches)
         };
+        let mut batch = EpicBatch::new(self, &launches);
+        if launches.is_empty() {
+            return Ok(report);
+        }
+        let requests = Arc::new(RequestBatch {
+            manual,
+            ..Default::default()
+        });
         for launch in launches {
+            let requests = requests.clone();
+            let (listings, products) = batch.for_source(launch.token.source);
             let settings = settings.clone();
             let fetcher = fetcher.clone();
             let sender = self.completions.clone();
@@ -864,9 +890,19 @@ impl Runtime {
                 tokio::select! {
                     biased;
                     () = launch.cancel.notified() => {},
-                    completed = runtime.fetch_check(fetcher.as_ref(), launch.token, launch.epic_country, &settings) => {
-                        let _ = sender.send(completed);
-                    }
+                    () = async {
+                        if let Some(products) = products {
+                            let started = Instant::now();
+                            runtime.run_epic_products(fetcher.as_ref(), launch.token, &settings, products).await;
+                            log::debug!("Epic product check batch={} elapsed_ms={}", launch.token.batch, started.elapsed().as_millis());
+                        } else {
+                            let mut completed = runtime.fetch_check(fetcher.as_ref(), launch.token, launch.epic_country, &settings, &requests).await;
+                            if let Some(listings) = listings {
+                                completed.epic_step = EpicStep::Listings(listings);
+                            }
+                            let _ = sender.send(completed);
+                        }
+                    } => {}
                 }
             });
         }
@@ -883,30 +919,40 @@ impl Runtime {
         token: RunToken,
         epic_country: Option<String>,
         settings: &AppSettings,
+        requests: &RequestBatch,
     ) -> CompletedCheck {
+        let started = Instant::now();
+        let shared = AtomicUsize::new(0);
         let source = token.source;
+        if source == GiveawaySource::SteamNews {
+            return self
+                .check_steam_news(fetcher, token, settings, &requests.catalog)
+                .await;
+        }
         let packages = settings.steam_notifications_enabled && settings.steam_country.is_some();
         let dlc_enabled = settings.dlc_notifications_enabled;
-        let extra = match source {
-            GiveawaySource::EpicGamesStore => epic_country
-                .clone()
-                .and_then(|country| fetcher.epic_catalog(country)),
-            GiveawaySource::GamerPower | GiveawaySource::FreeSteamKeys
-                if dlc_enabled || packages =>
-            {
-                fetcher.dlc_feed(source)
-            }
-            _ => None,
-        };
+        let aggregator = matches!(
+            source,
+            GiveawaySource::FreeSteamKeys | GiveawaySource::GamerPower
+        );
+        let http = fetcher.aggregator_http().filter(|_| aggregator);
+        let [mut main_update, mut dlc_update]: [FeedUpdate; 2] = Default::default();
         let mut games_for_farm = None;
         let mut ended_fanatical = Vec::new();
         let primary = async {
+            if let Some(http) = http {
+                let (result, update) = self.feeds.check(http, source, false, requests.manual).await;
+                main_update = update;
+                return result;
+            }
             match source {
                 GiveawaySource::SteamDb => {
                     if let Some(http) = fetcher.steam_pages() {
-                        giveaway_scout_core::check_steam_db_with_dlc(
+                        giveaway_scout_core::monitoring::check_steam_db_in_batch(
                             http,
                             settings.steam_country.as_deref().unwrap_or_default(),
+                            &requests.catalog,
+                            &shared,
                         )
                         .await
                     } else {
@@ -930,7 +976,16 @@ impl Runtime {
         let (result, extra, epic_history) = tokio::join!(
             primary,
             async {
-                match extra {
+                if !aggregator || !(dlc_enabled || packages) {
+                    return None;
+                }
+                if let Some(http) = http {
+                    let (result, update) =
+                        self.feeds.check(http, source, true, requests.manual).await;
+                    dlc_update = update;
+                    return Some(result);
+                }
+                match fetcher.dlc_feed(source) {
                     Some(check) => Some(check.await),
                     None => None,
                 }
@@ -943,22 +998,26 @@ impl Runtime {
                 }
             }
         );
-        let (mut result, mut unresolved_links) = self.redirects.prepare_source_check(result).await;
+        let (mut result, mut unresolved_links) = self
+            .redirects
+            .prepare_source_check_in_batch(result, &requests.urls, &shared)
+            .await;
         let (_, gog) = tokio::join!(
             self.prepare_epic_regions(&result),
-            self.prepare_gog(source, &result, settings)
+            self.prepare_gog(source, &result, settings, &requests.urls, &shared)
         );
         let mut supplement = if let Some(mut extra) = extra {
-            if !dlc_enabled && source != GiveawaySource::EpicGamesStore {
+            if !dlc_enabled {
                 extra
                     .items
                     .retain(|i| i.store == GameStore::Steam && !i.mobile_platforms.is_mobile());
             }
-            let (extra, count) = self.redirects.prepare_source_check(extra).await;
+            let (extra, count) = self
+                .redirects
+                .prepare_source_check_in_batch(extra, &requests.urls, &shared)
+                .await;
             unresolved_links += count;
-            if source != GiveawaySource::EpicGamesStore {
-                self.prepare_epic_regions(&extra).await;
-            }
+            self.prepare_epic_regions(&extra).await;
             Some(extra)
         } else {
             None
@@ -974,13 +1033,28 @@ impl Runtime {
                 supplement.as_mut()
             };
             if let Some(feed) = feed {
-                steam = self.prepare_steam(pages, settings, feed, false).await;
+                steam = self
+                    .prepare_steam(pages, settings, feed, false, &requests.catalog, &shared)
+                    .await;
             }
         }
         if source == GiveawaySource::SteamDb {
             result.items.retain(|i| !i.is_dlc);
         }
+        let feeds = [main_update, dlc_update];
+        log::debug!(
+            "Source {source:?} batch={} feed_full={} feed_304={} feed_bytes={} shared_lookups={} elapsed_ms={}",
+            token.batch,
+            feeds.iter().filter(|update| update.full()).count(),
+            feeds.iter().map(|u| u.not_modified).sum::<usize>(),
+            feeds.iter().map(|u| u.bytes).sum::<usize>(),
+            shared.load(Ordering::Relaxed),
+            started.elapsed().as_millis()
+        );
         CompletedCheck {
+            news: None,
+            feeds,
+            epic_step: EpicStep::Single,
             steam,
             epic_history,
             gog,
@@ -1011,7 +1085,7 @@ impl Runtime {
         // Even a Steam-only worker may be checking previously pending Epic
         // notifications. Cancel that part without cancelling the Steam feed.
         let changed = self.epic_filter_changed.notified();
-        let (urls, timeout) = {
+        let (links, urls, timeout) = {
             let Ok(database) = self.database.lock() else {
                 return;
             };
@@ -1021,7 +1095,9 @@ impl Runtime {
             if !settings.epic_games_notifications_enabled || settings.epic_games_country.is_none() {
                 return;
             }
-            let mut urls: Vec<_> = result
+            let targeted =
+                settings.epic_games_store_enabled && self.epic_regions.supports_products();
+            let (links, ordinary): (Vec<_>, Vec<_>) = result
                 .items
                 .iter()
                 .filter(|item| {
@@ -1037,24 +1113,31 @@ impl Runtime {
                                     redirects::retry_due(entry.retry_after_utc.as_deref())
                                 }))
                 })
-                .map(|item| item.url.clone())
-                .collect();
+                .partition(|item| targeted && epic_products::is_listing(item));
+            let links: Vec<_> = links.into_iter().map(|item| item.url.clone()).collect();
+            let mut urls: Vec<_> = ordinary.into_iter().map(|item| item.url.clone()).collect();
             if let Ok(pending) = database.pending_notifications() {
                 urls.extend(
                     pending
                         .into_iter()
                         .filter(|record| {
-                            record.store == GameStore::EpicGames && record.kind == "giveaway"
+                            record.store == GameStore::EpicGames
+                                && record.kind == "giveaway"
+                                && !(targeted
+                                    && record.origin_source == Some(GiveawaySource::EpicGamesStore))
                         })
                         .map(|record| record.url),
                 );
             }
-            (urls, settings.http_timeout_seconds)
+            (links, urls, settings.http_timeout_seconds)
         };
         tokio::select! {
             biased;
             () = changed => {},
-            () = self.epic_regions.prepare(urls, timeout) => {},
+            _ = async { tokio::join!(
+                self.epic_regions.prepare_links(&links),
+                self.epic_regions.prepare(urls, timeout)
+            ) } => {}
         }
     }
 
@@ -1127,59 +1210,88 @@ impl Runtime {
         if !coordinator.accepts(completed.token) {
             return Ok(None);
         }
+        // Keep the source running between the weekly result and the product
+        // response. Neither a second schedule nor a second primary ingestion
+        // is needed, even for one-shot CLI checks.
+        let mut early_delivery = DeliveryReport::default();
+        let mut weekly_ack = None;
+        let resume_archive = completed.news.as_ref().is_some_and(|news| news.more);
+        let partial_news = completed.news.as_ref().is_some_and(|news| news.partial);
         let result = match self.database.lock() {
-            Ok(mut database) => match database.settings() {
-                Ok(settings) if !coordinator::enabled(&settings, completed.token.source) => {
-                    return Ok(None);
-                }
-                // Settings can commit before reconfigure cancels mixed workers.
-                // Their old responses must not consume a new store baseline.
-                Ok(settings)
-                    if completed.token.source.exclusive_store().is_none()
-                        && coordinator.stores_changed(&settings) =>
-                {
-                    return Ok(None);
-                }
-                Ok(settings)
-                    if completed.token.source == GiveawaySource::EpicGamesStore
-                        && settings.epic_games_country != completed.epic_country =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => Err(error.to_string()),
-                Ok(settings) => {
-                    let mut source_result = completed.result;
-                    if settings.gog_notifications_enabled
-                        && let Some(evidence) = completed.gog
-                        && let Err(error) = evidence.save(&database)
-                    {
-                        log::warn!("Failed to save GOG evidence: {error}");
+            Ok(mut database) => {
+                match database.settings() {
+                    Ok(settings) if !coordinator::enabled(&settings, completed.token.source) => {
+                        return Ok(None);
                     }
-                    let mut supplement = completed.supplement.filter(|_| {
-                        completed.token.source == GiveawaySource::EpicGamesStore
-                            || settings.dlc_notifications_enabled
-                    });
-                    let country = settings
-                        .epic_games_country
-                        .as_deref()
-                        .filter(|_| settings.epic_games_notifications_enabled);
-                    for feed in std::iter::once(&mut source_result).chain(supplement.iter_mut()) {
-                        feed.items.retain(|item| {
-                            item.store != GameStore::EpicGames
-                                || item.kind != GiveawayKind::Giveaway
-                                || item.source == GiveawaySource::EpicGamesStore
-                                || !self.epic_regions.blocked(&item.url, country)
+                    // Settings can commit before reconfigure cancels mixed workers.
+                    // Their old responses must not consume a new store baseline.
+                    Ok(settings)
+                        if completed.token.source.exclusive_store().is_none()
+                            && coordinator.stores_changed(&settings) =>
+                    {
+                        return Ok(None);
+                    }
+                    Ok(settings)
+                        if completed.token.source == GiveawaySource::EpicGamesStore
+                            && settings.epic_games_country != completed.epic_country =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(error) => Err(error.to_string()),
+                    Ok(settings) if completed.token.source == GiveawaySource::SteamNews => {
+                        if let Some(news) = completed.news {
+                            if settings.steam_country.as_deref() != Some(&news.country) {
+                                return Ok(None);
+                            }
+                            news.apply(&mut database, completed.result.failures)
+                        } else {
+                            Ok(MonitoringOutcome {
+                                check_performed: true,
+                                failures: completed.result.failures,
+                                ..Default::default()
+                            })
+                        }
+                    }
+                    Ok(settings) => {
+                        let mut source_result = completed.result;
+                        if settings.gog_notifications_enabled
+                            && let Some(evidence) = completed.gog
+                            && let Err(error) = evidence.save(&database)
+                        {
+                            log::warn!("Failed to save GOG evidence: {error}");
+                        }
+                        let mut supplement = completed.supplement.filter(|_| {
+                            completed.token.source == GiveawaySource::EpicGamesStore
+                                || settings.dlc_notifications_enabled
                         });
-                    }
-                    // Settle wrapper identities before matching local offers.
-                    // Otherwise an old unresolved post could attach by title.
-                    if let Some(evidence) = &completed.epic_history
-                        && let Err(error) = evidence.cache_links(&database)
-                    {
-                        log::warn!("Failed to cache Epic history links: {error}");
-                    }
-                    let mut request_epic = false;
-                    source_result
+                        let country = settings
+                            .epic_games_country
+                            .as_deref()
+                            .filter(|_| settings.epic_games_notifications_enabled);
+                        let mut filtered = Vec::new();
+                        for feed in std::iter::once(&mut source_result).chain(supplement.iter_mut())
+                        {
+                            feed.items.retain(|item| {
+                                if item.store == GameStore::EpicGames
+                                    && item.kind == GiveawayKind::Giveaway
+                                    && item.source != GiveawaySource::EpicGamesStore
+                                    && self.epic_regions.blocked(&item.url, country)
+                                {
+                                    filtered.push(item.clone());
+                                    return false;
+                                }
+                                true
+                            });
+                        }
+                        // Settle wrapper identities before matching local offers.
+                        // Otherwise an old unresolved post could attach by title.
+                        if let Some(evidence) = &completed.epic_history
+                            && let Err(error) = evidence.cache_links(&database)
+                        {
+                            log::warn!("Failed to cache Epic history links: {error}");
+                        }
+                        let mut request_epic = false;
+                        source_result
                         .items
                         .iter()
                         .chain(supplement.iter().flat_map(|feed| &feed.items))
@@ -1229,12 +1341,69 @@ impl Runtime {
                                     true,
                                 )?;
                             }
-                            let mut outcome = apply_source_feeds_in_batch(
-                                &mut database,
-                                source_result,
-                                supplement,
-                                completed.token.batch,
-                            )?;
+                            let mut outcome = match completed.epic_step {
+                                EpicStep::Products(weekly, decisions) => {
+                                    early_delivery = weekly.delivery;
+                                    // Technical link failures are diagnostic only. They
+                                    // must neither mask a weekly error nor turn a healthy
+                                    // weekly feed into a partial source or a failed CLI run.
+                                    let weekly_errors = weekly.outcome.failures.len();
+                                    for failure in &source_result.failures {
+                                        log::warn!("Epic product verification: {:?}: {}", failure.reason, failure.message);
+                                    }
+                                    let mut outcome = giveaway_scout_core::monitoring::apply_supplement_in_batch(
+                                        &mut database,
+                                        weekly.outcome,
+                                        source_result,
+                                        GiveawaySource::EpicGamesStore,
+                                        completed.token.batch,
+                                    )?;
+                                    outcome.failures.truncate(weekly_errors);
+                                    if let Some(country) = country {
+                                        outcome.new_items.extend(database.settle_epic_products(country, &decisions)?);
+                                    }
+                                    outcome
+                                }
+                                step => {
+                                    let listings = match step {
+                                        EpicStep::Listings(sender) => {
+                                            let urls = source_result
+                                                .items
+                                                .iter()
+                                                .filter(|item| epic_products::is_listing(item))
+                                                .filter_map(|item| {
+                                                    self.epic_regions.product_url(&item.url)
+                                                })
+                                                .collect::<Vec<_>>();
+                                            Some((sender, urls))
+                                        }
+                                        EpicStep::Weekly(ack) => {
+                                            weekly_ack = Some(ack);
+                                            None
+                                        }
+                                        _ => None,
+                                    };
+                                    let mut outcome = apply_source_feeds_in_batch(
+                                        &mut database,
+                                        source_result,
+                                        supplement,
+                                        completed.token.batch,
+                                    )?;
+                                    database.observe_filtered_publications(&filtered)?;
+                                    if let Some(country) = country
+                                        && self.epic_regions.supports_products()
+                                        && settings.allows_source(GiveawaySource::EpicGamesStore)
+                                        && matches!(completed.token.source, GiveawaySource::GamerPower | GiveawaySource::GiveeClub)
+                                        && outcome.failures.is_empty()
+                                    {
+                                        outcome.new_items.extend(database.publish_unresolved_epic_links(country, completed.token.source)?);
+                                    }
+                                    if let Some((sender, urls)) = listings {
+                                        let _ = sender.send((completed.token.source, urls));
+                                    }
+                                    outcome
+                                }
+                            };
                             outcome.new_items.extend(grants);
                             if request_epic
                                 && !outcome
@@ -1253,17 +1422,49 @@ impl Runtime {
                             Ok(outcome)
                         })
                         .map_err(|error| error.to_string())
+                    }
                 }
-            },
+            }
             Err(_) => Err("database lock is unavailable".to_owned()),
         };
-        let failure = match &result {
-            Ok(outcome) => outcome.failures.first().cloned(),
-            Err(message) => Some(SourceFailure {
+        if result.is_ok() {
+            for update in completed.feeds {
+                self.feeds.accept(update);
+            }
+        }
+        if let Some(ack) = weekly_ack
+            && let Ok(outcome) = result
+        {
+            drop(coordinator);
+            let (delivery, error) = self.deliver_pending(|record| {
+                record.origin_source == Some(GiveawaySource::EpicGamesStore)
+                    && outcome
+                        .new_items
+                        .iter()
+                        .any(|item| record.tracking_key.as_deref() == Some(&item.tracking_key()))
+            });
+            self.emit(RuntimeEvent::HistoryChanged);
+            if self.dependencies.fail_on_delivery_error
+                && let Some(error) = error
+            {
+                return Err(error);
+            }
+            let _ = ack.send(Weekly { outcome, delivery });
+            return Ok(None);
+        }
+        let issue = match &result {
+            Ok(outcome) => outcome.failures.first().cloned().map(|failure| {
+                if partial_news {
+                    CheckIssue::Warning(failure)
+                } else {
+                    CheckIssue::Error(failure)
+                }
+            }),
+            Err(message) => Some(CheckIssue::Error(SourceFailure {
                 source: completed.token.source,
                 message: message.clone(),
                 reason: SourceFailureReason::Unknown,
-            }),
+            })),
         };
         let new_items = result
             .as_ref()
@@ -1312,11 +1513,14 @@ impl Runtime {
         }
         coordinator.finish(
             completed.token,
-            failure,
+            issue,
             new_items,
             completed.unresolved_links,
             now,
         );
+        if result.is_ok() && resume_archive {
+            coordinator.resume_archive(now);
+        }
         self.persist_source_states(coordinator.states());
         let active_preferred = coordinator.active_preferred_checks();
         drop(coordinator);
@@ -1325,7 +1529,7 @@ impl Runtime {
             active_preferred.contains(&Some(*check))
                 && (now < check.deadline || ready_preferred.contains(&Some(*check)))
         });
-        let (delivery, delivery_error) = if result.is_ok() || waiting.len() < before {
+        let (mut delivery, delivery_error) = if result.is_ok() || waiting.len() < before {
             self.deliver_pending(|record| {
                 matches!(
                     record.origin_source,
@@ -1338,11 +1542,18 @@ impl Runtime {
         } else {
             (DeliveryReport::default(), None)
         };
+        delivery.attempted += early_delivery.attempted;
+        delivery.delivered += early_delivery.delivered;
+        delivery.skipped += early_delivery.skipped;
+        delivery.failed += early_delivery.failed;
         for (level, message) in check_result_diagnostics(&result) {
             log::log!(level, "{message}");
         }
         let result = SourceCompletion {
             source: completed.token.source,
+            steam_news_catch_up_pending: (completed.token.source == GiveawaySource::SteamNews
+                && result.is_ok())
+            .then_some(resume_archive),
             outcome: result,
             unresolved_links: completed.unresolved_links,
             delivery,
@@ -1411,6 +1622,7 @@ pub fn source_failure_description(failure: &SourceFailure) -> String {
         GiveawaySource::GamerPower => "GamerPower",
         GiveawaySource::EpicGamesStore => "Epic Games Store",
         GiveawaySource::SteamDb => "SteamDB",
+        GiveawaySource::SteamNews => "Steam News",
         GiveawaySource::Fanatical => "Fanatical",
     };
     let mut message = String::with_capacity(failure.message.len());

@@ -1,9 +1,79 @@
 use super::*;
-use crate::format::{describe, failure, name, stamp};
+use crate::format::{describe, failure, name, stamp, warning};
+use giveaway_scout_core::{SourceFailure, SourceStatus};
 
 const TEXT: u32 = 0xe7ebf5;
 const SUB: u32 = 0xb2bbcd;
 const WEAK: u32 = 0xaeb6c8;
+const WARNING: u32 = 0xffd085;
+
+fn visible_warning(status: &SourceStatus, enabled: bool) -> Option<&SourceFailure> {
+    if enabled
+        && status.source != GiveawaySource::EpicGamesStore
+        && status.phase == SourcePhase::Ok
+        && status.last_error.is_none()
+    {
+        status.last_warning.as_ref()
+    } else {
+        None
+    }
+}
+
+struct MonitorSummary {
+    failed: usize,
+    partial: usize,
+    label: &'static str,
+    indicator: u32,
+}
+
+fn monitor_summary(
+    list: &[SourceStatus],
+    settings: &AppSettings,
+    backend_error: bool,
+    fanatical_waiting: bool,
+) -> MonitorSummary {
+    let failed = list
+        .iter()
+        .filter(|s| {
+            s.phase == SourcePhase::Error
+                && !(fanatical_waiting && s.source == GiveawaySource::Fanatical)
+        })
+        .count();
+    let partial = list
+        .iter()
+        .filter(|s| {
+            (fanatical_waiting && s.source == GiveawaySource::Fanatical)
+                || visible_warning(s, settings.allows_source(s.source)).is_some()
+        })
+        .count();
+    let indicator = if failed > 0 || backend_error {
+        0xdf5b66
+    } else if partial > 0 {
+        0xdda946
+    } else {
+        0x3fb27f
+    };
+    let label = if settings.initial_sync_mode.is_none() {
+        "statusWaitingInitialMode"
+    } else if list.iter().any(|s| s.phase == SourcePhase::Checking) {
+        "statusChecking"
+    } else if failed > 0 {
+        "statusPartial"
+    } else if backend_error {
+        "statusUnavailable"
+    } else if partial > 0 {
+        "statusWarning"
+    } else {
+        "statusActive"
+    };
+    MonitorSummary {
+        failed,
+        partial,
+        label,
+        indicator,
+    }
+}
+
 fn text(value: impl Into<SharedString>, size: f32, lh: f32, color: u32, bold: bool) -> Div {
     div()
         .text_size(px(size))
@@ -69,6 +139,7 @@ fn set_source(v: &mut AppSettings, s: GiveawaySource, on: bool) {
     use GiveawaySource::*;
     *match s {
         SteamDb => &mut v.steam_db_enabled,
+        SteamNews => &mut v.steam_news_enabled,
         FreeSteamKeys => &mut v.free_steam_keys_enabled,
         GamerPower => &mut v.gamer_power_enabled,
         GiveeClub => &mut v.givee_club_enabled,
@@ -79,13 +150,17 @@ fn set_source(v: &mut AppSettings, s: GiveawaySource, on: bool) {
     } = on;
 }
 impl Scout {
-    pub(super) fn visit(&mut self, id: &str, mark: bool, cx: &mut Context<Self>) {
-        let res = if mark {
-            self.backend.mark(id)
-        } else {
-            self.backend.open(id)
-        };
-        self.error = res.err().unwrap_or_default();
+    fn fanatical_waiting(&self) -> bool {
+        cfg!(target_os = "linux")
+            && !self.backend.browser
+            && self
+                .backend
+                .settings
+                .allows_source(GiveawaySource::Fanatical)
+    }
+
+    pub(super) fn visit(&mut self, id: &str, action: HistoryAction, cx: &mut Context<Self>) {
+        self.error = self.backend.visit(id, action).err().unwrap_or_default();
         cx.notify();
     }
     pub(super) fn run_check(&mut self, cx: &mut Context<Self>) {
@@ -97,11 +172,24 @@ impl Scout {
         if self.backend.saving || self.backend.settings.source_blocked_by_store(s).is_some() {
             return;
         }
+        let on = !self.backend.settings.allows_source(s);
+        #[cfg(target_os = "linux")]
+        if on && self.offer_chromium(settings::ChromiumAction::Enable(s), cx) {
+            return;
+        }
+        self.apply_home_source(s, on, cx)
+    }
+    pub(super) fn apply_home_source(
+        &mut self,
+        s: GiveawaySource,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mut value = self.backend.settings.clone();
-        let on = !value.allows_source(s);
         if on
             && ((s == GiveawaySource::EpicGamesStore && value.epic_games_country.is_none())
-                || (s == GiveawaySource::SteamDb && value.steam_country.is_none()))
+                || (matches!(s, GiveawaySource::SteamDb | GiveawaySource::SteamNews)
+                    && value.steam_country.is_none()))
         {
             self.open_settings(cx);
             set_source(&mut self.draft, s, true);
@@ -115,20 +203,27 @@ impl Scout {
     }
     fn status(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let list = &self.backend.statuses;
-        let failed = list
-            .iter()
-            .filter(|s| s.phase == SourcePhase::Error)
-            .count();
-        let checking = list.iter().any(|s| s.phase == SourcePhase::Checking);
+        let summary = monitor_summary(
+            list,
+            &self.backend.settings,
+            self.backend.error.is_some(),
+            self.fanatical_waiting(),
+        );
         let last = list
             .iter()
             .filter_map(|s| s.last_successful_check_utc.as_deref())
             .max();
         let mut notes = Vec::new();
-        if failed > 0 {
+        if summary.failed > 0 {
             notes.push(
                 self.t("sourceProblemCount")
-                    .replace("{{count}}", &failed.to_string()),
+                    .replace("{{count}}", &summary.failed.to_string()),
+            );
+        }
+        if summary.partial > 0 {
+            notes.push(
+                self.t("sourceWarningCount")
+                    .replace("{{count}}", &summary.partial.to_string()),
             );
         }
         if let Some(path) = &self.backend.recovery {
@@ -148,18 +243,7 @@ impl Scout {
         if !self.error.is_empty() && self.screen == Screen::Home {
             notes.push(self.error.clone());
         }
-        let bad = failed > 0 || self.backend.error.is_some();
-        let label = self.t(if self.backend.settings.initial_sync_mode.is_none() {
-            "statusWaitingInitialMode"
-        } else if checking {
-            "statusChecking"
-        } else if failed > 0 {
-            "statusPartial"
-        } else if bad {
-            "statusUnavailable"
-        } else {
-            "statusActive"
-        });
+        let label = self.t(summary.label);
         let mut title = row()
             .flex_wrap()
             .gap_x(px(12.))
@@ -198,7 +282,7 @@ impl Scout {
                     .flex_shrink_0()
                     .size(px(9.))
                     .rounded_full()
-                    .bg(rgb(if bad { 0xdf5b66 } else { 0x3fb27f }))
+                    .bg(rgb(summary.indicator))
                     .child(
                         div()
                             .absolute()
@@ -206,7 +290,7 @@ impl Scout {
                             .top(px(-4.))
                             .rounded_full()
                             .size(px(17.))
-                            .bg(rgba(if bad { 0xdf5b6621 } else { 0x3fb27f21 })),
+                            .bg(rgba((summary.indicator << 8) | 0x21)),
                     ),
             )
             .child(
@@ -264,7 +348,11 @@ impl Scout {
             let on = self.backend.settings.allows_source(src);
             let reason = self.source_lock_reason(&self.backend.settings, src);
             let blocked = reason.is_some();
+            let partial = visible_warning(s, on);
+            let needs_browser = src == GiveawaySource::Fanatical && self.fanatical_waiting();
             let (key, color) = match s.phase {
+                _ if needs_browser => ("component", WARNING),
+                SourcePhase::Ok if partial.is_some() => ("partial", WARNING),
                 SourcePhase::Ok => ("ok", 0x7fd6ac),
                 SourcePhase::Checking => ("checking", 0xabbcff),
                 SourcePhase::Error => ("error", 0xffa2aa),
@@ -326,7 +414,23 @@ impl Scout {
                             .on_click(cx.listener(move |v, _, _, cx| v.switch(src, cx)))
                     }),
             );
-            if !blocked && (s.last_error.is_some() || s.unresolved_links > 0) {
+            #[cfg(target_os = "linux")]
+            if needs_browser {
+                item = item.child(
+                    row().pl(px(41.)).pb(px(10.)).child(
+                        action(self.t("chromiumInstall"), true, false)
+                            .id("fanatical-chromium")
+                            .debug_selector(|| "fanatical-chromium".into())
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.offer_chromium(settings::ChromiumAction::Install, cx);
+                            })),
+                    ),
+                );
+            }
+            if !blocked
+                && !needs_browser
+                && (s.last_error.is_some() || partial.is_some() || s.unresolved_links > 0)
+            {
                 let expanded = self.expanded == Some(src);
                 let mut detail = column()
                     .pl(px(41.))
@@ -361,6 +465,10 @@ impl Scout {
                             0xffa2aa,
                             false,
                         ));
+                    }
+                    if let Some(issue) = partial {
+                        detail =
+                            detail.child(text(warning(issue, self.ru()), 12., 18., WARNING, false));
                     }
                     if s.unresolved_links > 0 {
                         detail = detail.child(text(
@@ -469,6 +577,49 @@ impl Scout {
                     .child(text(title.clone(), 14., 19., TEXT, true).min_w_0()),
             )
             .child(text(describe(r, self.ru()), 12., 18., SUB, false));
+        if let Some(news) = &r.steam_news {
+            let announcement_id = id.clone();
+            let label = self.t("steamNews.announcement");
+            let link = text(label.clone(), 12., 18., 0xbfcaff, false)
+                .underline()
+                .id(("announcement", ix))
+                .debug_selector(move || format!("announcement-{ix}"))
+                .role(gpui::accesskit::Role::Link)
+                .accessibility_id(format!("announcement-{}", r.id))
+                .aria_label(format!("{label} · {title}"))
+                .cursor_pointer()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgba(
+                    if focused && self.keyboard_action == HistoryAction::Announcement {
+                        0x9caeffff
+                    } else {
+                        0x00000000
+                    },
+                ))
+                .hover(|style| style.text_color(rgb(0xffffff)))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    cx.stop_propagation();
+                    v.keyboard = None;
+                    v.visit(&announcement_id, HistoryAction::Announcement, cx);
+                }));
+            info = info.child(
+                row()
+                    .gap_x(px(12.))
+                    .flex_wrap()
+                    .child(
+                        text(
+                            crate::format::news_status(news, &self.backend.settings, self.ru()),
+                            12.,
+                            18.,
+                            0xbfcaff,
+                            false,
+                        )
+                        .min_w_0(),
+                    )
+                    .child(link),
+            );
+        }
         if let Some(page) = &r.claim_page_title {
             info = info.child(
                 text(
@@ -516,12 +667,13 @@ impl Scout {
                     .role(gpui::accesskit::Role::Button)
                     .accessibility_id(format!("mark-{}", r.id))
                     .aria_label(self.t("markRead"))
-                    .when(focused && self.keyboard_read, |e| {
-                        e.border_color(rgb(0x9caeff))
-                    })
+                    .when(
+                        focused && self.keyboard_action == HistoryAction::MarkRead,
+                        |e| e.border_color(rgb(0x9caeff)),
+                    )
                     .on_click(cx.listener(move |v, _, _, cx| {
                         cx.stop_propagation();
-                        v.visit(&read_id, true, cx);
+                        v.visit(&read_id, HistoryAction::MarkRead, cx);
                     })),
             );
         }
@@ -538,11 +690,13 @@ impl Scout {
             .w_full()
             .cursor_pointer()
             .border_1()
-            .border_color(rgba(if focused && !self.keyboard_read {
-                0x9caeffff
-            } else {
-                0x00000000
-            }))
+            .border_color(rgba(
+                if focused && self.keyboard_action == HistoryAction::Open {
+                    0x9caeffff
+                } else {
+                    0x00000000
+                },
+            ))
             .rounded(px(11.))
             .bg(rgb(if unread { 0x29344e } else { 0x232a39 }))
             .px(px(14.))
@@ -555,7 +709,7 @@ impl Scout {
             .child(tools)
             .on_click(cx.listener(move |v, _, _, cx| {
                 v.keyboard = None;
-                v.visit(&id, false, cx);
+                v.visit(&id, HistoryAction::Open, cx);
             }))
             .into_any_element()
     }
@@ -765,5 +919,101 @@ impl Scout {
             )
             .child(body)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AppSettings, GiveawaySource, SourceFailure, SourcePhase, SourceStatus, monitor_summary,
+        visible_warning,
+    };
+    use giveaway_scout_core::{InitialSyncMode, SourceFailureReason};
+
+    fn partial(source: GiveawaySource) -> SourceStatus {
+        let mut status = SourceStatus::new(source);
+        status.phase = SourcePhase::Ok;
+        status.last_warning = Some(SourceFailure {
+            source: status.source,
+            reason: SourceFailureReason::Timeout,
+            message: String::new(),
+        });
+        status
+    }
+
+    #[test]
+    fn legacy_epic_link_warnings_leave_the_regular_feed_green_without_details() {
+        let mut settings = AppSettings::defaults_for_epic_country(Some("RU"));
+        settings.initial_sync_mode = Some(InitialSyncMode::Silent);
+        let epic = partial(GiveawaySource::EpicGamesStore);
+        assert!(visible_warning(&epic, true).is_none());
+        let summary = monitor_summary(&[epic], &settings, false, false);
+        assert_eq!((summary.failed, summary.partial), (0, 0));
+        assert_eq!(
+            (summary.label, summary.indicator),
+            ("statusActive", 0x3fb27f)
+        );
+    }
+
+    #[test]
+    fn errors_take_priority_without_counting_partial_checks_as_failures() {
+        let mut settings = AppSettings::defaults_for_epic_country(Some("RU"));
+        settings.initial_sync_mode = Some(InitialSyncMode::Silent);
+        settings.steam_country = Some("RU".into());
+        settings.steam_news_enabled = true;
+        let mut sources = vec![partial(GiveawaySource::SteamNews)];
+        let summary = monitor_summary(&sources, &settings, false, false);
+        assert_eq!((summary.failed, summary.partial), (0, 1));
+        assert_eq!(
+            (summary.label, summary.indicator),
+            ("statusWarning", 0xdda946)
+        );
+
+        let summary = monitor_summary(&sources, &settings, true, false);
+        assert_eq!(
+            (summary.label, summary.indicator),
+            ("statusUnavailable", 0xdf5b66)
+        );
+        let mut other = SourceStatus::new(GiveawaySource::EpicGamesStore);
+        other.phase = SourcePhase::Error;
+        sources.push(other);
+        let summary = monitor_summary(&sources, &settings, false, false);
+        assert_eq!((summary.failed, summary.partial), (1, 1));
+        assert_eq!(
+            (summary.label, summary.indicator),
+            ("statusPartial", 0xdf5b66)
+        );
+    }
+
+    #[test]
+    fn missing_browser_is_one_warning_not_a_failed_source() {
+        let mut settings = AppSettings::defaults_for_epic_country(Some("RU"));
+        settings.initial_sync_mode = Some(InitialSyncMode::Silent);
+        let mut pending = SourceStatus::new(GiveawaySource::Fanatical);
+        pending.phase = SourcePhase::Error;
+        let summary = monitor_summary(&[pending], &settings, false, true);
+        assert_eq!((summary.failed, summary.partial), (0, 1));
+        assert_eq!(summary.label, "statusWarning");
+    }
+
+    #[test]
+    fn stale_warnings_are_hidden_during_retry_and_after_disabling() {
+        let mut status = partial(GiveawaySource::SteamNews);
+        assert!(visible_warning(&status, false).is_none());
+        for phase in [
+            SourcePhase::Checking,
+            SourcePhase::Disabled,
+            SourcePhase::Waiting,
+            SourcePhase::Error,
+        ] {
+            status.phase = phase;
+            assert!(visible_warning(&status, true).is_none());
+        }
+        status.phase = SourcePhase::Ok;
+        status.last_error = status.last_warning.clone();
+        assert!(visible_warning(&status, true).is_none());
+        status.last_error = None;
+        status.last_warning = None;
+        assert!(visible_warning(&status, true).is_none());
     }
 }

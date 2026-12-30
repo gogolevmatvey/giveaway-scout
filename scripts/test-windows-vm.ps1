@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe', 'GpuiUi')][string]$Suite = 'NativeUi',
+    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe', 'GpuiUi', 'WebView2Diagnostics')][string]$Suite = 'NativeUi',
     [string]$Setup,
     [ValidateSet('auto', 'ru', 'en')][string]$Language = 'auto',
     [PSCredential]$Credential,
@@ -12,20 +12,46 @@ param(
     [switch]$DisplayPreferencesOnly,
     [switch]$LogLevelsOnly,
     [switch]$StoreControlsOnly,
+    [switch]$SteamNewsOnly,
+    [switch]$AutoCleanupOnly,
+    [switch]$EpicWarningsOnly,
+    [switch]$ScrollbarsOnly,
+    [switch]$TaskbarAttentionOnly,
     [string]$GogProfile,
-    [switch]$UninstallConfirmation
+    [switch]$UninstallConfirmation,
+    [switch]$EpicProductsOnly,
+    [string]$RuntimeTestExe
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 if ($env:OS -ne 'Windows_NT') { throw 'Run this script from Windows on the Hyper-V host.' }
+if (($Suite -eq 'WebView2Diagnostics') -ne [bool]$RuntimeTestExe) {
+    throw 'Specify -RuntimeTestExe only and always for WebView2Diagnostics.'
+}
+if ($EpicProductsOnly -and $Suite -ne 'WebView2Diagnostics') { throw '-EpicProductsOnly applies only to WebView2Diagnostics.' }
 if ($HistoryFocusOnly -and $Suite -ne 'NativeUi') { throw '-HistoryFocusOnly applies only to NativeUi.' }
 if ($NotificationTitlesOnly -and $Suite -ne 'NativeUi') { throw '-NotificationTitlesOnly applies only to NativeUi.' }
 if ($DataSizesOnly -and $Suite -ne 'NativeUi') { throw '-DataSizesOnly applies only to NativeUi.' }
 if ($DisplayPreferencesOnly -and $Suite -ne 'NativeUi') { throw '-DisplayPreferencesOnly applies only to NativeUi.' }
 if ($LogLevelsOnly -and $Suite -ne 'NativeUi') { throw '-LogLevelsOnly applies only to NativeUi.' }
 if ($StoreControlsOnly -and $Suite -ne 'GpuiUi') { throw '-StoreControlsOnly applies only to GpuiUi.' }
+if ($SteamNewsOnly -and ($Suite -ne 'GpuiUi' -or $StoreControlsOnly -or $AutoCleanupOnly -or $EpicWarningsOnly -or $ScrollbarsOnly -or $TaskbarAttentionOnly -or $GogProfile)) {
+    throw '-SteamNewsOnly requires GpuiUi without other scenarios.'
+}
+if ($AutoCleanupOnly -and ($Suite -ne 'GpuiUi' -or $StoreControlsOnly -or $EpicWarningsOnly -or $ScrollbarsOnly -or $TaskbarAttentionOnly -or $GogProfile)) {
+    throw '-AutoCleanupOnly requires GpuiUi without other scenarios.'
+}
+if ($TaskbarAttentionOnly -and ($Suite -ne 'GpuiUi' -or $StoreControlsOnly -or $EpicWarningsOnly -or $ScrollbarsOnly -or $GogProfile)) {
+    throw '-TaskbarAttentionOnly requires GpuiUi without other scenarios.'
+}
+if ($ScrollbarsOnly -and ($Suite -ne 'GpuiUi' -or $StoreControlsOnly -or $EpicWarningsOnly -or $GogProfile)) {
+    throw '-ScrollbarsOnly requires GpuiUi without other scenarios.'
+}
+if ($EpicWarningsOnly -and ($Suite -ne 'GpuiUi' -or $StoreControlsOnly -or $GogProfile)) {
+    throw '-EpicWarningsOnly requires GpuiUi without -StoreControlsOnly or -GogProfile.'
+}
 if ($GogProfile -and ($Suite -ne 'GpuiUi' -or $StoreControlsOnly)) { throw '-GogProfile requires GpuiUi without -StoreControlsOnly.' }
 if (@($HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly, $DisplayPreferencesOnly, $LogLevelsOnly).Where({ $_.IsPresent }).Count -gt 1) {
     throw 'Select only one NativeUi scenario.'
@@ -129,22 +155,38 @@ try {
     }
 
     $prepare = @{ StageDirectory = $stageDirectory; Suite = $Suite }
+    if ($RuntimeTestExe) { $prepare.RuntimeTestExe = $RuntimeTestExe }
     if ($StoreControlsOnly) { $prepare.StoreControlsOnly = $true }
+    if ($SteamNewsOnly) { $prepare.SteamNewsOnly = $true }
+    if ($AutoCleanupOnly) { $prepare.AutoCleanupOnly = $true }
+    if ($EpicWarningsOnly) { $prepare.EpicWarningsOnly = $true }
+    if ($ScrollbarsOnly) { $prepare.ScrollbarsOnly = $true }
+    if ($TaskbarAttentionOnly) { $prepare.TaskbarAttentionOnly = $true }
     if ($GogProfile) { $prepare.GogProfile = $GogProfile }
     if ($Setup) { $prepare.Setup = $Setup }
     & (Join-Path $PSScriptRoot 'prepare-windows-vm-test.ps1') @prepare
+    if ($Suite -eq 'WebView2Diagnostics') {
+        $runtimeHash = (Get-FileHash -LiteralPath (Join-Path $stageDirectory 'webview2-test.exe')).Hash
+    }
     if ($Suite -eq 'GpuiUi') { $gpuiHash = (Get-FileHash -LiteralPath (Join-Path $stageDirectory 'giveaway-scout.exe')).Hash }
     if ($Suite -eq 'FanaticalProbe') {
         $probeHash = (Get-FileHash -LiteralPath (Join-Path $stageDirectory 'fanatical_probe.exe') -Algorithm SHA256).Hash
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'run-windows-vm-test-guest.ps1') -Destination $stageDirectory
+    if ($Suite -eq 'WebView2Diagnostics') {
+        $files = @(Get-ChildItem -LiteralPath $stageDirectory -Force)
+        if ($files.Count -ne 2 -or @($files | Where-Object {
+            $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $_.Name -cnotin 'webview2-test.exe', 'run-windows-vm-test-guest.ps1'
+        }).Count) { throw 'Unexpected content in the WebView2 test bundle.' }
+    }
     & $tar -cf $archive -C $stageDirectory .
     if ($LASTEXITCODE -ne 0) { throw "Could not archive the VM test bundle (tar exit $LASTEXITCODE)." }
     $bundleHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
     Copy-Item -LiteralPath $archive -Destination $guestDirectory -ToSession $session
 
-    Invoke-Command -Session $session -ArgumentList $guestDirectory, $bundleHash, $taskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly.IsPresent, $NotificationTitlesOnly.IsPresent, $DataSizesOnly.IsPresent, $DisplayPreferencesOnly.IsPresent, $LogLevelsOnly.IsPresent, $UninstallConfirmation.IsPresent -ScriptBlock {
-        param($Directory, $ExpectedHash, $TaskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly, $DisplayPreferencesOnly, $LogLevelsOnly, $UninstallConfirmation)
+    Invoke-Command -Session $session -ArgumentList $guestDirectory, $bundleHash, $taskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly.IsPresent, $NotificationTitlesOnly.IsPresent, $DataSizesOnly.IsPresent, $DisplayPreferencesOnly.IsPresent, $LogLevelsOnly.IsPresent, $UninstallConfirmation.IsPresent, $EpicProductsOnly.IsPresent -ScriptBlock {
+        param($Directory, $ExpectedHash, $TaskName, $Suite, $Language, $TimeoutMinutes, $HistoryFocusOnly, $NotificationTitlesOnly, $DataSizesOnly, $DisplayPreferencesOnly, $LogLevelsOnly, $UninstallConfirmation, $EpicProductsOnly)
         $ErrorActionPreference = 'Stop'
         $archive = Join-Path $Directory 'bundle.tar'
         if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $ExpectedHash) {
@@ -162,6 +204,7 @@ try {
         if ($DisplayPreferencesOnly) { $arguments += ' -DisplayPreferencesOnly' }
         if ($LogLevelsOnly) { $arguments += ' -LogLevelsOnly' }
         if ($UninstallConfirmation) { $arguments += ' -UninstallConfirmation' }
+        if ($EpicProductsOnly) { $arguments += ' -EpicProductsOnly' }
         $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $Directory
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
         $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
@@ -251,6 +294,31 @@ try {
                     Copy-Item -LiteralPath $path -Destination $destination -FromSession $session -Recurse
                 }
                 $guestReportCopied = Test-Path -LiteralPath (Join-Path $runDirectory 'run.json') -PathType Leaf
+                if ($Suite -eq 'WebView2Diagnostics' -and $guestReportCopied -and $result -and
+                    (Test-Path -LiteralPath (Join-Path $runDirectory 'reports') -PathType Container)) {
+                    # Preserve the evidence and any leaked profile for diagnosis.
+                    # Only discard the unchanged, single-use copy of the test binary.
+                    Invoke-Command -Session $session -ArgumentList $guestDirectory, $runId, $runtimeHash -ScriptBlock {
+                        param($Directory, $RunId, $ExpectedHash)
+                        $ErrorActionPreference = 'Stop'
+                        $root = [Environment]::GetFolderPath('LocalApplicationData')
+                        if ($RunId -cnotmatch '^[0-9a-f]{32}$' -or
+                            $Directory -ine (Join-Path $root "GiveawayScoutVmTests\runs\$RunId")) {
+                            throw 'Unexpected guest test directory.'
+                        }
+                        $path = Join-Path $Directory 'webview2-test.exe'
+                        for ($item = $path; $item; $item = Split-Path -Parent $item) {
+                            if ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                                throw 'Unexpected link in the guest test path.'
+                            }
+                        }
+                        if ((Get-FileHash -LiteralPath $path).Hash -cne $ExpectedHash) {
+                            throw 'Unexpected guest test binary.'
+                        }
+                        Remove-Item -LiteralPath $path
+                        if (Test-Path -LiteralPath $path) { throw 'Guest test binary still present.' }
+                    }
+                }
             }
         } catch {
             Write-Warning "Could not collect the guest artifacts. $($_.Exception.Message)"
@@ -284,6 +352,7 @@ $proof = switch ($Suite) {
     'InstallerUi' { 'artifacts\installer-ui\acceptance.json' }
     'PreviewDiagnostics' { 'reports\preview\diagnostic.json' }
     'FanaticalProbe' { 'reports\fanatical\diagnostic.json' }
+    'WebView2Diagnostics' { 'reports\webview2\diagnostic.json' }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $runDirectory $proof) -PathType Leaf)) {
     throw "The guest reported success but '$proof' was missing from the collected artifacts."
@@ -338,6 +407,43 @@ function Confirm-FanaticalProbe($Receipt, $RunId, $ProbeHash) {
     }
     return "Both catalogue passes matched the active giveaway at $url and the deadline on its product page."
 }
+function Confirm-WebView2Diagnostics($Receipt, $RunId, $RuntimeHash, $ReportDirectory, [switch]$EpicProductsOnly) {
+    if ($EpicProductsOnly) {
+        $modes = @('default')
+        $reads = 2
+        $marker = '\bSCOUT_EPIC_PRODUCTS_OK reads=2(?=\s|$)'
+    } else {
+        $modes = @('default', 'off')
+        $reads = 50
+        $marker = '\bSCOUT_WEBVIEW2_OK reads=50(?=\s|$)'
+    }
+    if ($Receipt.runId -cne $RunId -or $Receipt.testSha256 -cne $RuntimeHash -or @($Receipt.runs).Count -ne $modes.Count) {
+        throw 'Missing or mismatched WebView2 diagnostics.'
+    }
+    foreach ($mode in $modes) {
+        $samples = @($Receipt.runs | Where-Object { $_.mode -ceq $mode })
+        if ($samples.Count -ne 1 -or $samples[0].exitCode -ne 0 -or $samples[0].reads -ne $reads -or
+            $samples[0].elapsedMs -le 0 -or $samples[0].peakWebView2WorkingSetBytes -le 0 -or
+            $samples[0].samples -le 0 -or $samples[0].remainingProfiles -ne 0) {
+            throw "Incomplete WebView2 verification in '$mode' mode."
+        }
+        $directory = Join-Path $ReportDirectory $mode
+        $stdout = Join-Path $directory 'stdout.log'
+        if ((Get-FileHash -LiteralPath $stdout).Hash -cne $samples[0].stdoutSha256 -or
+            !(Test-Path -LiteralPath (Join-Path $directory 'Giveaway Scout.log') -PathType Leaf)) {
+            throw 'Invalid or missing WebView2 test log.'
+        }
+        $log = [IO.File]::ReadAllText($stdout)
+        if ($log -cnotmatch $marker -or $log -cnotmatch 'test result: ok\. 1 passed; 0 failed;') {
+            throw 'Missing WebView2 test marker or result.'
+        }
+    }
+}
+if ($Suite -eq 'WebView2Diagnostics') {
+    $receipt = Get-Content -LiteralPath (Join-Path $runDirectory $proof) -Raw -Encoding UTF8 | ConvertFrom-Json
+    Confirm-WebView2Diagnostics $receipt $runId $runtimeHash (Join-Path $runDirectory 'reports\webview2') -EpicProductsOnly:$EpicProductsOnly
+    $receipt.runs | Format-Table mode, reads, elapsedMs, peakWebView2WorkingSetBytes, remainingProfiles
+}
 if ($Suite -eq 'FanaticalProbe') {
     $receipt = Get-Content -LiteralPath (Join-Path $runDirectory $proof) -Raw -Encoding UTF8 | ConvertFrom-Json
     Write-Host (Confirm-FanaticalProbe $receipt $runId $probeHash)
@@ -346,13 +452,28 @@ if ($Suite -eq 'GpuiUi') {
     $directory = Join-Path $runDirectory 'reports\gpui'
     $receipt = Get-Content -LiteralPath (Join-Path $directory 'result.json') -Raw | ConvertFrom-Json
     $expected = $gpuiHash
-    $count = if ($GogProfile) { 4 } elseif ($StoreControlsOnly) { 32 } else { 216 }
+    $count = if ($AutoCleanupOnly -or $SteamNewsOnly) { 12 } elseif ($TaskbarAttentionOnly) { 9 } elseif ($ScrollbarsOnly) { 48 } elseif ($EpicWarningsOnly) { 18 } elseif ($GogProfile) { 4 } elseif ($StoreControlsOnly) { 32 } else { 216 }
     if ($receipt.id -cne $runId -or $receipt.hash -cne $expected -or !$receipt.complete -or
         @($receipt.shots).Count -ne $count -or @($receipt.shots.file | Sort-Object -Unique).Count -ne $count) {
         throw 'GPUI receipt incomplete or mismatched'
     }
+    if ($TaskbarAttentionOnly) {
+        foreach ($mode in 'minimized','behind') {
+            $sample = $receipt.taskbar.$mode
+            if (!$sample.stable -or !$sample.focusUnchanged -or !$sample.cleared -or $sample.fps -lt 10 -or
+                $sample.durationMs -lt 15000 -or $sample.pulses -gt 1 -or $sample.lastOffMs -ge 2000) {
+                throw "Taskbar attention failed in $mode"
+            }
+        }
+        if (!$receipt.taskbar.quiet -or $receipt.taskbar.deliveries -ne 5) { throw 'Incomplete taskbar events' }
+    }
     foreach ($shot in $receipt.shots) {
         if ($shot.file -cnotmatch '^(en|ru)-(1100x740|960x600|760x600)-[a-z-]+\.png$' -or
+            ($AutoCleanupOnly -and $shot.file -cnotmatch '^(en|ru)-(1100x740|760x600)-(home|cleanup-on|cleanup-off)\.png$') -or
+            ($SteamNewsOnly -and $shot.file -cnotmatch '^(en|ru)-(1100x740|960x600|760x600)-steam-news(-settings)?\.png$') -or
+            ($TaskbarAttentionOnly -and $shot.file -cnotmatch '^en-(1100x740-taskbar-(zero|one|active|(home-|cleared-)?minimized)|760x600-taskbar-(home-|cleared-)?behind)\.png$') -or
+            ($EpicWarningsOnly -and $shot.file -cnotmatch '^(en|ru)-(1100x740|960x600|760x600)-epic-(warning|mixed|component)\.png$') -or
+            ($ScrollbarsOnly -and $shot.file -cnotmatch '^(en|ru)-((1100x740|760x600)-(home|sources-end|history-end|settings(-end)?|(steam|epic|first-steam)(-top)?)|760x600-setup(-end)?)\.png$') -or
             (Get-FileHash -LiteralPath (Join-Path $directory $shot.file)).Hash -cne $shot.sha256) {
             throw 'Invalid GPUI image or checksum'
         }

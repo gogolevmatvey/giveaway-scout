@@ -105,14 +105,9 @@ export function ubuntuCandidateVersion(version, env=process.env) {
   return `${version}~test.${env.GITHUB_RUN_NUMBER}.${env.GITHUB_RUN_ATTEMPT}`;
 }
 
-export function ubuntuPackages(directory, version, {wizard=false, wpe=false}={}) {
+export function ubuntuPackages(directory, version, {wizard=false}={}) {
   const expected = ['giveaway-scout', 'giveaway-scout-cli'].map(name=>`${name}_${version}_amd64.deb`);
   const contents = fs.readdirSync(directory);
-  if (wpe) {
-    const readers = contents.filter(name=>/^giveaway-scout-wpe_[0-9]+\.[0-9]+\.[0-9]+-[0-9]+_amd64\.deb$/.test(name));
-    assert.equal(readers.length,1,'Expected a single independently versioned WPE package');
-    expected.push(readers[0]);
-  }
   if (wizard) expected.push(`giveaway-scout_${version}_amd64.tar.xz`);
   assert.deepEqual(contents.sort(), [...expected].sort(), 'Unexpected Ubuntu release files');
   return expected.map(name=>{
@@ -134,10 +129,9 @@ print(json.dumps(dict(name=name, version=version, arch=arch, glibc=glibc)))
 `;
   const metadata = JSON.parse(command('/usr/bin/python3',
     ['-B','-c',inspect,path.join(project,'scripts/prepare-apt-repository.py'),deb]));
-  const expectedVersion = metadata.name === 'giveaway-scout-wpe' ? metadata.version : version;
-  assert.equal(metadata.version, expectedVersion, 'DEB version mismatch');
+  assert.equal(metadata.version, version, 'DEB version mismatch');
   assert.equal(metadata.arch, 'amd64', 'DEB architecture mismatch');
-  assert.equal(path.basename(deb), `${metadata.name}_${expectedVersion}_amd64.deb`, 'DEB component mismatch');
+  assert.equal(path.basename(deb), `${metadata.name}_${version}_amd64.deb`, 'DEB component mismatch');
   return metadata;
 }
 
@@ -164,8 +158,7 @@ export function collect(id) {
     files = [executable, onlyPackage(path.join(release,'bundle/nsis'),'.exe'), cli];
   } else {
     debVersion = ubuntuCandidateVersion(verified.version);
-    files = ubuntuPackages(path.join(release,'bundle/deb'),debVersion,
-      {wizard:true, wpe:process.env.SCOUT_INCLUDE_WPE === 'true'});
+    files = ubuntuPackages(path.join(release,'bundle/deb'),debVersion,{wizard:true});
     abi = files.filter(file=>file.endsWith('.deb')).map(file=>ubuntuMetadata(file, debVersion));
   }
   const output = path.join(project,'artifacts/internal',id);

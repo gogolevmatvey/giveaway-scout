@@ -1,5 +1,5 @@
 use super::*;
-use giveaway_scout_core::SourceFailureReason;
+use giveaway_scout_core::{SourceFailure, SourceFailureReason, SteamNewsDetails, SteamNewsStatus};
 use std::sync::LazyLock;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
@@ -49,13 +49,16 @@ pub(super) fn stamp(value: &str, settings: &AppSettings) -> String {
     let local = t.to_offset(UtcOffset::local_offset_at(t).unwrap_or(UtcOffset::UTC));
     display(local, settings.date_format, settings.time_format)
 }
-fn display(t: OffsetDateTime, date: DateFormat, time: TimeFormat) -> String {
+fn display_date(t: time::Date, date: DateFormat) -> String {
     let (year, month, day) = (t.year(), u8::from(t.month()), t.day());
-    let date = match date {
+    match date {
         DateFormat::Dmy => format!("{day:02}.{month:02}.{year}"),
         DateFormat::Mdy => format!("{month}/{day}/{year}"),
         DateFormat::Ymd => format!("{year}-{month:02}-{day:02}"),
-    };
+    }
+}
+fn display(t: OffsetDateTime, date: DateFormat, time: TimeFormat) -> String {
+    let date = display_date(t.date(), date);
     let (h, m) = (t.hour(), t.minute());
     match time {
         TimeFormat::H24 => format!("{date}, {h:02}:{m:02}"),
@@ -66,10 +69,38 @@ fn display(t: OffsetDateTime, date: DateFormat, time: TimeFormat) -> String {
         ),
     }
 }
+pub(super) fn news_status(news: &SteamNewsDetails, settings: &AppSettings, ru: bool) -> String {
+    let key = match news.status {
+        SteamNewsStatus::Overdue => "steamNews.overdue",
+        SteamNewsStatus::Cancelled => "steamNews.cancelled",
+        SteamNewsStatus::Paid => "steamNews.paid",
+        SteamNewsStatus::Undated => "steamNews.undated",
+        SteamNewsStatus::Planned => {
+            // A calendar day without a time zone must never shift by a day.
+            let date = if let Some(at) = &news.at_utc {
+                stamp(at, settings)
+            } else {
+                time::Date::parse(
+                    &news.date,
+                    time::macros::format_description!("[year]-[month]-[day]"),
+                )
+                .map(|date| display_date(date, settings.date_format))
+                .unwrap_or_else(|_| "—".into())
+            };
+            return if news.tentative {
+                tr(ru, "steamNews.tentative").replace("{{date}}", &date)
+            } else {
+                date
+            };
+        }
+    };
+    tr(ru, key)
+}
 pub(super) fn name(s: GiveawaySource) -> &'static str {
     use GiveawaySource::*;
     match s {
         SteamDb => "SteamDB",
+        SteamNews => "Steam News",
         FreeSteamKeys => "FreeSteamKeys",
         GamerPower => "GamerPower",
         GiveeClub => "Givee Club",
@@ -126,6 +157,12 @@ pub(super) fn describe(r: &NotificationRecord, ru: bool) -> String {
         ru,
         if r.is_hidden_games_for_farm_adult() {
             "openGiveawayList"
+        } else if let Some(news) = &r.steam_news {
+            if matches!(news.status, SteamNewsStatus::Planned) {
+                "kind.goingPaid"
+            } else {
+                "kind.priceChange"
+            }
         } else if r.kind.eq_ignore_ascii_case("raffle") {
             "kind.raffle"
         } else {
@@ -139,7 +176,7 @@ pub(super) fn failure(reason: &SourceFailureReason, ru: bool) -> String {
     let key = match reason {
         Timeout => "Timeout",
         Connection => "Connection",
-        Http { status } => {
+        Http { status } | CloudflareChallenge { status } => {
             return tr(
                 ru,
                 if *status == 429 {
@@ -160,12 +197,40 @@ pub(super) fn failure(reason: &SourceFailureReason, ru: bool) -> String {
     tr(ru, &format!("sourceError{key}"))
 }
 
+pub(super) fn warning(warning: &SourceFailure, ru: bool) -> String {
+    if warning.source == GiveawaySource::SteamNews {
+        return format!(
+            "{} {}",
+            tr(ru, "steamNewsWarning"),
+            failure(&warning.reason, ru)
+        );
+    }
+    failure(&warning.reason, ru)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        DateFormat, GiveawaySource, OffsetDateTime, Rfc3339, TimeFormat, countries, describe,
-        display, name, recognized, tr,
+        DateFormat, GiveawaySource, OffsetDateTime, Rfc3339, SourceFailure, SourceFailureReason,
+        TimeFormat, countries, describe, display, name, recognized, tr, warning,
     };
+    #[test]
+    fn steam_news_still_shows_a_localized_partial_failure() {
+        let issue = SourceFailure {
+            source: GiveawaySource::SteamNews,
+            reason: SourceFailureReason::Timeout,
+            message: "raw diagnostic".into(),
+        };
+        assert_eq!(
+            warning(&issue, true),
+            "Не удалось проверить часть объявлений. Источник не ответил вовремя."
+        );
+        assert_eq!(
+            warning(&issue, false),
+            "Some announcements could not be verified. The source did not respond in time."
+        );
+    }
+
     #[test]
     fn detection_and_device_labels() {
         let demo = crate::Backend::demo_profile(true, false);

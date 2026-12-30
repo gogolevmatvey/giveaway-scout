@@ -17,7 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 pub(crate) type PageLookup = fn(String) -> Pin<Box<dyn Future<Output = Option<String>> + Send>>;
 
-use crate::{RuntimeEvent, RuntimeObserver, SharedDatabase};
+use crate::{RuntimeEvent, RuntimeObserver, SharedDatabase, url_batch::UrlBatch};
 
 pub type RedirectLookup<'a> =
     Pin<Box<dyn Future<Output = Vec<(String, Result<String, String>)>> + Send + 'a>>;
@@ -126,9 +126,23 @@ impl RedirectPipeline {
         self.feed_started.notify_waiters();
     }
 
+    pub(crate) fn enriching_history(&self) -> bool {
+        self.background_running.load(Ordering::Acquire)
+    }
+
     pub(crate) async fn prepare_source_check(
         &self,
         result: SourceCheckResult,
+    ) -> (SourceCheckResult, u64) {
+        self.prepare_source_check_in_batch(result, &UrlBatch::default(), &AtomicUsize::new(0))
+            .await
+    }
+
+    pub(crate) async fn prepare_source_check_in_batch(
+        &self,
+        result: SourceCheckResult,
+        batch: &UrlBatch,
+        shared: &AtomicUsize,
     ) -> (SourceCheckResult, u64) {
         if !result.failures.is_empty() {
             return (result, 0);
@@ -181,10 +195,12 @@ impl RedirectPipeline {
                 .collect(),
             Err(_) => return (result, urls.len() as u64),
         };
-        if !due.is_empty() {
-            let resolved = self.resolver.resolve_batch(due).await;
-            self.store_results(generation, resolved);
-        }
+        batch
+            .redirects(due, shared, |urls| async move {
+                let resolved = self.resolver.resolve_batch(urls).await;
+                self.store_results(generation, resolved);
+            })
+            .await;
         // The enabled catalogue verifies its own products. A competing page
         // lookup cannot confirm discovery and may starve the shared WebView.
         let verify_individually = self

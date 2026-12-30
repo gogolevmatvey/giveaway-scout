@@ -1,0 +1,29 @@
+{
+  pageSlug
+  pageType
+  mappings {
+    offerId
+    offer(locale: "en-US") {
+      id
+      namespace
+      title
+      offerType
+      countriesBlacklist
+      countriesWhitelist
+      offerMappings { pageSlug pageType }
+      price(country: $country) {
+        totalPrice { originalPrice discountPrice currencyCode }
+        lineOffers { appliedRules { startDate endDate } }
+      }
+      promotions {
+        promotionalOffers {
+          promotionalOffers {
+            startDate
+            endDate
+            discountSetting { discountType discountPercentage }
+          }
+        }
+      }
+    }
+  }
+}

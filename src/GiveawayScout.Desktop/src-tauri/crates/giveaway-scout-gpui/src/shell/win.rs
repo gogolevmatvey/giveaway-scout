@@ -4,7 +4,7 @@ use super::{Action, at_login, enqueue, isolated_profile, labels, start_hidden};
 use crate::backend::Backend;
 use gpui::{App, ForegroundExecutor, Task, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::env;
+use std::{cell::Cell, env};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem},
@@ -14,10 +14,10 @@ use windows::{
         Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx,
-            GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible,
-            LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE,
-            SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow, WM_SETICON,
+            FLASHW_STOP, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetSystemMetrics, ICON_BIG,
+            ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, LR_SHARED, LoadImageW, SM_CXICON,
+            SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
+            SetForegroundWindow, ShowWindow, WM_SETICON,
         },
     },
     core::{PCWSTR, w},
@@ -108,6 +108,34 @@ impl Tray {
     }
 }
 
+// A single request for the entire time Scout is waiting for attention.
+// In particular, another delivery must not restart Explorer's animation.
+#[derive(Default)]
+struct TaskbarAttention(Cell<bool>);
+
+impl TaskbarAttention {
+    fn transition(&self, eligible: bool, arrived: bool) -> Option<bool> {
+        let next = eligible && (arrived || self.0.get());
+        (self.0.replace(next) != next).then_some(next)
+    }
+
+    fn update(&self, hwnd: HWND, eligible: bool, arrived: bool) {
+        let Some(highlight) = self.transition(eligible, arrived) else {
+            return;
+        };
+        let info = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: if highlight { FLASHW_TRAY } else { FLASHW_STOP },
+            uCount: u32::from(highlight),
+            dwTimeout: 0,
+        };
+        unsafe {
+            let _ = FlashWindowEx(&info);
+        }
+    }
+}
+
 pub(super) struct Native {
     hwnd: Option<HWND>,
     executor: ForegroundExecutor,
@@ -115,7 +143,7 @@ pub(super) struct Native {
     tray: Option<Tray>,
     placement_pending: bool,
     unread: super::Unread,
-    flashing: bool,
+    attention: TaskbarAttention,
 }
 
 impl Native {
@@ -138,7 +166,13 @@ impl Native {
             tray,
             placement_pending: start_hidden(backend),
             unread,
-            flashing: false,
+            attention: TaskbarAttention::default(),
+        }
+    }
+
+    pub fn clear_attention(&self) {
+        if let Some(hwnd) = self.hwnd {
+            self.attention.update(hwnd, false, false);
         }
     }
 
@@ -147,6 +181,7 @@ impl Native {
         let (Some(hwnd), Some(_)) = (self.hwnd, &self.tray) else {
             return false;
         };
+        self.clear_attention();
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
             !IsWindowVisible(hwnd).as_bool()
@@ -211,29 +246,15 @@ impl Native {
         }
         let arrived = self.unread.update(backend);
         if let Some(hwnd) = self.hwnd {
-            let flash = !show
-                && !backend.demo
+            let enabled = !backend.demo;
+            #[cfg(feature = "ui-tests")]
+            let enabled = enabled || backend.taskbar_step.is_some();
+            let eligible = enabled
+                && !show
                 && !window.is_window_active()
                 && backend.unread > 0
-                && (self.flashing || arrived)
                 && unsafe { IsWindowVisible(hwnd).as_bool() };
-            if self.flashing != flash {
-                let info = FLASHWINFO {
-                    cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
-                    hwnd,
-                    dwFlags: if flash {
-                        FLASHW_TRAY | FLASHW_TIMERNOFG
-                    } else {
-                        FLASHW_STOP
-                    },
-                    uCount: u32::MAX,
-                    dwTimeout: 0,
-                };
-                unsafe {
-                    let _ = FlashWindowEx(&info);
-                }
-                self.flashing = flash;
-            }
+            self.attention.update(hwnd, eligible, arrived);
         }
         false
     }
@@ -467,6 +488,29 @@ pub(super) fn activate_existing() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taskbar_highlights_only_once_until_acknowledged() {
+        let attention = TaskbarAttention::default();
+        assert_eq!(attention.transition(true, false), None);
+        assert_eq!(attention.transition(true, true), Some(true));
+        assert_eq!(attention.transition(true, false), None);
+        assert_eq!(attention.transition(true, true), None);
+        assert_eq!(attention.transition(false, false), Some(false));
+        assert_eq!(attention.transition(false, false), None);
+        assert_eq!(attention.transition(true, false), None);
+        assert_eq!(attention.transition(true, true), Some(true));
+    }
+
+    #[test]
+    fn active_or_hidden_window_consumes_new_arrivals_without_deferred_highlight() {
+        let attention = TaskbarAttention::default();
+        assert_eq!(attention.transition(false, true), None);
+        assert_eq!(attention.transition(true, false), None);
+        assert_eq!(attention.transition(true, true), Some(true));
+        assert_eq!(attention.transition(false, true), Some(false));
+        assert_eq!(attention.transition(true, false), None);
+    }
 
     #[tokio::test]
     async fn warm_launch_acknowledges_show_but_another_autostart_stays_hidden() {

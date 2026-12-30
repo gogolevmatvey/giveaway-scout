@@ -4,6 +4,7 @@ pub mod models;
 pub mod monitoring;
 pub mod redirects;
 pub mod sources;
+pub mod steam_news;
 pub mod steam_offers;
 pub mod storage;
 
@@ -22,12 +23,14 @@ pub use delivery::{
 pub use models::{
     AppSettings, AutostartTarget, DataCounts, DateFormat, DiscoveryResult, GameStore, GiveawayItem,
     GiveawayKind, GiveawaySource, InitialSyncMode, LogLevels, MobilePlatforms, NotificationRecord,
-    SourceCheckIntervals, SourcePhase, SourceStatus, TimeFormat,
+    SourceCheckIntervals, SourcePhase, SourceStatus, SteamNewsDetails, SteamNewsStatus,
+    SteamNewsUpdate, TimeFormat,
 };
 pub use monitoring::{
     HttpPageFetcher, MonitoringOutcome, PageFetchError, PageFetcher, SourceCheckResult,
     SourceFailure, SourceFailureReason, apply_source_check, apply_source_check_in_batch,
-    check_source, check_source_in_region, check_sources, check_steam_db_with_dlc,
+    apply_supplement_in_batch, check_source, check_source_in_region, check_sources,
+    check_steam_db_with_dlc,
 };
 pub use redirects::{
     HttpRedirectTransport, OriginResolveError, OriginResolver, RedirectResponse, RedirectTransport,

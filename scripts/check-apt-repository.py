@@ -203,33 +203,42 @@ class AptRepositoryTests(unittest.TestCase):
                 thread.join(timeout=5)
                 self.assertFalse(thread.is_alive())
 
-    def test_resolute_accepts_separate_components_with_independent_browser_version(self):
-        packages = [self.fixture]
-        for suffix, version in (("cli", "0.1.0"), ("wpe", "2.54.5-1")):
-            packages.append(self.make_deb(self.case / suffix, self.case / f"{suffix}.deb",
-                                          package=f"giveaway-scout-{suffix}", version=version))
+    def test_resolute_installs_and_upgrades_only_selected_components(self):
+        cli = self.make_deb(self.case / "cli", self.case / "cli.deb", package="giveaway-scout-cli")
+        packages = [self.fixture, cli]
         repo = self.prepare(suite="resolute", deb=packages)
         client = self.apt_environment(repo, suite="resolute")
         self.apt(client, "update")
-        self.apt(client, "download", "giveaway-scout", "giveaway-scout-cli", "giveaway-scout-wpe")
+        self.apt(client, "download", "giveaway-scout", "giveaway-scout-cli")
         self.assertCountEqual([builder.digest(p) for p in client[0].glob("*.deb")],
                               [builder.digest(p) for p in packages])
         status = client[0] / "status"
-        status.write_text(
-            "Package: giveaway-scout-cli\nStatus: install ok installed\nPriority: optional\n"
-            f"Section: utils\nArchitecture: {self.arch}\nVersion: 0.0.1\n"
-            "Maintainer: Test <fixture@example.invalid>\nDescription: Upgrade fixture\n\n"
-        )
-        report = self.apt(client, "--simulate", "upgrade")
-        self.assertIn("Inst giveaway-scout-cli [0.0.1] (0.1.0", report)
-        self.assertNotIn("Inst giveaway-scout-wpe", report)
-        self.assertNotIn("Inst giveaway-scout ", report)
+
+        def installed(name):
+            return (f"Package: {name}\nStatus: install ok installed\nPriority: optional\n"
+                    f"Section: utils\nArchitecture: {self.arch}\nVersion: 0.0.1\n"
+                    "Maintainer: Test <fixture@example.invalid>\nDescription: Upgrade fixture\n\n")
+
+        def changed(report):
+            self.assertNotRegex(report, r"(?m)^(?:Remv|Purg) ")
+            return re.findall(r"^Inst (\S+)", report, re.MULTILINE)
+
+        gui, cli = "giveaway-scout", "giveaway-scout-cli"
+        for selected in ([gui], [cli], [gui, cli]):
+            with self.subTest(selected=selected):
+                status.write_text("")
+                self.assertCountEqual(changed(self.apt(client, "--simulate", "install", *selected)), selected)
+                previous = "".join(installed(name) for name in selected)
+                for legacy in ("", installed("giveaway-scout-wpe")):
+                    status.write_text(previous + legacy)
+                    report = self.apt(client, "--simulate", "upgrade")
+                    self.assertCountEqual(changed(report), selected)
+                    for name in selected:
+                        self.assertIn(f"Inst {name} [0.0.1] (0.1.0", report)
 
     def test_signed_notes_round_trip_only_for_gui_in_real_apt(self):
-        packages = [self.fixture]
-        for suffix in ("cli", "wpe"):
-            packages.append(self.make_deb(self.case / suffix, self.case / f"{suffix}.deb",
-                                          package=f"giveaway-scout-{suffix}"))
+        cli = self.make_deb(self.case / "cli", self.case / "cli.deb", package="giveaway-scout-cli")
+        packages = [self.fixture, cli]
         en, ru = self.case / "en.txt", self.case / "ru.txt"
         en.write_bytes(b"New in Scout\n\nPackage: example\nVersion: 9\n")
         ru.write_bytes(("Новое в Scout\n" + "я" * 19986).encode())
@@ -240,8 +249,8 @@ class AptRepositoryTests(unittest.TestCase):
         for lang, file in (("En", en), ("Ru", ru)):
             encoded, = re.findall(rf"^X-Scout-Notes-{lang}: (\S+)$", record, re.MULTILINE | re.IGNORECASE)
             self.assertEqual(base64.b64decode(encoded, validate=True), file.read_bytes())
-        for name in ("giveaway-scout-cli", "giveaway-scout-wpe"):
-            self.assertNotIn("x-scout-notes-", self.apt(client, "show", name, executable="apt-cache").lower())
+        self.assertNotIn("x-scout-notes-", self.apt(client, "show", "giveaway-scout-cli",
+                                                  executable="apt-cache").lower())
 
     def test_rejects_invalid_notes_or_missing_gui(self):
         path = self.case / "notes"
@@ -387,6 +396,7 @@ class AptRepositoryTests(unittest.TestCase):
     def test_rejects_other_packages_wrong_elf_architecture_and_missing_application(self):
         for label, options, error in (
             ("other-package", {"package": "other-application"}, "Only giveaway-scout"),
+            ("legacy-browser", {"package": "giveaway-scout-wpe"}, "Only giveaway-scout"),
             ("wrong-arch", {"arch": "arm64" if self.arch == "amd64" else "amd64"}, "architecture"),
             ("missing-app", {"include_app": False}, "does not contain"),
         ):

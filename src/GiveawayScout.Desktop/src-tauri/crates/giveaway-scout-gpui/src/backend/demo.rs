@@ -3,11 +3,44 @@
 use super::{Backend, DEFAULT_ORDER};
 use giveaway_scout_core::{
     AppSettings, DateFormat, GameStore, GiveawaySource, InitialSyncMode, MobilePlatforms,
-    NotificationRecord, SourcePhase, SourceStatus, TimeFormat,
+    NotificationRecord, SourceFailure, SourceFailureReason, SourcePhase, SourceStatus, TimeFormat,
 };
 use time::{Date, Month, UtcOffset, format_description::well_known::Rfc3339};
 
 impl Backend {
+    // The guest creates each marker after recording the button's baseline.
+    // Use real history counts without sending a toast or contacting a source.
+    #[cfg(all(windows, feature = "ui-tests"))]
+    pub(super) fn poll_taskbar_fixture(&mut self) -> bool {
+        let Some(step) = self.taskbar_step else {
+            return false;
+        };
+        let signals = [
+            "active",
+            "minimized",
+            "minimized.again",
+            "behind",
+            "behind.again",
+        ];
+        let Some(signal) = signals.get(step) else {
+            return false;
+        };
+        if !std::path::Path::new(signal).is_file() {
+            return false;
+        }
+        let mut item = self.history[0].clone();
+        item.id = format!("taskbar-{step}");
+        item.campaign_id = Some(item.id.clone());
+        item.title = format!("Taskbar notification {}", step + 1);
+        item.read_at_utc = None;
+        self.history.insert(0, item);
+        self.reload_history().expect("in-memory history");
+        self.history_changed = true;
+        self.taskbar_step = Some(step + 1);
+        eprintln!("taskbar {signal} unread={}", self.unread);
+        true
+    }
+
     pub(crate) fn demo_profile(ru: bool, onboarding: bool) -> Self {
         let settings = AppSettings {
             steam_country: Some("RU".into()),
@@ -49,6 +82,94 @@ impl Backend {
                 status
             })
             .collect();
+    }
+
+    pub(crate) fn demo_steam_news(&mut self) {
+        use giveaway_scout_core::{SteamNewsDetails, SteamNewsStatus::*};
+        self.settings.steam_news_enabled = true;
+        self.settings.source_display_order = Some(vec![GiveawaySource::SteamNews]);
+        self.demo_last_check = "2026-12-29T11:34:00Z".into();
+        self.refresh_status().expect("in-memory status");
+        let fixtures = [
+            (
+                "CyberArena",
+                3751810,
+                "1852363463750853",
+                Planned,
+                true,
+                None,
+            ),
+            (
+                "The Witch Trials EP1 The Abyss Gazer",
+                5016420,
+                "1852363463741044",
+                Planned,
+                false,
+                Some("2026-12-29T18:00:00Z"),
+            ),
+            ("Northern Lights", 12340, "1234", Overdue, false, None),
+            ("Hazel Valley", 12341, "1235", Cancelled, false, None),
+            ("Orbit Express", 12342, "1236", Undated, false, None),
+            ("Tower of Mist", 12343, "1237", Paid, false, None),
+        ];
+        for (row, (name, app, gid, status, tentative, time)) in
+            self.history.iter_mut().zip(fixtures)
+        {
+            row.title = name.into();
+            row.received_at_utc = self.demo_last_check.clone();
+            if row.read_at_utc.is_some() {
+                row.read_at_utc = Some(row.received_at_utc.clone());
+            }
+            row.store = GameStore::Steam;
+            row.source = GiveawaySource::SteamNews.storage_name().into();
+            row.detected_sources = vec![GiveawaySource::SteamNews];
+            row.origin_source = Some(GiveawaySource::SteamNews);
+            row.url = format!("https://store.steampowered.com/app/{app}/");
+            row.kind = "goingPaid".into();
+            row.expires_at_utc = None;
+            row.steam_news = Some(SteamNewsDetails {
+                date: "2026-12-29".into(),
+                at_utc: time.map(str::to_owned),
+                status,
+                tentative,
+                announcement_url: format!(
+                    "https://store.steampowered.com/news/externalpost/steam_community_announcements/{gid}"
+                ),
+            });
+        }
+    }
+
+    pub(crate) fn demo_epic_fallback(&mut self, mixed: bool) {
+        use GiveawaySource::{EpicGamesStore, GamerPower, GiveeClub, SteamNews};
+        self.settings.steam_news_enabled = mixed;
+        self.settings.source_display_order = Some(vec![EpicGamesStore, SteamNews]);
+        let card = &mut self.history[0];
+        card.source = GamerPower.storage_name().into();
+        card.origin_source = Some(EpicGamesStore);
+        card.detected_sources = vec![GamerPower, GiveeClub];
+        card.expires_at_utc = None;
+        card.url = "https://store.epicgames.com/p/1000xresist".into();
+        self.refresh_status().expect("in-memory status");
+        for status in &mut self.statuses {
+            match status.source {
+                EpicGamesStore if mixed => {
+                    status.phase = SourcePhase::Error;
+                    status.last_error = Some(SourceFailure {
+                        source: EpicGamesStore,
+                        message: "Epic feed unavailable".into(),
+                        reason: SourceFailureReason::Http { status: 503 },
+                    });
+                }
+                SteamNews if mixed => {
+                    status.last_warning = Some(SourceFailure {
+                        source: SteamNews,
+                        message: "Steam News timeout".into(),
+                        reason: SourceFailureReason::Timeout,
+                    });
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(super) fn populate_demo(&mut self) {
@@ -163,6 +284,7 @@ impl Backend {
                     last_delivery_error: None,
                     expires_at_utc: (source == EpicGamesStore).then(|| timestamp(day + 1, 19, 0)),
                     claim_page_title: None,
+                    steam_news: None,
                 }
             })
             .collect();

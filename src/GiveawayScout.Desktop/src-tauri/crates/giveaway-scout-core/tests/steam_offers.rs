@@ -1,10 +1,18 @@
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Mutex, atomic::AtomicUsize},
+    time::Duration,
+};
 
 use giveaway_scout_core::{
     GameStore, GiveawayItem, GiveawayKind, GiveawaySource, PageFetchError, PageFetcher,
     check_steam_db_with_dlc,
+    monitoring::check_steam_db_in_batch,
     sources::STEAM_DB_FEED_URL,
-    steam_offers::{PicsPackage, SteamOffer, SteamStoreResult, candidate_app_id, store_offers},
+    steam_offers::{
+        PicsPackage, SteamCatalog, SteamOffer, SteamStoreResult, candidate_app_id, store_offers,
+        store_offers_in_batch,
+    },
 };
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -44,6 +52,7 @@ struct Store {
     batches: Mutex<VecDeque<Batch>>,
     feed: Option<Value>,
     timeout_on: Option<u32>,
+    country: Option<&'static str>,
 }
 
 impl Store {
@@ -69,7 +78,7 @@ impl PageFetcher for Store {
         let (key, encoded) = url.query_pairs().next().unwrap();
         assert_eq!(key, "input_json");
         let req: Value = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(req["context"]["country_code"], "RU");
+        assert_eq!(req["context"]["country_code"], self.country.unwrap_or("RU"));
         assert_eq!(req["data_request"]["include_all_purchase_options"], true);
         let (expected, rows) = self
             .batches
@@ -163,6 +172,138 @@ async fn steamdb_keeps_game_and_dlc_separate_in_the_requested_market() {
     assert_eq!(candidate_app_id(candidate, None), Some(DLC));
     assert!(!result.items[1].is_dlc);
     assert_eq!(result.items[1].source_id, "42:16");
+}
+
+#[tokio::test]
+async fn steamdb_and_aggregators_share_dlc_and_parent_in_either_order() {
+    let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    for steamdb_first in [true, false] {
+        let catalog = SteamCatalog::default();
+        let saved = AtomicUsize::default();
+        let mut store = Store::new([
+            (vec![DLC], vec![dlc(DLC, PARENT, PACKAGE)]),
+            (vec![PARENT], vec![game(PARENT)]),
+            (vec![DLC + 1], vec![dlc(DLC + 1, PARENT, PACKAGE + 1)]),
+        ]);
+        store.feed = Some(json!({"feed":[{"post":{
+            "author":{"did":"did:plc:5rpt2nfpjlfmrncbbrgoucm5"},
+            "record":{"text":"New free to keep DLC giveaway on Steam: The Holiday Express",
+                      "createdAt":now, "embed":{"external":{"uri":CLAIM}}}
+        }}]}));
+        let db = check_steam_db_in_batch(&store, "RU", &catalog, &saved);
+        let first = store_offers_in_batch(&store, "RU", &[DLC], &catalog, &saved);
+        let (feed, offers) = if steamdb_first {
+            (db.await, first.await.unwrap())
+        } else {
+            let offers = first.await.unwrap();
+            (db.await, offers)
+        };
+        assert!(feed.failures.is_empty());
+        assert!(feed.items[0].is_dlc);
+        assert!(matches!(offers[&DLC], SteamStoreResult::Active(_)));
+        let next = store_offers_in_batch(&store, "RU", &[DLC + 1, DLC], &catalog, &saved)
+            .await
+            .unwrap();
+        assert_eq!(next[&DLC], offers[&DLC]);
+        assert!(matches!(next[&(DLC + 1)], SteamStoreResult::Active(_)));
+        assert!(store.batches.lock().unwrap().is_empty());
+        // A partial overlap with the second DLC saves IDs, not an entire request.
+        assert_eq!(saved.into_inner(), 2);
+    }
+}
+
+#[tokio::test]
+async fn steam_sharing_is_local_to_a_batch_and_country_and_skips_failed_responses() {
+    let catalog = SteamCatalog::default();
+    let saved = AtomicUsize::default();
+    let mut store = Store::new([
+        (vec![1], vec![]),
+        (vec![1], vec![game(1), game(1)]),
+        (vec![1], vec![game(1)]),
+        (
+            vec![1],
+            vec![json!({"id":1, "item_type":0, "success":15,"visible":false})],
+        ),
+        (vec![1], vec![game(1)]),
+    ]);
+    store.timeout_on = Some(1);
+    assert!(
+        store_offers_in_batch(&store, "RU", &[1], &catalog, &saved)
+            .await
+            .is_err()
+    );
+    store.timeout_on = None;
+    for (cc, expected) in [
+        ("RU", SteamStoreResult::Unknown),
+        ("RU", SteamStoreResult::Other),
+        ("RO", SteamStoreResult::Unavailable),
+    ] {
+        store.country = Some(cc);
+        let results = store_offers_in_batch(&store, cc, &[1], &catalog, &saved)
+            .await
+            .unwrap();
+        assert_eq!(results[&1], expected);
+    }
+    let next = SteamCatalog::default();
+    let changed = store_offers_in_batch(&store, "RO", &[1], &next, &saved)
+        .await
+        .unwrap();
+    assert_eq!(changed[&1], SteamStoreResult::Other);
+    assert_eq!(saved.into_inner(), 0);
+    assert!(store.batches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn timeout_for_new_ids_preserves_an_already_verified_offer() {
+    let mut store = Store::new([
+        (vec![DLC], vec![dlc(DLC, PARENT, PACKAGE)]),
+        (vec![PARENT], vec![game(PARENT)]),
+        (vec![DLC + 1], vec![]),
+    ]);
+    store.timeout_on = Some(DLC + 1);
+    let catalog = SteamCatalog::default();
+    let saved = AtomicUsize::default();
+    let first = store_offers_in_batch(&store, "RU", &[DLC], &catalog, &saved)
+        .await
+        .unwrap();
+    let second = store_offers_in_batch(&store, "RU", &[DLC, DLC + 1], &catalog, &saved)
+        .await
+        .unwrap();
+    assert_eq!(second[&DLC], first[&DLC]);
+    assert_eq!(second[&(DLC + 1)], SteamStoreResult::Unknown);
+    assert!(store.batches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_overlapping_requests_share_ids_and_cancellation_releases_waiters() {
+    struct Paused(Store);
+    impl PageFetcher for Paused {
+        async fn get_text(&self, url: &str) -> Result<String, PageFetchError> {
+            tokio::task::yield_now().await;
+            self.0.get_text(url).await
+        }
+    }
+    let store = Paused(Store::new([
+        (vec![1, 2], vec![game(1), game(2)]),
+        (vec![3], vec![game(3)]),
+    ]));
+    let catalog = SteamCatalog::default();
+    let saved = AtomicUsize::default();
+    let lookup = |ids: &'static [u32]| store_offers_in_batch(&store, "RU", ids, &catalog, &saved);
+    let mut cancelled = Box::pin(lookup(&[1, 2]));
+    let mut first = Box::pin(lookup(&[2, 1]));
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    assert!(futures_util::poll!(&mut first).is_pending());
+    drop(cancelled);
+    let (a, b, c) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(biased; first, lookup(&[2, 3]), lookup(&[1, 2]))
+    })
+    .await
+    .unwrap();
+    assert_eq!(a.unwrap(), c.unwrap());
+    assert_eq!(b.unwrap().len(), 2);
+    assert!(store.0.batches.lock().unwrap().is_empty());
+    assert_eq!(saved.into_inner(), 1);
 }
 
 #[tokio::test]

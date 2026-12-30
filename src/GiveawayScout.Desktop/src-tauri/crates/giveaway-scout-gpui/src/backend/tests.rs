@@ -17,7 +17,7 @@ fn demo_opens_locally_and_keeps_counts_consistent() {
     );
     let first = model.history[0].id.clone();
     model.open(&first).unwrap();
-    model.mark(&first).unwrap();
+    model.visit(&first, HistoryAction::MarkRead).unwrap();
     assert_eq!(model.unread, 2);
     model.mark_all().unwrap();
     assert_eq!(model.unread, 0);
@@ -26,6 +26,23 @@ fn demo_opens_locally_and_keeps_counts_consistent() {
     assert!(model.history.is_empty());
     assert_eq!(model.counts, DataCounts::default());
     assert!(!model.has_more);
+}
+
+#[test]
+fn epic_fallback_uses_the_store_in_history_and_system_notifications() {
+    for (ru, label) in [
+        (false, "Epic Games Store · Giveaway"),
+        (true, "Epic Games Store · Раздача"),
+    ] {
+        let mut model = Backend::demo_profile(ru, false);
+        model.demo_epic_fallback(false);
+        let card = &model.history[0];
+        assert_eq!(crate::format::describe(card, ru), label);
+        let toast = notifications::request(card, &model.settings);
+        assert!(toast.body.contains("Epic Games Store"));
+        assert!(!toast.body.contains("GamerPower"));
+        assert!(!toast.body.contains("Givee Club"));
+    }
 }
 
 #[test]
@@ -70,6 +87,72 @@ fn invalid_setting_does_not_replace_active_configuration() {
 }
 
 #[test]
+fn steam_news_links_are_checked_against_the_game_and_steam_origin() {
+    let mut profile = Backend::demo_profile(true, false);
+    profile.demo_steam_news();
+    let game = &mut profile.history[0];
+    assert!(checked_announcement(game).is_ok());
+    let valid = "https://steamcommunity.com/ogg/3751810/announcements/detail/759583093144160201";
+    game.steam_news.as_mut().unwrap().announcement_url = valid.into();
+    assert_eq!(checked_announcement(game).unwrap().as_str(), valid);
+    for bad in [
+        valid.replace("3751810", "3751811"),
+        valid.replace("https:", "http:"),
+        valid.replace("steamcommunity.com", "steamcommunity.com.example.com"),
+        valid.replace("steamcommunity.com", "fake@steamcommunity.com"),
+        valid.replace("detail", "redirect"),
+        format!("{valid}?redirect=elsewhere"),
+        "https://store.steampowered.com/news/externalpost/steam_community_announcements/not-an-id"
+            .into(),
+    ] {
+        game.steam_news.as_mut().unwrap().announcement_url = bad;
+        assert!(checked_announcement(game).is_err());
+    }
+}
+
+#[test]
+fn steam_news_cards_and_system_notifications_share_the_date_and_status() {
+    for (ru, day, heading, overdue) in [
+        (
+            true,
+            "Предварительно 29.12.2026",
+            "Станет платной",
+            "игра пока бесплатна",
+        ),
+        (
+            false,
+            "Tentatively 12/29/2026",
+            "Going paid",
+            "game is still free",
+        ),
+    ] {
+        let mut profile = Backend::demo_profile(ru, false);
+        profile.demo_steam_news();
+        let request = notifications::request(&profile.history[0], &profile.settings);
+        assert_eq!(request.title, "CyberArena");
+        assert!(
+            request
+                .body
+                .contains(&format!("Steam · Steam News · {heading}"))
+        );
+        assert!(request.body.ends_with(day));
+        let exact = notifications::request(&profile.history[1], &profile.settings);
+        assert!(exact.body.ends_with(&crate::format::stamp(
+            "2026-12-29T18:00:00Z",
+            &profile.settings
+        )));
+        let late = notifications::request(&profile.history[2], &profile.settings);
+        assert!(late.body.contains(overdue));
+        for row in &profile.history[2..6] {
+            let body = notifications::request(row, &profile.settings).body;
+            assert!(
+                !body.contains("steamNews.") && !body.contains(heading) && !body.contains("2026")
+            );
+        }
+    }
+}
+
+#[test]
 fn links_must_be_http_without_credentials() {
     assert!(checked_url("https://store.steampowered.com/app/123/").is_ok());
     for url in [
@@ -97,11 +180,14 @@ fn live_profile_is_separate_from_existing_application() {
 fn desktop_notifications_follow_display_language_and_platform() {
     let model = Backend::demo_profile(true, false);
     let giveaway = &model.history[5];
-    let request = notifications::request(giveaway, "ru", true);
+    let request = notifications::request(giveaway, &model.settings);
     assert_eq!(request.title, "Новая раздача: Breathedge");
     assert!(request.body.contains("Источник: Fanatical"));
     assert!(request.play_sound);
-    let mobile = notifications::request(&model.history[6], "en", false);
+    let mut english = model.settings.clone();
+    english.language_code = Some("en".into());
+    english.notification_sound_enabled = false;
+    let mobile = notifications::request(&model.history[6], &english);
     assert_eq!(mobile.title, "The Dark Meadow");
     assert!(mobile.body.contains("Epic Games · Android, iOS"));
     assert!(!mobile.play_sound);

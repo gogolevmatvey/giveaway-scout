@@ -59,7 +59,10 @@ impl Choice {
         // the user enables this store, enables a regional source or clears a country.
         let saved = &s.backend.settings;
         let direct_enabled = match self {
-            Self::Steam => s.draft.steam_db_enabled && !saved.steam_db_enabled,
+            Self::Steam => {
+                (s.draft.steam_db_enabled && !saved.steam_db_enabled)
+                    || (s.draft.steam_news_enabled && !saved.steam_news_enabled)
+            }
             Self::Epic => s.draft.epic_games_store_enabled && !saved.epic_games_store_enabled,
             _ => false,
         };

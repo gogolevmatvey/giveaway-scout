@@ -117,6 +117,12 @@ foreach ($case in @(
     @{ Arguments = @{ Suite = 'InstallerUi' }; Message = 'InstallerUi requires -Setup' }
     @{ Arguments = @{ Setup = 'unused.exe' }; Message = 'apply only to InstallerUi' }
     @{ Arguments = @{ Language = 'ru' }; Message = 'apply only to InstallerUi' }
+    @{ Arguments = @{ Suite = 'WebView2Diagnostics' }; Message = 'Specify -RuntimeTestExe' }
+    @{ Arguments = @{ Suite = 'GpuiUi'; EpicProductsOnly = $true }; Message = '-EpicProductsOnly applies only to WebView2Diagnostics' }
+    @{ Arguments = @{ Suite = 'NativeUi'; SteamNewsOnly = $true }; Message = '-SteamNewsOnly requires GpuiUi' }
+    @{ Arguments = @{ Suite = 'GpuiUi'; SteamNewsOnly = $true; AutoCleanupOnly = $true }; Message = '-SteamNewsOnly requires GpuiUi' }
+    @{ Arguments = @{ Suite = 'WebView2Diagnostics'; EpicProductsOnly = $true }; Message = 'Specify -RuntimeTestExe' }
+    @{ Arguments = @{ Suite = 'NativeUi'; RuntimeTestExe = 'unused.exe' }; Message = 'Specify -RuntimeTestExe' }
     @{ Arguments = @{ Suite = 'InstallerUi'; LogLevelsOnly = $true }; Message = '-LogLevelsOnly applies only to NativeUi' }
     @{ Arguments = @{ DisplayPreferencesOnly = $true; LogLevelsOnly = $true }; Message = 'Select only one NativeUi scenario' }
 )) {
@@ -127,6 +133,182 @@ foreach ($case in @(
 }
 'verified VM test argument guards'
 `);
+});
+
+test('GPUI receipts require all Epic and Steam News scenes at every size and language', { skip: process.platform !== 'win32' }, () => {
+  const measure = path.join(path.dirname(host), 'gpui/measure-guest.ps1');
+  powershell(String.raw`
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
+$tokens = $errors = $null
+$script = [Management.Automation.Language.Parser]::ParseFile(${quote(measure)}, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'GPUI guest script has syntax errors' }
+$epicOnly = $true
+# Only evaluate the guest's choice of scenes. No capturing, UI input or VM connection.
+$modes = $script.Find({param($n)
+    $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$modes'
+}, $true)
+$scenes = & ([scriptblock]::Create($modes.Right.Extent.Text))
+if (($scenes -join ',') -cne 'epic-warning,epic-mixed,epic-component') { throw 'Missing Epic scene' }
+$script = [Management.Automation.Language.Parser]::ParseFile(${quote(host)}, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'VM host script has syntax errors' }
+$check = $script.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Extent.Text.Contains('GPUI receipt incomplete')
+}
+$validate = [scriptblock]::Create($check.Extent.Text)
+$runDirectory = $env:TEMP
+$Suite = 'GpuiUi'
+$EpicWarningsOnly = $true
+$gpuiHash = 'mock'
+$runId = 'test'
+Import-Module Microsoft.PowerShell.Utility
+function Get-Content { $sample | ConvertTo-Json -Depth 4 }
+function Get-FileHash { @{ Hash = 'mock' } }
+$shots = foreach ($scene in $scenes) {
+    foreach ($lang in 'en','ru') {
+        foreach ($size in '1100x740','960x600','760x600') {
+            @{ file = "$lang-$size-$scene.png"; sha256 = 'mock' }
+        }
+    }
+}
+$sample = @{ id = $runId; hash = $gpuiHash; complete = $true; shots = $shots }
+& $validate
+$sample.shots = $shots[0..11]
+try { & $validate } catch { $rejected = $_.Exception.Message -like 'GPUI receipt incomplete*' }
+if (!$rejected) { throw 'Accepted a gallery without the component hint' }
+$EpicWarningsOnly = $false
+$epicOnly = $false
+$steamNewsOnly = $true
+$scenes = & ([scriptblock]::Create($modes.Right.Extent.Text))
+if (($scenes -join ',') -cne 'steam-news,steam-news-settings') { throw 'Missing Steam News scene' }
+$sample.shots = @(foreach ($scene in $scenes) {
+    foreach ($lang in 'en','ru') {
+        foreach ($size in '1100x740','960x600','760x600') {
+            @{ file = "$lang-$size-$scene.png"; sha256 = 'mock' }
+        }
+    }
+})
+& $validate
+$sample.shots[0].file = 'en-1100x740-home.png'
+$rejected = $false
+try { & $validate } catch { $rejected = $_.Exception.Message -like 'Invalid GPUI image*' }
+if (!$rejected) { throw 'Accepted an unrelated scene in the Steam News gallery' }
+'verified VM test Epic and Steam News scenarios'
+`);
+});
+
+test('WebView2 VM validates separate full and Epic-only runs, memory samples, logs and leaked profiles', { skip: process.platform !== 'win32' }, () => {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'giveaway-scout-vm webview2-'));
+  try {
+    const scripts = path.join(temporary, 'scripts');
+    const deps = path.join(temporary, 'src/GiveawayScout.Desktop/src-tauri/target-windows-x64-next/debug/build/giveaway-scout-runtime/0123456789abcdef/out');
+    const binary = path.join(deps, 'giveaway_scout_runtime-0123456789abcdef.exe');
+    const prepare = path.join(scripts, 'prepare-windows-vm-test.ps1');
+    fs.mkdirSync(scripts);
+    fs.mkdirSync(deps, { recursive: true });
+    fs.copyFileSync(path.join(path.dirname(host), path.basename(prepare)), prepare);
+    fs.writeFileSync(binary, 'mock only');
+    fs.writeFileSync(path.join(deps, 'giveaway_scout_runtime-fedcba9876543210.exe'), 'wrong binary');
+    powershell(String.raw`
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$RunDirectory = ${quote(temporary)}
+# Keep Windows PowerShell from autoloading the host's PowerShell 7 utility module.
+$env:PSModulePath = "$PSHOME\Modules"
+$temp = (New-Item -ItemType Directory -Path (Join-Path $RunDirectory 'temp')).FullName
+$utf8 = [Text.UTF8Encoding]::new($false)
+$stage = Join-Path $RunDirectory 'stage'
+& ${quote(prepare)} -StageDirectory $stage -Suite WebView2Diagnostics -RuntimeTestExe ${quote(binary)}
+$bundle = @(Get-ChildItem -LiteralPath $stage -Force)
+if ($bundle.Count -ne 1 -or $bundle[0].Name -cne 'webview2-test.exe' -or
+    [IO.File]::ReadAllText($bundle[0].FullName) -cne 'mock only') { throw 'Unexpected files in WebView2 bundle' }
+Copy-Item -LiteralPath $bundle[0].FullName -Destination $RunDirectory
+foreach ($file in ${quote(guest)}, ${quote(host)}) {
+    $tokens = $null
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw "Parse errors in $file" }
+    foreach ($fn in $ast.FindAll({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @(
+            'Require-BundleFile','Get-RemainingBrowserProfiles','Get-BrowserSample','Invoke-WebView2Diagnostics','Confirm-WebView2Diagnostics'
+        )
+    }, $true)) { . ([scriptblock]::Create($fn.Extent.Text)) }
+}
+function Get-CimInstance($ClassName, $Filter, $Property) {
+    if ($ClassName -eq 'Win32_VideoController') { return @{Name='Test adapter'; DriverVersion='1'} }
+    @{ ProcessId=123; ParentProcessId=122; WorkingSetSize=50; CommandLine='' }
+    @{ ProcessId=122; ParentProcessId=121; WorkingSetSize=25; CommandLine=$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS }
+    @{ ProcessId=125; ParentProcessId=500; WorkingSetSize=1000; CommandLine='' }
+}
+function Start-Process($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle,
+        $RedirectStandardOutput, $RedirectStandardError, [switch]$PassThru) {
+    if (($ArgumentList -join ' ') -cne "--ignored --exact isolated_webview::tests::$expectedTest --nocapture --test-threads=1" -or
+        $WindowStyle -ne 'Hidden' -or $WorkingDirectory -ne $RunDirectory -or !$PassThru -or
+        (Split-Path -Parent $RedirectStandardOutput) -ne $env:GIVEAWAY_SCOUT_VM_REPORT) { throw 'Incorrect WebView2 test command' }
+    if ($epicOnly -and ($env:GIVEAWAY_SCOUT_VM_GPU -cne 'default' -or $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS)) {
+        throw 'Epic-only diagnostics must run with default graphics settings'
+    }
+    [IO.File]::WriteAllText($RedirectStandardOutput, "$expectedMarker test result: ok. 1 passed; 0 failed;")
+    [IO.File]::WriteAllText((Join-Path $env:GIVEAWAY_SCOUT_VM_REPORT 'Giveaway Scout.log'), 'mock log')
+    $process = [pscustomobject]@{ Handle=1; Id=121; ExitCode=0 }
+    $process | Add-Member ScriptMethod WaitForExit { if ($args.Count) { Start-Sleep -Milliseconds 5; return $true } }
+    return $process
+}
+$runtimeHash = (Get-FileHash -LiteralPath $bundle[0].FullName).Hash
+foreach ($epicOnly in $false, $true) {
+    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--disable-gpu'
+    $expectedTest = if ($epicOnly) { 'epic_products_vm' } else { 'webview2_vm_diagnostics' }
+    $expectedMarker = if ($epicOnly) { 'SCOUT_EPIC_PRODUCTS_OK reads=2' } else { 'SCOUT_WEBVIEW2_OK reads=50' }
+    $reportDirectory = "reports/$expectedTest"
+    Invoke-WebView2Diagnostics -EpicProductsOnly:$epicOnly
+    $reports = Join-Path $RunDirectory $reportDirectory
+    $proof = Get-Content -LiteralPath (Join-Path $reports 'diagnostic.json') -Raw | ConvertFrom-Json
+    Confirm-WebView2Diagnostics $proof (Split-Path -Leaf $RunDirectory) $runtimeHash $reports -EpicProductsOnly:$epicOnly
+    if ($proof.runs[0].disableGpuObserved -or $proof.runs[0].peakWebView2WorkingSetBytes -ne 75) {
+        throw 'Run mode or working set attribution incorrect'
+    }
+    if ($epicOnly) {
+        if ($proof.runs.Count -ne 1 -or $proof.runs[0].reads -ne 2) { throw 'Expected a single two-country pass' }
+    } elseif ($proof.runs.Count -ne 2 -or !$proof.runs[1].disableGpuObserved -or $proof.runs[1].reads -ne 50) {
+        throw 'Expected two complete GPU passes'
+    }
+    $rejected = $false
+    try { Confirm-WebView2Diagnostics $proof $proof.runId $runtimeHash $reports -EpicProductsOnly:(!$epicOnly) } catch { $rejected = $true }
+    if (!$rejected) { throw 'Cross-suite receipt was accepted' }
+    foreach ($field in 'remainingProfiles','reads','exitCode','mode','elapsedMs','samples','peakWebView2WorkingSetBytes','stdoutSha256','testSha256') {
+        $bad = $proof | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        if ($field -eq 'testSha256') { $bad.testSha256 = 'wrong' }
+        elseif ($field -in 'elapsedMs','samples','peakWebView2WorkingSetBytes') { $bad.runs[-1].$field = 0 }
+        else { $bad.runs[-1].$field = 1 }
+        try { Confirm-WebView2Diagnostics $bad $proof.runId $runtimeHash $reports -EpicProductsOnly:$epicOnly } catch { continue }
+        throw "Accepted an invalid $field"
+    }
+    $outFile = Join-Path $reports 'default/stdout.log'
+    foreach ($line in "test result: ok. 1 passed; 0 failed;", "$expectedMarker test result: ok. 0 passed; 0 failed;") {
+        [IO.File]::WriteAllText($outFile, $line)
+        $proof.runs[0].stdoutSha256 = (Get-FileHash -LiteralPath $outFile).Hash
+        try { Confirm-WebView2Diagnostics $proof $proof.runId $runtimeHash $reports -EpicProductsOnly:$epicOnly } catch { continue }
+        throw 'Accepted incorrect output with a valid checksum'
+    }
+}
+foreach ($folder in 'giveaway-scout-fanatical-test', 'giveaway-scout-epic-test', 'GiveawayScout\WebView2\epic-test') {
+    New-Item -ItemType Directory -Path (Join-Path $temp $folder) | Out-Null
+}
+New-Item -ItemType File -Path (Join-Path $temp 'GiveawayScout\WebView2\slot-0.scout-v1') | Out-Null
+if ((Get-RemainingBrowserProfiles $temp) -ne 4) { throw 'Missing leaked profile or marker' }
+'verified VM test WebView2 diagnostics'
+`);
+  } finally {
+    powershell(String.raw`
+$ErrorActionPreference = 'Stop'
+$root = Get-Item -LiteralPath ${quote(temporary)}
+if ($root.Parent.FullName -ine [IO.Path]::GetFullPath(${quote(os.tmpdir())}).TrimEnd('\') -or
+    $root.Name -notlike 'giveaway-scout-vm webview2-*' -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+    (Get-ChildItem -LiteralPath $root.FullName -Recurse -Force -Attributes ReparsePoint)) { throw 'Unsafe fixture cleanup' }
+Remove-Item -LiteralPath $root.FullName -Recurse -Force
+'verified VM test fixture cleanup'
+`);
+  }
 });
 
 test('Fanatical VM proof distinguishes two empty catalogues from a verified live offer and from failures', { skip: process.platform !== 'win32' }, () => {

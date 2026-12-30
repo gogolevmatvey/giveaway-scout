@@ -87,6 +87,9 @@ fn source_id(tracking_key: Option<&str>, source: GiveawaySource, fallback: &str)
 pub(super) fn migrate(transaction: &Transaction<'_>) -> Result<(), StorageError> {
     transaction.execute_batch(SCHEMA)?;
     transaction.execute_batch(epic::WRAPPER_SCHEMA)?;
+    // Legacy aliases can call upsert_member twice for the same listing.
+    transaction.execute_batch(super::origin_waits::SCHEMA)?;
+    transaction.execute_batch(super::epic_fallback::SCHEMA)?;
     let records = {
         let mut statement = transaction.prepare(
             "SELECT id, tracking_key, source, kind, title, url, store FROM notification_history ORDER BY rowid"
@@ -179,6 +182,7 @@ pub(super) fn migrate(transaction: &Transaction<'_>) -> Result<(), StorageError>
             | GiveawaySource::GamerPower
             | GiveawaySource::EpicGamesStore
             | GiveawaySource::Fanatical
+            | GiveawaySource::SteamNews
             | GiveawaySource::SteamDb => String::new(),
         };
         let inferred = GiveawayItem {
@@ -285,7 +289,11 @@ pub(super) fn upsert_member(
             .as_deref()
             .and_then(crate::steam_store_app_id)
             .is_some();
-    let effective_url = if epic_product || steam_product || item.mobile_platforms.is_mobile() {
+    let effective_url = if item.source == GiveawaySource::SteamNews {
+        // A Steam News card always opens the app verified by Steam. Cached
+        // redirects from a different feed cannot identify a price transition.
+        &item.url
+    } else if epic_product || steam_product || item.mobile_platforms.is_mobile() {
         // A product link corroborates a listing while its opening link stays
         // with the aggregator until the store confirms the giveaway.
         &item.url
@@ -345,6 +353,15 @@ pub(super) fn upsert_member(
     let mut existing = previous.as_ref().map(|row| row.campaign_id.clone());
     let mut previous_identity = previous.as_ref().and_then(|row| row.identity.clone());
     if let Some(previous) = &previous {
+        if epic::is_listing(item)
+            && previous.url == item.url
+            && super::epic_fallback::visible(transaction, &tracking)?
+        {
+            // A second reporting site has its own wrapper identity. It must
+            // not detach from an already merged card on the next poll.
+            write_member(transaction, item, &previous.campaign_id)?;
+            return Ok((previous.campaign_id.clone(), false));
+        }
         // A provisional pair belongs to these two posts only. Refreshing a
         // wrapper must not replace the canonical product URL or offer ID.
         let paired = previous
@@ -605,7 +622,11 @@ fn anchor_rank(transaction: &Transaction<'_>, id: &str) -> Result<Option<i64>, S
     Ok(transaction.query_row("SELECT h.rowid FROM campaigns c JOIN notification_history h ON h.id=c.anchor_history_id WHERE c.id=?1",[id],|row|row.get(0)).optional()?)
 }
 
-fn merge(transaction: &Transaction<'_>, first: &str, second: &str) -> Result<String, StorageError> {
+pub(super) fn merge(
+    transaction: &Transaction<'_>,
+    first: &str,
+    second: &str,
+) -> Result<String, StorageError> {
     let first_rank = anchor_rank(transaction, first)?;
     let second_rank = anchor_rank(transaction, second)?;
     let (keep, remove) =
@@ -696,6 +717,17 @@ pub(super) fn enrich(
         record.origin_name = name;
         record.expires_at_utc = expires_at;
         record.claim_page_title = claim_page_title;
+        if record.store == GameStore::EpicGames
+            && record.origin_source != Some(GiveawaySource::EpicGamesStore)
+        {
+            super::epic_fallback::enrich(connection, &id, &mut record)?;
+        }
+        if record.source == GiveawaySource::SteamNews.storage_name() {
+            // A confirmed change stops delivery and starts retention. Its
+            // observation time is not a deadline the user could have relied on.
+            record.expires_at_utc = None;
+            record.steam_news = super::steam_news::details(connection, &id)?;
+        }
         let mut statement = connection.prepare(
             "SELECT DISTINCT source,mobile_platforms,is_dlc FROM campaign_members WHERE campaign_id=?1",
         )?;

@@ -5,6 +5,9 @@ use thiserror::Error;
 use time::OffsetDateTime;
 use url::Url;
 
+mod feed_cache;
+use feed_cache::{FeedBody, Validator};
+pub use feed_cache::{FeedCache, FeedUpdate};
 mod games_for_farm;
 pub use games_for_farm::GamesForFarmCheck;
 
@@ -111,10 +114,26 @@ impl HttpPageFetcher {
         url: &str,
         follow_redirects: bool,
     ) -> Result<String, PageFetchError> {
+        match self.request_text(url, follow_redirects, None).await? {
+            FeedBody::Full { text, .. } => Ok(text),
+            FeedBody::NotModified { .. } => Err(unexpected_not_modified(url)),
+        }
+    }
+
+    async fn request_text(
+        &self,
+        url: &str,
+        follow_redirects: bool,
+        validator: Option<&Validator>,
+    ) -> Result<FeedBody, PageFetchError> {
         for attempt in 0..=self.retry_count {
             let response = REDIRECT_STATE
                 .scope((follow_redirects, RefCell::new(None)), async {
-                    self.client.get(url).send().await.map_err(|error| {
+                    let mut request = self.client.get(url);
+                    if let Some(validator) = validator {
+                        request = validator.apply(request);
+                    }
+                    request.send().await.map_err(|error| {
                         // reqwest may attach the initial URL to connection and
                         // timeout errors after a redirect. The callback records
                         // the target within this exact send future's scope.
@@ -132,6 +151,11 @@ impl HttpPageFetcher {
             match response {
                 Ok(response) => {
                     let status = response.status();
+                    if status == reqwest::StatusCode::NOT_MODIFIED {
+                        return Ok(FeedBody::NotModified {
+                            same_url: response.url().as_str() == url,
+                        });
+                    }
                     if !follow_redirects && status.is_redirection() {
                         return Err(PageFetchError::Http {
                             status: status.as_u16(),
@@ -144,11 +168,22 @@ impl HttpPageFetcher {
                     }
 
                     let response = response.error_for_status()?;
+                    let validator = Validator::from_response(&response, url);
                     if is_empty_free_steam_keys_response(url, status) {
-                        return Ok("[]".to_owned());
+                        return Ok(FeedBody::Full {
+                            text: "[]".to_owned(),
+                            bytes: 0,
+                            validator,
+                        });
                     }
-                    match read_http_text(response, MAX_FEED_RESPONSE_BYTES).await {
-                        Ok(text) => return Ok(text),
+                    match read_counted_text(response, MAX_FEED_RESPONSE_BYTES).await {
+                        Ok((text, bytes)) => {
+                            return Ok(FeedBody::Full {
+                                text,
+                                bytes,
+                                validator,
+                            });
+                        }
                         Err(PageFetchError::Request(error)) if attempt < self.retry_count => {
                             log::debug!(
                                 "HTTP response body failed on attempt {} for {url}: {error}",
@@ -176,10 +211,27 @@ impl HttpPageFetcher {
     }
 }
 
+fn unexpected_not_modified(url: &str) -> PageFetchError {
+    PageFetchError::Http {
+        status: 304,
+        message: format!("unexpected 304 without a matching feed snapshot: {url}"),
+    }
+}
+
+#[cfg(test)]
 async fn read_http_text(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     limit: usize,
 ) -> Result<String, PageFetchError> {
+    read_counted_text(response, limit)
+        .await
+        .map(|(text, _)| text)
+}
+
+async fn read_counted_text(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<(String, usize), PageFetchError> {
     let response_url = response.url().clone();
     let too_large = || PageFetchError::ResponseTooLarge {
         url: response_url.clone(),
@@ -211,6 +263,7 @@ async fn read_http_text(
     }
 
     // Keep reqwest's Content-Type and BOM decoding for the bounded body.
+    let bytes = body.len();
     let mut bounded = http::Response::new(body);
     if let Some(content_type) = response.headers().get(http::header::CONTENT_TYPE) {
         bounded
@@ -220,6 +273,7 @@ async fn read_http_text(
     reqwest::Response::from(bounded)
         .text()
         .await
+        .map(|text| (text, bytes))
         .map_err(|error| error.with_url(response_url).into())
 }
 
@@ -302,6 +356,9 @@ pub enum SourceFailureReason {
     Http {
         status: u16,
     },
+    CloudflareChallenge {
+        status: u16,
+    },
     InvalidFeed,
     EpicCatalogUnavailable,
     EpicCatalogRegionUnverified,
@@ -358,7 +415,7 @@ fn fetch_error_details(source: GiveawaySource, error: PageFetchError) -> String 
             GiveawaySource::GamerPower => Some(GAMER_POWER_FEED_URL),
             GiveawaySource::EpicGamesStore => Some(EPIC_GAMES_STORE_FEED_ENDPOINT),
             GiveawaySource::SteamDb => Some(STEAM_DB_FEED_URL),
-            GiveawaySource::Zeros | GiveawaySource::Fanatical => None,
+            GiveawaySource::Zeros | GiveawaySource::Fanatical | GiveawaySource::SteamNews => None,
         }
         .map(str::to_owned)
     });
@@ -423,40 +480,24 @@ pub async fn check_dlc_feed(
     fetcher: &impl PageFetcher,
     source: GiveawaySource,
 ) -> SourceCheckResult {
-    let response = match source {
-        GiveawaySource::FreeSteamKeys => {
-            fetch_parsed(
-                fetcher,
-                FREE_STEAM_KEYS_DLC_FEED_URL,
-                source,
-                parse_free_steam_keys_dlc,
-            )
-            .await
-        }
-        GiveawaySource::GamerPower => {
-            fetch_parsed(
-                fetcher,
-                GAMER_POWER_DLC_FEED_URL,
-                source,
-                parse_gamer_power_dlc,
-            )
-            .await
-        }
-        _ => return SourceCheckResult::default(),
+    let Some((url, parse)) = feed_cache::endpoint(source, true) else {
+        return SourceCheckResult::default();
     };
-    let mut result = SourceCheckResult {
-        checked_sources: vec![source],
-        ..Default::default()
-    };
-    match response {
-        Ok(items) => result.items = items,
-        Err(mut failure) => {
+    dlc_result(source, fetch_parsed(fetcher, url, source, parse).await)
+}
+
+fn dlc_result(
+    source: GiveawaySource,
+    response: Result<Vec<GiveawayItem>, SourceFailure>,
+) -> SourceCheckResult {
+    feed_result(
+        source,
+        response.map_err(|mut failure| {
             failure.message = format!("DLC: {}", failure.message);
             failure.reason = SourceFailureReason::DlcFeedUnavailable;
-            result.failures.push(failure);
-        }
-    }
-    result
+            failure
+        }),
+    )
 }
 
 async fn check_feed(
@@ -489,11 +530,19 @@ async fn source_items(
 ) -> Result<Vec<GiveawayItem>, SourceFailure> {
     type Parser = fn(&str) -> Result<Vec<GiveawayItem>, crate::SourceParseError>;
     let (url, parse): (&str, Parser) = match source {
-        GiveawaySource::FreeSteamKeys => (FREE_STEAM_KEYS_FEED_URL, parse_free_steam_keys),
+        GiveawaySource::FreeSteamKeys | GiveawaySource::GamerPower => {
+            feed_cache::endpoint(source, false).expect("known aggregator")
+        }
         GiveawaySource::GiveeClub => (GIVEE_CLUB_FEED_URL, parse_givee_club),
         GiveawaySource::GamesForFarm => (GAMES_FOR_FARM_FEED_URL, parse_games_for_farm),
         GiveawaySource::Zeros => (ZEROS_FEED_URL, parse_zeros),
-        GiveawaySource::GamerPower => (GAMER_POWER_FEED_URL, parse_gamer_power),
+        GiveawaySource::SteamNews => {
+            return Err(SourceFailure {
+                source,
+                message: "Steam News requires a regional monitor and a saved cursor".into(),
+                reason: SourceFailureReason::Unknown,
+            });
+        }
         GiveawaySource::Fanatical => {
             return Err(SourceFailure {
                 source,
@@ -513,7 +562,9 @@ async fn source_items(
             })
             .await;
         }
-        GiveawaySource::SteamDb => return steam_db_items(fetcher, None).await,
+        GiveawaySource::SteamDb => {
+            return steam_db_items(fetcher, None, &Default::default(), &Default::default()).await;
+        }
     };
     fetch_parsed(fetcher, url, source, parse).await
 }
@@ -524,15 +575,26 @@ pub async fn check_steam_db_with_dlc(
     fetcher: &impl PageFetcher,
     country: &str,
 ) -> SourceCheckResult {
+    check_steam_db_in_batch(fetcher, country, &Default::default(), &Default::default()).await
+}
+
+pub async fn check_steam_db_in_batch(
+    fetcher: &impl PageFetcher,
+    country: &str,
+    catalog: &crate::steam_offers::SteamCatalog,
+    saved: &std::sync::atomic::AtomicUsize,
+) -> SourceCheckResult {
     feed_result(
         GiveawaySource::SteamDb,
-        steam_db_items(fetcher, Some(country)).await,
+        steam_db_items(fetcher, Some(country), catalog, saved).await,
     )
 }
 
 async fn steam_db_items(
     fetcher: &impl PageFetcher,
     country: Option<&str>,
+    catalog: &crate::steam_offers::SteamCatalog,
+    saved: &std::sync::atomic::AtomicUsize,
 ) -> Result<Vec<GiveawayItem>, SourceFailure> {
     let source = GiveawaySource::SteamDb;
     if country.is_some_and(|code| !crate::models::valid_store_country(code)) {
@@ -566,12 +628,20 @@ async fn steam_db_items(
     };
     let mut items = Vec::new();
     for candidate in candidates {
-        let url = candidate.verification_url(&country);
-        if let Some(item) = fetch_parsed(fetcher, &url, source, |page| {
-            parse_steam_db_offer(&candidate, page, OffsetDateTime::now_utc(), include_dlc)
-        })
-        .await?
-        {
+        let mut slot = catalog.entry(&country, candidate.app_id).lock_owned().await;
+        let app = if let Some(app) = &*slot {
+            saved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            app.clone()
+        } else {
+            let url = candidate.verification_url(&country);
+            std::sync::Arc::new(
+                fetch_parsed(fetcher, &url, source, crate::steam_offers::single_app).await?,
+            )
+        };
+        let offer = parse_steam_db_offer(&candidate, &app, OffsetDateTime::now_utc(), include_dlc)
+            .map_err(|error| SourceFailure::from_parse(source, error))?;
+        *slot = Some(app);
+        if let Some(item) = offer {
             items.push(item);
         }
     }
@@ -610,7 +680,8 @@ pub async fn check_sources(
             GiveawaySource::GamerPower
             | GiveawaySource::EpicGamesStore
             | GiveawaySource::Fanatical
-            | GiveawaySource::SteamDb => false,
+            | GiveawaySource::SteamDb
+            | GiveawaySource::SteamNews => false,
         };
         if enabled {
             let checked = check_source(fetcher, source).await;
@@ -693,7 +764,7 @@ pub fn apply_source_check_in_batch(
 }
 
 /// Combine independently fetched feeds while retaining the existing source
-/// schedule. Process the weekly feed first when the offer also appears in browse.
+/// schedule. The primary feed has priority when both report the same offer.
 pub fn apply_source_feeds_in_batch(
     database: &mut Database,
     primary: SourceCheckResult,
@@ -706,18 +777,46 @@ pub fn apply_source_feeds_in_batch(
     if extra.checked_sources != primary.checked_sources || extra.checked_sources.len() != 1 {
         return Err(StorageError::InvalidDiscoveryBatch);
     }
-    let mut outcome = apply_source_check_in_batch(database, primary, Some(batch))?;
-    if !extra.failures.is_empty() {
-        outcome.failures.extend(extra.failures);
-        return Ok(outcome);
+    let source = primary.checked_sources[0];
+    let outcome = apply_source_check_in_batch(database, primary, Some(batch))?;
+    apply_supplement_in_batch(database, outcome, extra, source, batch)
+}
+
+/// Finish a previously applied primary check without replaying its discoveries
+/// or consuming its baseline a second time.
+pub fn apply_supplement_in_batch(
+    database: &mut Database,
+    mut outcome: MonitoringOutcome,
+    extra: SourceCheckResult,
+    source: GiveawaySource,
+    batch: u64,
+) -> Result<MonitoringOutcome, StorageError> {
+    if extra.checked_sources != [source]
+        || extra.items.iter().any(|item| item.source != source)
+        || extra
+            .failures
+            .iter()
+            .any(|failure| failure.source != source)
+    {
+        return Err(StorageError::InvalidDiscoveryBatch);
     }
-    let source = extra.checked_sources[0];
+    let coverage = if extra.failures.is_empty() {
+        FeedCoverage::Supplement(source)
+    } else {
+        outcome.failures.extend(extra.failures);
+        if source != GiveawaySource::EpicGamesStore || extra.items.is_empty() {
+            return Ok(outcome);
+        }
+        // A later GraphQL batch can fail after earlier offers were verified.
+        // Retain those offers without marking a silent first sync complete.
+        FeedCoverage::PartialSupplement(source)
+    };
     let discovered = database.process_discovered_items_in_batch(
         &extra.items,
-        &[source],
+        &extra.checked_sources,
         Some(batch),
         Some(&mut outcome.confirmation_checks),
-        FeedCoverage::Supplement(source),
+        coverage,
     )?;
     outcome.new_items.extend(discovered.new_items);
     Ok(outcome)
@@ -742,7 +841,7 @@ mod tests {
         SourceFailure, SourceFailureReason,
     };
 
-    fn local_fetcher(timeout: Duration) -> HttpPageFetcher {
+    pub(super) fn local_fetcher(timeout: Duration) -> HttpPageFetcher {
         HttpPageFetcher {
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -755,7 +854,9 @@ mod tests {
         }
     }
 
-    fn local_server(serve: impl FnOnce(TcpListener) + Send + 'static) -> (String, JoinHandle<()>) {
+    pub(super) fn local_server(
+        serve: impl FnOnce(TcpListener) + Send + 'static,
+    ) -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
@@ -763,6 +864,10 @@ mod tests {
     }
 
     fn accept_request(listener: &TcpListener) -> TcpStream {
+        request_with_headers(listener).0
+    }
+
+    pub(super) fn request_with_headers(listener: &TcpListener) -> (TcpStream, String) {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match listener.accept() {
@@ -779,7 +884,7 @@ mod tests {
                         assert_ne!(count, 0, "request ended before its HTTP headers");
                         request.extend_from_slice(&buffer[..count]);
                     }
-                    return stream;
+                    return (stream, String::from_utf8(request).unwrap());
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     assert!(Instant::now() < deadline, "local HTTP request not received");

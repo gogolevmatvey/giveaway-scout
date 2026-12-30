@@ -12,13 +12,20 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
-use crate::epic_regions::{Restrictions, mapped_restrictions, product_slug};
+use crate::epic_regions::{
+    ProductCheck, Restrictions, canonical_epic_product_url, mapped_restrictions, product_slug,
+};
 
-pub(super) const CATALOG: &str = "https://store.epicgames.com/browse?category=Game&priceTier=tierDiscouted&sortBy=currentPrice&sortDir=ASC";
 pub(super) const HOME: &str = "https://store.epicgames.com/en-US/";
 const SCRIPT: &str = include_str!("epic_catalog/reader.js");
-const DISCOUNTS: &str = include_str!("epic_catalog/discounts.graphql");
+const PRODUCTS: &str = include_str!("epic_catalog/products.graphql");
+const MAX_PRODUCTS: usize = 64;
 const REGIONS: &str = include_str!("epic_catalog/region-fields.graphql");
+
+#[cfg(any(windows, test))]
+mod diagnostics;
+#[cfg(any(windows, test))]
+pub(super) use diagnostics::{GraphqlDiagnostic, graphql_diagnostic};
 
 fn secure_url(value: &str) -> Option<Url> {
     let url = Url::parse(value).ok()?;
@@ -36,18 +43,7 @@ pub(super) fn is_store_page(current: &str, expected: &str) -> bool {
     if url.host_str() != Some("store.epicgames.com") {
         return false;
     }
-    let path = url.path().trim_end_matches('/');
-    match expected {
-        HOME => matches!(path, "" | "/en-US"),
-        CATALOG => {
-            path == "/browse"
-                || path
-                    .strip_prefix('/')
-                    .and_then(|path| path.strip_suffix("/browse"))
-                    .is_some_and(crate::epic_regions::locale_segment)
-        }
-        _ => false,
-    }
+    expected == HOME && matches!(url.path().trim_end_matches('/'), "" | "/en-US")
 }
 
 #[cfg(any(windows, test))]
@@ -70,46 +66,119 @@ fn script(query: &str, input: Value) -> String {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-async fn read(page: &str, query: &str, input: Value) -> Result<String, SourceFailure> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    crate::isolated_webview::read(page.to_owned(), script(query, input), deadline)
+async fn read(query: &str, input: Value) -> Result<String, SourceFailure> {
+    // Eight sequential requests can take up to 56 seconds in addition to
+    // browser startup. Both platforms share one deadline for all batches.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+    #[cfg(windows)]
+    let input = {
+        let mut input = input;
+        input["diagnostics"] = json!(true);
+        input
+    };
+    crate::isolated_webview::read(HOME.to_owned(), script(query, input), deadline)
         .await
         .map_err(page_failure)
 }
 
 #[cfg(any(windows, target_os = "linux"))]
 fn page_failure(error: crate::isolated_webview::ReadError) -> SourceFailure {
-    match error.reason() {
-        SourceFailureReason::Http { status } => http_failure("page", status),
-        _ => unavailable(),
+    let reason = error.reason();
+    // The browser supplies the document status directly. Keep the stricter
+    // checks on status codes reported by the GraphQL script.
+    if let SourceFailureReason::Http {
+        status: status @ 400..=599,
+    } = reason
+    {
+        return SourceFailure {
+            source: GiveawaySource::EpicGamesStore,
+            reason,
+            message: format!("Epic product check page returned HTTP {status}"),
+        };
     }
+    read_failure("page", reason)
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-pub(super) async fn check(country: &str) -> Result<Vec<GiveawayItem>, SourceFailure> {
+pub(super) async fn check(
+    products: &[String],
+    country: &str,
+) -> Result<ProductCheck, SourceFailure> {
     if !valid_epic_games_country(country) {
         return Err(unverified());
     }
-    let raw = read(CATALOG, DISCOUNTS, json!({"country": country})).await?;
-    parse(&raw, country, OffsetDateTime::now_utc())
+    lookup(products, Some(country)).await
+}
+
+// Region-only checks never request prices or produce notifications.
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) async fn product_regions(products: &[String]) -> HashMap<String, Restrictions> {
+    lookup(products, None)
+        .await
+        .map(|result| result.restrictions)
+        .unwrap_or_default()
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+async fn lookup(products: &[String], country: Option<&str>) -> Result<ProductCheck, SourceFailure> {
+    if products.is_empty() {
+        return Ok(ProductCheck::default());
+    }
+    let slugs = requested_slugs(products)?;
+    if !crate::browser_available() {
+        return Err(unavailable());
+    }
+    let (query, input) = match country {
+        Some(country) => (PRODUCTS, json!({"country":country, "slugs":slugs})),
+        None => (REGIONS, json!({"slugs":slugs})),
+    };
+    let raw = read(query, input).await?;
+    parse_products(&raw, products, country, OffsetDateTime::now_utc())
+}
+
+fn requested_slugs(products: &[String]) -> Result<Vec<String>, SourceFailure> {
+    if products.len() > MAX_PRODUCTS {
+        return Err(unavailable());
+    }
+    let mut slugs = Vec::new();
+    for slug in products.iter().filter_map(|url| product_slug(url)) {
+        if !slugs.contains(&slug) {
+            slugs.push(slug);
+        }
+    }
+    if slugs.is_empty() {
+        return Err(unverified());
+    }
+    Ok(slugs)
 }
 
 fn unavailable() -> SourceFailure {
     SourceFailure {
         source: GiveawaySource::EpicGamesStore,
         reason: SourceFailureReason::EpicCatalogUnavailable,
-        message: "Epic discount catalogue unavailable or incomplete".into(),
+        message: "Epic product check unavailable or incomplete".into(),
     }
 }
 
-fn http_failure(stage: &'static str, status: u16) -> SourceFailure {
-    if !matches!(status, 403 | 429) {
-        return unavailable();
-    }
+fn read_failure(stage: &'static str, reason: SourceFailureReason) -> SourceFailure {
+    let detail = match reason {
+        SourceFailureReason::Http {
+            status: status @ (403 | 429),
+        } => format!("returned HTTP {status}"),
+        SourceFailureReason::CloudflareChallenge {
+            status: status @ (403 | 429),
+        } => {
+            format!("returned a Cloudflare challenge (HTTP {status})")
+        }
+        SourceFailureReason::Timeout => "timed out".into(),
+        SourceFailureReason::Connection => "connection failed".into(),
+        SourceFailureReason::InvalidFeed => "returned invalid data".into(),
+        _ => return unavailable(),
+    };
     SourceFailure {
         source: GiveawaySource::EpicGamesStore,
-        reason: SourceFailureReason::Http { status },
-        message: format!("Epic discount catalogue {stage} returned HTTP {status}"),
+        reason,
+        message: format!("Epic product check {stage} {detail}"),
     }
 }
 
@@ -117,133 +186,96 @@ fn unverified() -> SourceFailure {
     SourceFailure {
         source: GiveawaySource::EpicGamesStore,
         reason: SourceFailureReason::EpicCatalogRegionUnverified,
-        message: "Epic catalogue country could not be verified".into(),
+        message: "Epic product or country could not be verified".into(),
     }
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
 enum Snapshot {
-    Loaded {
-        country: String,
-        offers: Vec<Value>,
-    },
-    Failed {
-        #[serde(rename = "httpStatus")]
-        http_status: u16,
-    },
+    Loaded(ProductMappings),
+    Failed(Refusal),
+    Challenge(Refusal),
+    Timeout(Transport),
+    Connection(Transport),
+    Invalid(Transport),
 }
 
-fn parse(
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProductMappings {
+    country: Option<String>,
+    mappings: Vec<Value>,
+}
+
+// Diagnostic metadata is never used to classify a result or accept offers.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Refusal {
+    #[serde(rename = "httpStatus")]
+    status: Option<u16>,
+    previous: Option<ProductMappings>,
+    #[serde(rename = "graphql")]
+    _trace: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transport {
+    previous: Option<ProductMappings>,
+    #[serde(rename = "graphql")]
+    _trace: Option<serde::de::IgnoredAny>,
+}
+
+fn parse_products(
     raw: &str,
-    country: &str,
+    products: &[String],
+    country: Option<&str>,
     now: OffsetDateTime,
-) -> Result<Vec<GiveawayItem>, SourceFailure> {
-    let (reported_country, offers) = match serde_json::from_str(raw).map_err(|_| unavailable())? {
-        Snapshot::Loaded { country, offers } => (country, offers),
-        Snapshot::Failed { http_status } => {
-            return Err(http_failure("GraphQL request", http_status));
-        }
+) -> Result<ProductCheck, SourceFailure> {
+    let mut result = ProductCheck::default();
+    let mut partial = |reason, previous: Option<ProductMappings>| {
+        let failure = read_failure("GraphQL request", reason);
+        let Some(previous) = previous else {
+            return Err(failure);
+        };
+        result.failure = Some(failure);
+        Ok(previous)
     };
-    if offers.len() > 60 {
+    let ProductMappings {
+        country: reported_country,
+        mappings,
+    } = match serde_json::from_str(raw).map_err(|_| unavailable())? {
+        Snapshot::Loaded(data) => data,
+        Snapshot::Failed(refusal) => partial(
+            refusal
+                .status
+                .map_or(SourceFailureReason::Unknown, |status| {
+                    SourceFailureReason::Http { status }
+                }),
+            refusal.previous,
+        )?,
+        Snapshot::Challenge(refusal) => partial(
+            SourceFailureReason::CloudflareChallenge {
+                status: refusal.status.ok_or_else(unavailable)?,
+            },
+            refusal.previous,
+        )?,
+        Snapshot::Timeout(error) => partial(SourceFailureReason::Timeout, error.previous)?,
+        Snapshot::Connection(error) => partial(SourceFailureReason::Connection, error.previous)?,
+        Snapshot::Invalid(error) => partial(SourceFailureReason::InvalidFeed, error.previous)?,
+    };
+    if mappings.len() > MAX_PRODUCTS || mappings.len() > products.len() {
         return Err(unavailable());
     }
-    if !valid_epic_games_country(country) || reported_country != country {
+    if reported_country.as_deref() != country {
         return Err(unverified());
     }
 
-    let mut verified = Vec::new();
-    let mut uncertain = false;
-    for mut offer in offers {
-        if offer["offerType"].as_str().ok_or_else(unavailable)? != "BASE_GAME" {
-            continue;
-        }
-        let price = &offer["price"]["totalPrice"];
-        if price["discountPrice"].as_u64().ok_or_else(unavailable)? != 0
-            || price["originalPrice"].as_u64().ok_or_else(unavailable)? == 0
-        {
-            continue;
-        }
-        let Some(rules) = Restrictions::from_offer(&offer) else {
-            uncertain = true;
+    for product in products {
+        let Some(slug) = product_slug(product) else {
             continue;
         };
-        if rules.blocks(country) {
-            continue;
-        }
-        // A scheduled promotion can coexist with a different price rule.
-        // Match both timestamps against the actually applied regional rule.
-        let lines = offer["price"]["lineOffers"]
-            .as_array()
-            .ok_or_else(unavailable)?;
-        let mut periods = Vec::new();
-        for line in lines {
-            for rule in line["appliedRules"].as_array().ok_or_else(unavailable)? {
-                if let Some(period) = period(rule) {
-                    periods.push(period);
-                }
-            }
-        }
-        let groups = offer
-            .pointer_mut("/promotions/promotionalOffers")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(unavailable)?;
-        for group in groups {
-            group
-                .get_mut("promotionalOffers")
-                .and_then(Value::as_array_mut)
-                .ok_or_else(unavailable)?
-                .retain(|promo| period(promo).is_some_and(|period| periods.contains(&period)));
-        }
-        verified.push(offer);
-    }
-
-    // One parser owns the percentage convention, active period, URL and
-    // namespace:offerId:start identity for both store feeds.
-    let response = json!({"data":{"Catalog":{"searchStore":{"elements":verified}}}});
-    let items = parse_epic_games_store(&response.to_string(), now).map_err(|_| unavailable())?;
-    if uncertain && items.is_empty() {
-        return Err(unverified());
-    }
-    Ok(items)
-}
-
-fn period(rule: &Value) -> Option<(OffsetDateTime, OffsetDateTime)> {
-    let timestamp = |key: &str| {
-        OffsetDateTime::parse(
-            rule[key].as_str()?,
-            &time::format_description::well_known::Rfc3339,
-        )
-        .ok()
-    };
-    Some((timestamp("startDate")?, timestamp("endDate")?))
-}
-
-// Resolving existing links never invokes discovery or returns giveaway items.
-#[cfg(any(windows, target_os = "linux"))]
-pub(super) async fn product_regions(products: &[String]) -> HashMap<String, Restrictions> {
-    let slugs: Vec<_> = products
-        .iter()
-        .filter_map(|url| product_slug(url))
-        .collect();
-    if slugs.is_empty() || slugs.len() > 64 || !crate::browser_available() {
-        return HashMap::new();
-    }
-    let Ok(raw) = read(HOME, REGIONS, json!({"slugs":slugs})).await else {
-        return HashMap::new();
-    };
-    parse_mappings(&raw, products).unwrap_or_default()
-}
-
-fn parse_mappings(raw: &str, products: &[String]) -> Option<HashMap<String, Restrictions>> {
-    let payload: Value = serde_json::from_str(raw).ok()?;
-    let mappings = payload["mappings"].as_array()?;
-    if payload["status"] != "loaded" || mappings.len() > products.len() {
-        return None;
-    }
-    let mut result = HashMap::new();
-    for product in products {
-        let slug = product_slug(product)?;
         let mut matches = mappings
             .iter()
             .filter(|mapping| mapping["pageSlug"] == slug);
@@ -255,11 +287,169 @@ fn parse_mappings(raw: &str, products: &[String]) -> Option<HashMap<String, Rest
         {
             continue;
         }
-        if let Some(rules) = mapped_restrictions(&mapping["mappings"], &slug) {
-            result.insert(product.clone(), rules);
+        let Some(rules) = mapped_restrictions(&mapping["mappings"], &slug) else {
+            continue;
+        };
+        // A regional ban is a definitive answer even if Epic withholds the
+        // price. Isolate malformed offers so other products can still pass.
+        if let Some(country) = country {
+            let offer = &mapping["mappings"]["offer"];
+            let verdict = if rules.blocks(country) {
+                Ok(None)
+            } else {
+                active_giveaway(offer, &slug, now)
+            };
+            match verdict {
+                Ok(Some(item)) => {
+                    if !result
+                        .items
+                        .iter()
+                        .any(|other| other.source_id == item.source_id)
+                    {
+                        result.items.push(item);
+                    }
+                }
+                Ok(None) => {
+                    if let Some(url) = canonical_epic_product_url(product) {
+                        result.rejected.insert(url);
+                    }
+                }
+                Err(error) => {
+                    result.failure.get_or_insert(error);
+                    continue;
+                }
+            }
+        }
+        result.restrictions.insert(product.clone(), rules);
+    }
+    if result.restrictions.is_empty() {
+        return Err(result.failure.unwrap_or_else(unverified));
+    }
+    if products
+        .iter()
+        .any(|url| !result.restrictions.contains_key(url))
+    {
+        result.failure.get_or_insert_with(unverified);
+    }
+    Ok(result)
+}
+
+fn active_giveaway(
+    offer: &Value,
+    slug: &str,
+    now: OffsetDateTime,
+) -> Result<Option<GiveawayItem>, SourceFailure> {
+    if offer["offerType"].as_str().ok_or_else(unavailable)? != "BASE_GAME" {
+        return Err(unverified());
+    }
+    let price = &offer["price"]["totalPrice"];
+    let original = price["originalPrice"].as_u64().ok_or_else(unavailable)?;
+    let current = price["discountPrice"].as_u64().ok_or_else(unavailable)?;
+    if current > original
+        || !price["currencyCode"]
+            .as_str()
+            .is_some_and(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()))
+    {
+        return Err(unverified());
+    }
+    if current > 0 {
+        return Ok(None);
+    }
+
+    // Promotion dates alone may describe another region. Match both
+    // boundaries to a rule applied to the price for the selected country.
+    let lines = offer["price"]["lineOffers"]
+        .as_array()
+        .ok_or_else(unavailable)?;
+    let mut periods = Vec::new();
+    for line in lines {
+        for rule in line["appliedRules"].as_array().ok_or_else(unavailable)? {
+            periods.push(period(rule).ok_or_else(unverified)?);
         }
     }
-    Some(result)
+    let promotions = offer.get("promotions").ok_or_else(unavailable)?;
+    let groups = if promotions.is_null() {
+        &[][..]
+    } else {
+        promotions["promotionalOffers"]
+            .as_array()
+            .ok_or_else(unavailable)?
+            .as_slice()
+    };
+    if original == 0 {
+        // A missing price or a conflicting campaign is not evidence that a
+        // title is permanently free.
+        return if periods.is_empty() && groups.is_empty() {
+            Ok(None)
+        } else {
+            Err(unverified())
+        };
+    }
+    let mut matched = None;
+    let mut inactive = false;
+    for group in groups {
+        for promo in group["promotionalOffers"]
+            .as_array()
+            .ok_or_else(unavailable)?
+        {
+            let discount = &promo["discountSetting"];
+            if discount["discountType"] != "PERCENTAGE"
+                || discount["discountPercentage"].as_u64() != Some(0)
+            {
+                continue;
+            }
+            let (start, end) = period(promo).ok_or_else(unverified)?;
+            if !periods.contains(&(start, end)) {
+                return Err(unverified());
+            }
+            if now < start || now >= end {
+                inactive = true;
+                continue;
+            }
+            if matched.replace(promo).is_some() {
+                return Err(unavailable());
+            }
+        }
+    }
+    let Some(promo) = matched else {
+        // Never reinterpret an unexplained zero or mismatched dates as a
+        // confirmed end. Only a matching, inactive campaign is conclusive.
+        return if inactive
+            && !periods
+                .iter()
+                .any(|&(start, end)| start <= now && now < end)
+        {
+            Ok(None)
+        } else {
+            Err(unverified())
+        };
+    };
+
+    // Use the weekly feed parser for exactly the verified product and
+    // campaign so both paths produce the same identity and deadline.
+    let element = json!({
+        "id":offer["id"], "namespace":offer["namespace"], "title":offer["title"],
+        "offerType":offer["offerType"], "productSlug":slug,
+        "price":{"totalPrice":price},
+        "promotions":{"promotionalOffers":[{"promotionalOffers":[promo]}]},
+    });
+    let response = json!({"data":{"Catalog":{"searchStore":{"elements":[element]}}}});
+    let mut items =
+        parse_epic_games_store(&response.to_string(), now).map_err(|_| unavailable())?;
+    items.pop().map(Some).ok_or_else(unverified)
+}
+
+fn period(rule: &Value) -> Option<(OffsetDateTime, OffsetDateTime)> {
+    let timestamp = |key: &str| {
+        OffsetDateTime::parse(
+            rule[key].as_str()?,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .ok()
+    };
+    let start = timestamp("startDate")?;
+    let end = timestamp("endDate")?;
+    (start < end).then_some((start, end))
 }
 
 #[cfg(test)]

@@ -1,10 +1,15 @@
 //! Ephemeral WebView2 host. No UI, account or browser profile is shared.
 use std::{
+    cell::RefCell,
     path::Path,
+    rc::Rc,
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
 
+mod diagnostics;
+mod profiles;
+use diagnostics::{Document, Trace};
 use giveaway_scout_core::SourceFailureReason;
 use tokio::sync::{Semaphore, oneshot};
 use webview2_com::{
@@ -14,7 +19,8 @@ use webview2_com::{
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
     LaunchingExternalUriSchemeEventHandler, Microsoft::Web::WebView2::Win32::*,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, take_pwstr,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    WebResourceResponseReceivedEventHandler, take_pwstr,
 };
 use windows::{
     Win32::{
@@ -44,9 +50,9 @@ pub(super) fn available() -> bool {
             && !take_pwstr(version).is_empty()
     }
 }
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 // Each site has its own queue. A series of product lookups must not use up
-// the Epic catalogue deadline, or vice versa.
+// the Epic product deadline, or vice versa.
 static FANATICAL_BROWSER: Semaphore = Semaphore::const_new(1);
 static EPIC_BROWSER: Semaphore = Semaphore::const_new(1);
 
@@ -77,6 +83,7 @@ pub(super) enum ReadError {
     QueueTimeout,
     Deadline,
     Connection,
+    Http { status: u16, challenge: bool },
     Cancelled,
     Browser,
     Unavailable,
@@ -88,6 +95,11 @@ impl ReadError {
         match self {
             Self::QueueTimeout | Self::Deadline => SourceFailureReason::Timeout,
             Self::Connection => SourceFailureReason::Connection,
+            Self::Http {
+                status,
+                challenge: true,
+            } => SourceFailureReason::CloudflareChallenge { status },
+            Self::Http { status, .. } => SourceFailureReason::Http { status },
             Self::InvalidResult => SourceFailureReason::InvalidFeed,
             Self::Cancelled | Self::Browser | Self::Unavailable => SourceFailureReason::Unknown,
         }
@@ -97,6 +109,9 @@ impl ReadError {
 impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Http { status, challenge } => {
+                return write!(f, "http-{status} cloudflare_challenge={challenge}");
+            }
             Self::QueueTimeout => "browser-queue-timeout",
             Self::Deadline => "deadline",
             Self::Connection => "connection",
@@ -110,22 +125,33 @@ impl std::fmt::Display for ReadError {
 
 type PageResult = std::result::Result<String, ReadError>;
 
-// Reserve cleanup time before joining the queue. Never let a queued product
-// start a fresh 15-second attempt after the enclosing scan has expired.
+// Keep a refusal separate from COM errors through browser/profile cleanup.
+enum InspectError {
+    Windows(Error),
+    Refusal(ReadError),
+}
+
+impl From<Error> for InspectError {
+    fn from(error: Error) -> Self {
+        Self::Windows(error)
+    }
+}
+
+type InspectResult = std::result::Result<String, InspectError>;
+
+// Queue and page time are bounded by the enclosing scan. Teardown runs independently.
 pub(super) async fn read(
     url: String,
     script: String,
     deadline: tokio::time::Instant,
 ) -> PageResult {
-    let (site, browser, page, timeout) = if url == crate::epic_catalog::CATALOG {
+    let (site, browser, page, timeout) = if url == crate::epic_catalog::HOME {
         (
             Site::Epic,
             &EPIC_BROWSER,
-            "catalogue",
-            Duration::from_secs(35),
+            "products",
+            Duration::from_secs(90),
         )
-    } else if url == crate::epic_catalog::HOME {
-        (Site::Epic, &EPIC_BROWSER, "region", Duration::from_secs(24))
     } else if url.ends_with("/all-games") {
         (
             Site::Fanatical,
@@ -137,14 +163,18 @@ pub(super) async fn read(
         (Site::Fanatical, &FANATICAL_BROWSER, "product", TIMEOUT)
     };
     let name = site.name();
-    let queued = Instant::now();
-    let Some(until) = deadline
-        .into_std()
-        .checked_sub(CLOSE_TIMEOUT)
-        .filter(|t| *t > queued)
-    else {
-        return Err(ReadError::Deadline);
+    let page = if site == Site::Fanatical && page == "catalogue" {
+        if script.contains("Top Discount") {
+            "discount"
+        } else {
+            "low-price"
+        }
+    } else {
+        page
     };
+    let id = diagnostics::next_id();
+    let queued = Instant::now();
+    let until = deadline.into_std();
     let queue_budget = if site == Site::Epic {
         Duration::from_secs(37)
     } else {
@@ -153,64 +183,74 @@ pub(super) async fn read(
     let queue_limit = until.min(queued + queue_budget);
     let Ok(Ok(permit)) = tokio::time::timeout_at(queue_limit.into(), browser.acquire()).await
     else {
-        log::debug!(
-            "{name} page={page} stage=browser-queue queue_ms={}",
+        log::warn!(
+            "{name} check={id} page={page} stage=browser-queue queue_ms={}",
             queued.elapsed().as_millis()
         );
         return Err(ReadError::QueueTimeout);
     };
     let started = Instant::now();
     if started >= until {
+        log::warn!("{name} check={id} page={page} stage=preflight reason=deadline");
         return Err(ReadError::Deadline);
     }
     let deadline = until.min(started + timeout);
     let (tx, rx) = oneshot::channel();
+    let (progress, last) = tokio::sync::watch::channel("last_stage=preflight".to_owned());
     std::thread::Builder::new()
         .name(format!("{}-webview", name.to_ascii_lowercase()))
         .spawn(move || {
-            // Keep the permit until the worker has closed the browser even if
-            // the caller cancels an in-flight check or clears its profile.
+            // The page result is delivered before teardown. Keep the per-site
+            // permit until close so slow exits cannot spawn unlimited workers.
             let _permit = permit;
-            let mut stage = "preflight";
+            let tx = RefCell::new(Some(tx));
+            let trace = Rc::new(RefCell::new(Trace {
+                id,
+                progress: Some(progress),
+                ..Default::default()
+            }));
             let budget = Budget {
                 site,
+                page,
+                started,
                 deadline,
                 tx: &tx,
+                trace: &trace,
             };
             log::debug!(
-                "{name} page={page} queue_ms={} budget_ms={}",
+                "{name} check={id} page={page} queue_ms={} budget_ms={}",
                 started.duration_since(queued).as_millis(),
                 deadline.duration_since(started).as_millis()
             );
-            let result = run(&url, &script, budget, &mut stage).map_err(|error| {
-                let reason = match error.code() {
-                    WAIT_EXPIRED => ReadError::Deadline,
-                    CONNECTION_FAILED => ReadError::Connection,
-                    CALL_CANCELLED => ReadError::Cancelled,
-                    _ if stage == "validate-result" => ReadError::InvalidResult,
-                    _ if matches!(
-                        stage,
-                        "profile-isolation" | "verify-profile-folder" | "configure-view"
-                    ) =>
-                    {
-                        ReadError::Unavailable
-                    }
-                    _ => ReadError::Browser,
-                };
-                log::debug!(
-                    "{name} page={page} stage={stage} reason={reason} code={} elapsed_ms={}",
-                    error.code(),
-                    started.elapsed().as_millis()
-                );
-                reason
-            });
-            let _ = tx.send(result);
+            let mut stage = "preflight";
+            if let Err(error) = run(&url, &script, budget, &mut stage) {
+                budget.deliver(Err(error), stage);
+            }
         })
-        .map_err(|_| ReadError::Unavailable)?;
-    tokio::time::timeout_at((deadline + CLOSE_TIMEOUT).into(), rx)
-        .await
-        .map_err(|_| ReadError::Deadline)?
-        .map_err(|_| ReadError::Browser)?
+        .map_err(|error| {
+            log::warn!(
+                "{name} check={id} page={page} stage=worker os_code={:?}",
+                error.raw_os_error()
+            );
+            ReadError::Unavailable
+        })?;
+    // A synchronous COM method can stall even though the STA normally checks
+    // the deadline. The caller must not wait for a stuck worker or its cleanup.
+    match tokio::time::timeout_at((deadline + Duration::from_millis(250)).into(), rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => {
+            log::warn!("{name} check={id} page={page} stage=worker-disconnected");
+            Err(ReadError::Browser)
+        }
+        Err(_) => {
+            log::warn!(
+                "{name} check={id} page={page} stage=worker-no-reply elapsed_ms={} {}",
+                started.elapsed().as_millis(),
+                last.borrow().as_str()
+            );
+            Err(ReadError::Deadline)
+        }
+    }
 }
 
 // Internal HRESULTs distinguish time spent waiting from a real COM E_ABORT.
@@ -236,19 +276,94 @@ fn navigation_error(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> windows::core::HRE
 #[derive(Clone, Copy)]
 struct Budget<'a> {
     site: Site,
+    page: &'static str,
+    started: Instant,
     deadline: Instant,
-    tx: &'a oneshot::Sender<PageResult>,
+    tx: &'a RefCell<Option<oneshot::Sender<PageResult>>>,
+    trace: &'a Rc<RefCell<Trace>>,
 }
 
 impl Budget<'_> {
+    fn deliver(self, result: InspectResult, stage: &'static str) {
+        let Some(tx) = self.tx.borrow_mut().take() else {
+            return;
+        };
+        let name = self.site.name();
+        let trace = self.trace.borrow();
+        let mut code = None;
+        let result = result.map_err(|error| match error {
+            InspectError::Refusal(reason) => reason,
+            InspectError::Windows(error) => {
+                code = Some(error.code());
+                match error.code() {
+                    WAIT_EXPIRED => ReadError::Deadline,
+                    CONNECTION_FAILED => ReadError::Connection,
+                    CALL_CANCELLED => ReadError::Cancelled,
+                    _ if stage == "validate-result" => ReadError::InvalidResult,
+                    _ if matches!(
+                        stage,
+                        "profile-isolation" | "verify-profile-folder" | "configure-view"
+                    ) =>
+                    {
+                        ReadError::Unavailable
+                    }
+                    _ => ReadError::Browser,
+                }
+            }
+        });
+        let page = self.page;
+        let elapsed = self.started.elapsed().as_millis();
+        let limit = self.deadline.duration_since(self.started).as_millis();
+        let (stage, failure) = if let Err(reason) = result.as_ref() {
+            (stage, Some(reason.to_string()))
+        } else if trace.graphql.as_ref().is_some_and(|d| d.is_failure()) {
+            ("graphql", Some("request-failed".into()))
+        } else {
+            (stage, None)
+        };
+        if let Some(reason) = failure {
+            log::warn!(
+                "{name} page={page} stage={stage} reason={reason} code={code:?} elapsed_ms={elapsed} budget_ms={limit} {}",
+                trace.summary()
+            );
+        } else {
+            log::debug!(
+                "{name} page={page} stage=ready elapsed_ms={elapsed} budget_ms={limit} {}",
+                trace.summary()
+            );
+        }
+        let _ = tx.send(result);
+    }
+
     fn check(&self) -> Result<()> {
-        if self.tx.is_closed() {
+        if self
+            .tx
+            .borrow()
+            .as_ref()
+            .is_none_or(oneshot::Sender::is_closed)
+        {
             Err(CALL_CANCELLED.into())
         } else if Instant::now() >= self.deadline {
             Err(WAIT_EXPIRED.into())
         } else {
             Ok(())
         }
+    }
+
+    // Poll all sources of failure while waiting for JS as well as between
+    // polls. A missing callback must not hide a navigation or renderer error.
+    fn events(&self, stage: &mut &'static str) -> std::result::Result<(), InspectError> {
+        let trace = self.trace.borrow();
+        if let Some(error) = trace.doc.failure(Instant::now(), self.deadline) {
+            *stage = "navigation";
+            return Err(error);
+        }
+        if trace.fatal {
+            *stage = "process-failed";
+            return Err(InspectError::Refusal(ReadError::Browser));
+        }
+        self.check()?;
+        Ok(())
     }
 
     fn receive<T>(self, rx: Receiver<T>) -> Result<T> {
@@ -279,78 +394,52 @@ impl Drop for HiddenParent {
     }
 }
 
-fn run(url: &str, script: &str, budget: Budget<'_>, stage: &mut &'static str) -> Result<String> {
-    budget.check()?;
-    *stage = "profile-isolation";
-    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some() {
-        return Err(E_ABORT.into());
-    }
-    let name = budget.site.name();
-    let folder = tempfile::Builder::new()
-        .prefix(&format!("giveaway-scout-{}-", name.to_ascii_lowercase()))
-        .tempdir()
-        .map_err(|_| Error::from(E_FAIL))?;
-    let result = inspect_profile(folder.path(), url, script, budget, stage);
-    // The STA, environment and window must all be gone before removal, even
-    // if construction, navigation or an in-flight script was cancelled.
-    if let Err(error) = remove_profile(folder, budget.deadline + CLOSE_TIMEOUT, name) {
-        log::warn!(
-            "{name} stage=profile-cleanup failed code={:?}",
-            error.raw_os_error()
-        );
-    }
-    result
+#[cfg(not(test))]
+pub(super) fn start_cleanup() {
+    profiles::start();
 }
 
-fn remove_profile(
-    mut folder: tempfile::TempDir,
-    deadline: Instant,
-    name: &str,
-) -> std::io::Result<()> {
-    // A WebView2 child can briefly keep a file locked after browser shutdown.
-    // Retry only this worker's TempDir while it still owns the browser slot.
-    let started = Instant::now();
-    let deadline = deadline.min(started + CLOSE_TIMEOUT);
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        match std::fs::remove_dir_all(folder.path()) {
-            Ok(()) => break,
-            Err(error) => {
-                if error.kind() == std::io::ErrorKind::NotFound && !folder.path().try_exists()? {
-                    break;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(error);
-                }
-                if attempts == 1 {
-                    log::debug!(
-                        "{name} stage=profile-cleanup retry code={:?}",
-                        error.raw_os_error()
-                    );
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(100)));
-            }
-        }
-    }
-    // The directory is already gone. Do not remove the same path again.
-    folder.disable_cleanup(true);
-    log::debug!(
-        "{name} stage=profile-removed attempts={attempts} elapsed_ms={}",
-        started.elapsed().as_millis()
-    );
-    Ok(())
-}
-
-fn inspect_profile(
-    folder: &Path,
+fn run(
     url: &str,
     script: &str,
     budget: Budget<'_>,
     stage: &mut &'static str,
-) -> Result<String> {
-    let started = Instant::now();
+) -> std::result::Result<(), InspectError> {
+    budget.check()?;
+    *stage = "profile-isolation";
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some() {
+        return Err(Error::from(E_ABORT).into());
+    }
+    let id = budget.trace.borrow().id;
+    let mut profile = profiles::Profile::create(budget.site, id).map_err(|err| {
+        log::warn!(
+            "WebView2 check={id} stage=profile-create kind={:?} code={:?}",
+            err.kind(),
+            err.raw_os_error()
+        );
+        Error::from(E_FAIL)
+    })?;
+    let result = inspect_profile(&mut profile, url, script, budget, stage);
+    // The STA, environment and window have all been released. No implicit
+    // TempDir cleanup is allowed to race a still-running browser.
+    match result {
+        Ok(exited) => profile.finish(exited),
+        Err(error) => {
+            budget.deliver(Err(error), stage);
+            profile.finish(false);
+        }
+    }
+    Ok(())
+}
+
+fn inspect_profile(
+    profile: &mut profiles::Profile,
+    url: &str,
+    script: &str,
+    budget: Budget<'_>,
+    stage: &mut &'static str,
+) -> std::result::Result<bool, InspectError> {
+    let id = budget.trace.borrow().id;
     // SAFETY: a dedicated thread owns every COM object, HWND and callback.
     // The STATIC parent has no WS_VISIBLE flag and is never shown or focused.
     unsafe {
@@ -372,13 +461,36 @@ fn inspect_profile(
             None,
         )?);
         *stage = "environment";
-        let env = environment(folder, budget, stage)?;
+        budget.trace.borrow().checkpoint(stage);
+        let env = environment(profile.path(), budget, stage)?;
         budget.check()?;
         *stage = "controller";
+        budget.trace.borrow().checkpoint(stage);
         let (exited, exit) = mpsc::channel();
         let mut token = 0;
+        let process_trace = budget.trace.clone();
         env.add_BrowserProcessExited(
-            &BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
+            &BrowserProcessExitedEventHandler::create(Box::new(move |_, event| {
+                let mut kind = COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND(-1);
+                let mut pid = 0;
+                if let Some(event) = event {
+                    let _ = event.BrowserProcessExitKind(&mut kind);
+                    let _ = event.BrowserProcessId(&mut pid);
+                }
+                let mut trace = process_trace.borrow_mut();
+                if pid != 0 && trace.pid != 0 && pid != trace.pid {
+                    return Ok(());
+                }
+                if kind != COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_NORMAL {
+                    log::warn!(
+                        "WebView2 check={id} pid={pid} event=browser-exit kind={}",
+                        kind.0
+                    );
+                }
+                trace
+                    .process
+                    .get_or_insert_with(|| format!("browser-exit({})", kind.0));
+                trace.fatal = true;
                 let _ = exited.send(());
                 Ok(())
             })),
@@ -398,20 +510,34 @@ fn inspect_profile(
             })),
         )?;
         let controller = budget.receive(controller)??;
-        log::debug!(
-            "{name} stage=controller-ready setup_ms={}",
-            started.elapsed().as_millis()
-        );
-        let result = inspect(&controller, url, script, budget, stage);
+        let result = (|| -> InspectResult {
+            *stage = "profile-identity";
+            let mut pid = 0;
+            controller.CoreWebView2()?.BrowserProcessId(&mut pid)?;
+            budget.trace.borrow_mut().pid = pid;
+            profile.browser_started(pid).map_err(|err| {
+                log::warn!(
+                    "WebView2 check={id} stage=profile-identity code={:?}",
+                    err.raw_os_error()
+                );
+                Error::from(E_FAIL)
+            })?;
+            log::debug!(
+                "{name} check={id} pid={pid} stage=controller-ready setup_ms={}",
+                budget.started.elapsed().as_millis()
+            );
+            inspect(&controller, url, script, budget, stage)
+        })();
+        budget.deliver(result, stage);
         let closing = Instant::now();
         if let Err(error) = controller.Close() {
-            log::debug!("{name} stage=controller-close code={}", error.code());
+            log::warn!(
+                "{name} check={id} stage=controller-close code={}",
+                error.code()
+            );
         }
         drop(controller);
-        // Use spare page time for a slow browser exit. Leave a second of the
-        // reserved close budget to release COM and retry locked profile files.
-        let close_deadline = (closing + Duration::from_secs(4))
-            .min(budget.deadline + CLOSE_TIMEOUT - Duration::from_secs(1));
+        let close_deadline = closing + CLOSE_TIMEOUT;
         let exited = loop {
             match exit.try_recv() {
                 Ok(()) => break true,
@@ -423,11 +549,13 @@ fn inspect_profile(
                 }
             }
         };
-        log::debug!(
-            "{name} stage=browser-close exited={exited} elapsed_ms={}",
-            closing.elapsed().as_millis()
-        );
-        result
+        let elapsed = closing.elapsed().as_millis();
+        if exited {
+            log::debug!("{name} check={id} stage=browser-close exited=true elapsed_ms={elapsed}");
+        } else {
+            log::warn!("{name} check={id} stage=browser-close exited=false elapsed_ms={elapsed}");
+        }
+        Ok(exited)
     }
 }
 
@@ -443,6 +571,9 @@ fn environment(
     unsafe {
         // The English offer parser expects a day/month/year UTC timestamp.
         options.SetLanguage(w!("en-GB"))?;
+        if budget.site == Site::Epic {
+            options.SetAdditionalBrowserArguments(w!("--blink-settings=imagesEnabled=false"))?;
+        }
         options.SetAllowSingleSignOnUsingOSPrimaryAccount(false)?;
         options
             .cast::<ICoreWebView2EnvironmentOptions2>()?
@@ -477,7 +608,12 @@ fn same_page(url: &str, expected: &str) -> bool {
         .is_some_and(|path| path.trim_end_matches('/') == expected)
 }
 
-fn restrict(view: &ICoreWebView2, expected: &str, site: Site) -> Result<()> {
+fn restrict(
+    view: &ICoreWebView2,
+    expected: &str,
+    site: Site,
+    trace: Rc<RefCell<Trace>>,
+) -> Result<()> {
     let expected = expected.to_owned();
     let redirects = std::cell::Cell::new(0);
     let mut token = 0;
@@ -494,26 +630,36 @@ fn restrict(view: &ICoreWebView2, expected: &str, site: Site) -> Result<()> {
         settings.SetIsGeneralAutofillEnabled(false)?;
         settings.SetIsPasswordAutosaveEnabled(false)?;
         view.cast::<ICoreWebView2_8>()?.SetIsMuted(true)?;
+        diagnostics::observe(view, site, trace.clone())?;
+        let mut seen = std::collections::HashSet::new();
         view.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_, event| {
                 if let Some(event) = event {
-                    let mut uri = PWSTR::null();
-                    let allowed = event.Uri(&mut uri).is_ok() && {
-                        let uri = take_pwstr(uri);
-                        let mut redirected = Default::default();
-                        // The store checks an anonymous session via a short
-                        // redirect chain. Never inspect those documents.
-                        if site == Site::Epic {
-                            redirects.set(redirects.get() + 1);
-                            redirects.get() <= 10
-                                && (site.ready(&uri, &expected)
-                                    || (event.IsRedirected(&mut redirected).is_ok()
-                                        && redirected.as_bool()
-                                        && crate::epic_catalog::is_session_redirect(&uri)))
-                        } else {
-                            site.ready(&uri, &expected)
-                        }
-                    };
+                    let mut value = PWSTR::null();
+                    let mut id = 0;
+                    let mut redirected = Default::default();
+                    let uri = event.Uri(&mut value).map(|_| take_pwstr(value)).unwrap_or_default();
+                    let identified = event.NavigationId(&mut id).is_ok();
+                    let redirect = event.IsRedirected(&mut redirected).is_ok() && redirected.as_bool();
+                    redirects.set(redirects.get() + 1);
+                    let page = site.ready(&uri, &expected);
+                    let session = site == Site::Epic && redirect
+                        && crate::epic_catalog::is_session_redirect(&uri);
+                    let allowed = identified && (page || session)
+                        && (site != Site::Epic || redirects.get() <= 10);
+                    let policy = if !allowed { "blocked" } else if page { "store" } else { "session" };
+                    let repeated = seen.len() >= 16 || !seen.insert(uri.clone());
+                    {
+                        let mut trace = trace.borrow_mut();
+                        trace.redirects += u32::from(redirect);
+                        trace.navigate(Document {
+                            id, uri, policy, ambiguous: repeated, ..Default::default()
+                        });
+                        log::debug!(
+                            "WebView2 check={} nav={id} event=navigation-start redirect={redirect} policy={policy}",
+                            trace.id
+                        );
+                    }
                     event.SetCancel(!allowed)?;
                 }
                 Ok(())
@@ -589,7 +735,7 @@ fn inspect(
     script: &str,
     budget: Budget<'_>,
     stage: &mut &'static str,
-) -> Result<String> {
+) -> InspectResult {
     // SAFETY: the controller is alive on its STA, with no pending callbacks
     // accessing the view by reference.
     unsafe {
@@ -603,71 +749,42 @@ fn inspect(
         })?;
         let view = controller.CoreWebView2()?;
         let site = budget.site;
-        let name = site.name();
-        restrict(&view, url, site)?;
-        // On DNS or transport failure WebView2 can display an error page at
-        // the expected URL. Polling its DOM alone would only see a timeout.
-        let (failed, navigation_errors) = mpsc::channel();
-        let mut token = 0;
-        view.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(move |_, event| {
-                if let Some(event) = event {
-                    let mut success = Default::default();
-                    event.IsSuccess(&mut success)?;
-                    if !success.as_bool() {
-                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
-                        event.WebErrorStatus(&mut status)?;
-                        // A cancelled navigation may be a redirect blocked by
-                        // our own policy, or replaced by a newer navigation.
-                        if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
-                            let _ = failed.send(navigation_error(status));
-                        }
-                    }
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
+        restrict(&view, url, site, budget.trace.clone())?;
         *stage = "navigation";
         let navigation = Instant::now();
         budget.check()?;
+        budget.trace.borrow().checkpoint(stage);
         view.Navigate(&HSTRING::from(url))?;
         let script = HSTRING::from(script);
         *stage = "await-page";
-        let mut last_pending = "";
-        let mut attempts = 0;
-        let mut script_time = Duration::ZERO;
-        loop {
+        'page: loop {
             let next_read = budget
                 .deadline
                 .min(Instant::now() + Duration::from_millis(250));
             while Instant::now() < next_read {
-                budget.check()?;
+                budget.events(stage)?;
                 pump(next_read)?;
-                if let Ok(error) = navigation_errors.try_recv() {
-                    *stage = "navigation";
-                    return Err(error.into());
-                }
             }
-            // In particular, do not report the last poll as a failed
-            // ExecuteScript when the page never supplied the required data.
-            budget.check()?;
+            budget.events(stage)?;
             let mut source = PWSTR::null();
             view.Source(&mut source)?;
             if !site.ready(&take_pwstr(source), url) {
                 *stage = "await-page";
                 continue;
             }
-            let started = Instant::now();
-            if attempts == 0 {
-                log::debug!(
-                    "{name} stage=page-arrived navigation_ms={}",
-                    navigation.elapsed().as_millis()
-                );
-            }
-            budget.check()?;
+            budget
+                .trace
+                .borrow_mut()
+                .nav_ms
+                .get_or_insert_with(|| navigation.elapsed().as_millis());
             *stage = "execute-script";
             let (done, rx) = mpsc::channel();
+            let generation = {
+                let mut trace = budget.trace.borrow_mut();
+                trace.script_started();
+                trace.checkpoint(stage);
+                trace.generation
+            };
             view.ExecuteScript(
                 &script,
                 &ExecuteScriptCompletedHandler::create(Box::new(move |hr, value| {
@@ -675,36 +792,47 @@ fn inspect(
                     Ok(())
                 })),
             )?;
-            let result = budget.receive(rx)??;
-            if let Ok(error) = navigation_errors.try_recv() {
-                *stage = "navigation";
-                return Err(error.into());
-            }
-            attempts += 1;
-            script_time += started.elapsed();
+            *stage = "script-callback";
+            budget.trace.borrow().checkpoint(stage);
+            let result = loop {
+                budget.events(stage)?;
+                if budget.trace.borrow().generation != generation {
+                    *stage = "await-page";
+                    continue 'page;
+                }
+                // A failed navigation takes precedence over script errors on
+                // the browser's own error page. Allow the response metadata
+                // to arrive without extending the deadline.
+                if budget.trace.borrow().doc.failed {
+                    pump(budget.deadline)?;
+                    continue;
+                }
+                match rx.try_recv() {
+                    Ok(value) => {
+                        budget.trace.borrow_mut().script_returned(&value);
+                        break value?;
+                    }
+                    Err(TryRecvError::Disconnected) => return Err(Error::from(E_FAIL).into()),
+                    Err(TryRecvError::Empty) => pump(budget.deadline)?,
+                }
+            };
             *stage = "validate-result";
             let mut source = PWSTR::null();
             view.Source(&mut source)?;
-            if !site.ready(&take_pwstr(source), url) || result.len() > 65536 {
-                return Err(E_ABORT.into());
-            }
-            if let Some(reason) = pending_reason(&result) {
-                *stage = "await-content";
-                if last_pending != reason {
-                    log::debug!(
-                        "{name} stage=await-content pending={reason} attempts={attempts} elapsed_ms={} script_ms={}",
-                        navigation.elapsed().as_millis(),
-                        script_time.as_millis()
-                    );
-                    last_pending = reason;
-                }
+            let source = take_pwstr(source);
+            if budget.trace.borrow().generation != generation {
+                *stage = "await-page";
                 continue;
             }
-            log::debug!(
-                "{name} stage=ready attempts={attempts} elapsed_ms={} script_ms={}",
-                navigation.elapsed().as_millis(),
-                script_time.as_millis()
-            );
+            if !site.ready(&source, url) || result.len() > 65536 {
+                return Err(Error::from(E_ABORT).into());
+            }
+            if budget.trace.borrow_mut().payload(&result, site).is_some() {
+                *stage = "await-content";
+                budget.trace.borrow().checkpoint(stage);
+                continue;
+            }
+            *stage = "ready";
             return Ok(result);
         }
     }
@@ -768,30 +896,254 @@ fn pump(deadline: Instant) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diagnostics::Mitigation;
+    include!("isolated_webview/vm_test.rs");
 
     #[test]
-    fn profile_cleanup_retries_a_locked_file_and_leaves_other_profiles_alone() {
-        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
-
-        let parent = tempfile::tempdir().unwrap();
-        let sibling = tempfile::tempdir_in(parent.path()).unwrap();
-        let folder = tempfile::tempdir_in(parent.path()).unwrap();
-        let path = folder.path().to_owned();
-        let held = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .share_mode(0)
-            .open(path.join("locked"))
-            .unwrap();
-        let unlock = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            drop(held);
+    fn missing_destination_is_diagnostic_only_and_cannot_confirm_a_challenge() {
+        let mut trace = Trace::default();
+        trace.navigate(Document {
+            id: 8,
+            uri: "store".into(),
+            ..Default::default()
         });
-        let result = remove_profile(folder, Instant::now() + CLOSE_TIMEOUT, "Fanatical");
-        unlock.join().unwrap();
-        result.unwrap();
-        assert!(!path.try_exists().unwrap());
-        assert!(sibling.path().is_dir());
+        trace.doc.observe("store", "", 403, Mitigation::Challenge);
+        assert_eq!(trace.doc.status(), 0);
+        trace.doc.complete(8, false, None, 403);
+        let summary = trace.summary();
+        assert!(summary.contains("http=403 cf=unobserved"));
+        assert!(summary.contains("unclassified_http=403 unclassified_cf=challenge"));
+        assert!(!summary.contains("nav_ms=unknown"));
+        assert!(matches!(
+            trace.doc.failure(Instant::now(), Instant::now()),
+            Some(InspectError::Refusal(ReadError::Http {
+                status: 403,
+                challenge: false
+            }))
+        ));
+        trace.navigate(Document::default());
+        assert!(!trace.summary().contains("unclassified_"));
+    }
+
+    #[test]
+    fn only_a_matching_document_can_confirm_a_challenge_in_either_event_order() {
+        for first in [true, false] {
+            let mut doc = Document {
+                id: 42,
+                uri: "store".into(),
+                ..Default::default()
+            };
+            if first {
+                doc.observe("store", "document", 403, Mitigation::Challenge);
+            }
+            assert!(!doc.complete(41, false, None, 429));
+            assert!(doc.complete(42, false, None, 403));
+            if !first {
+                doc.observe("store", "document", 403, Mitigation::Challenge);
+            }
+            assert!(matches!(
+                doc.failure(Instant::now(), Instant::now()),
+                Some(InspectError::Refusal(ReadError::Http {
+                    status: 403,
+                    challenge: true
+                }))
+            ));
+        }
+        let mut doc = Document {
+            id: 42,
+            uri: "store".into(),
+            ..Default::default()
+        };
+        doc.observe("store", "iframe", 403, Mitigation::Challenge);
+        doc.observe("store", "empty", 403, Mitigation::Challenge);
+        doc.observe("other", "document", 403, Mitigation::Challenge);
+        assert!(doc.observed.is_none());
+        doc.observe("store", "document", 403, Mitigation::Challenge);
+        doc.complete(42, false, None, 429);
+        assert!(matches!(
+            doc.failure(Instant::now(), Instant::now()),
+            Some(InspectError::Refusal(ReadError::Http {
+                status: 429,
+                challenge: false
+            }))
+        ));
+    }
+
+    #[test]
+    fn navigation_and_process_failures_are_kept_while_waiting_for_script() {
+        let (tx, _rx) = oneshot::channel();
+        let tx = RefCell::new(Some(tx));
+        let trace = Rc::new(RefCell::new(Trace::default()));
+        let budget = Budget {
+            site: Site::Epic,
+            page: "catalogue",
+            started: Instant::now(),
+            deadline: Instant::now(),
+            tx: &tx,
+            trace: &trace,
+        };
+        let mut stage = "script-callback";
+        trace.borrow_mut().script_started();
+        trace.borrow_mut().doc.complete(
+            0,
+            false,
+            Some(COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED),
+            0,
+        );
+        assert!(
+            matches!(budget.events(&mut stage), Err(InspectError::Windows(error)) if error.code()==CONNECTION_FAILED)
+        );
+        assert_eq!(stage, "navigation");
+        let text = trace.borrow().summary();
+        assert!(text.contains("in_flight=true") && text.contains("web_error=dns("));
+        trace.borrow_mut().doc = Document::default();
+        trace.borrow_mut().fatal = true;
+        assert!(matches!(
+            budget.events(&mut stage),
+            Err(InspectError::Refusal(ReadError::Browser))
+        ));
+        assert_eq!(stage, "process-failed");
+    }
+
+    #[test]
+    fn a_deadline_identifies_content_wait_vs_missing_callback_without_page_data() {
+        let mut trace = Trace::default();
+        trace.doc.uri = "https://invalid/private".to_string();
+        trace.script_started();
+        trace.script_returned(&Ok(String::new()));
+        trace.payload(r#"{"pending":"grid","token":"secret"}"#, Site::Epic);
+        let text = trace.summary();
+        assert!(text.contains("in_flight=false") && text.contains("last_pending=grid"));
+        assert!(!text.contains("private") && !text.contains("secret"));
+        trace.script_started();
+        assert!(trace.summary().contains("scripts=2 callbacks=1"));
+        assert!(trace.summary().contains("in_flight=true"));
+    }
+
+    #[test]
+    fn redirected_document_supersedes_a_pending_script_and_its_diagnostics() {
+        let (progress, last) = tokio::sync::watch::channel(String::new());
+        let mut trace = Trace {
+            progress: Some(progress),
+            ..Default::default()
+        };
+        trace.navigate(Document {
+            id: 5,
+            ..Default::default()
+        });
+        let first = trace.generation;
+        trace.payload(
+            r#"{"pending":"regional-catalogue","graphql":{"stage":"body","request":1,"ms":42}}"#,
+            Site::Epic,
+        );
+        assert!(trace.graphql.is_some());
+        trace.script_started();
+        trace.checkpoint("script-callback");
+        assert!(last.borrow().contains("in_flight=true"));
+        // HTTP redirects may reuse the same navigation ID.
+        trace.navigate(Document {
+            id: 5,
+            ..Default::default()
+        });
+        assert_ne!(trace.generation, first);
+        assert!(trace.graphql.is_none() && trace.pending.is_none() && trace.call_started.is_none());
+        assert!(!last.borrow().contains("regional-catalogue"));
+    }
+
+    #[test]
+    fn offline_diagnosis_survives_profile_removal_and_log_reopen_without_debug() {
+        use giveaway_scout_core::{AppSettings, LogLevels};
+        use log::{Level, Record};
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("logs");
+        let profile = tempfile::tempdir_in(root.path()).unwrap();
+        let settings = AppSettings {
+            log_levels: LogLevels {
+                debug: false,
+                warn: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let open =
+            || crate::logging::initialize(&settings, directory.clone(), Some(directory.clone()));
+        let mut trace = Trace {
+            id: 42,
+            ..Default::default()
+        };
+        trace.doc.uri = "https://invalid/private".into();
+        trace.doc.complete(
+            0,
+            false,
+            Some(COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED),
+            0,
+        );
+        trace.payload(r#"{"pending":"grid","token":"secret"}"#, Site::Epic);
+        trace.script_started();
+        let summary = trace.summary();
+        {
+            let (state, file) = open();
+            let (_, logger) = fern::Dispatch::new()
+                .filter(state.record_filter())
+                .chain(file)
+                .into_log();
+            let emit = |level| {
+                logger.log(
+                    &Record::builder()
+                        .level(level)
+                        .args(format_args!("{summary}"))
+                        .build(),
+                )
+            };
+            emit(Level::Debug);
+            emit(Level::Warn);
+            state.set_levels(LogLevels {
+                debug: false,
+                warn: false,
+                ..Default::default()
+            });
+            emit(Level::Warn);
+            logger.flush();
+        }
+        profile.close().unwrap();
+        let (_state, _file) = open();
+        let text = std::fs::read_to_string(directory.join("Giveaway Scout.log")).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("check=42") && text.contains("web_error=tls-expired("));
+        assert!(text.contains("in_flight=true") && text.contains("last_pending=grid"));
+        assert!(!text.contains("private") && !text.contains("secret"));
+    }
+
+    #[test]
+    fn cancellation_and_missing_headers_do_not_imply_a_challenge() {
+        let now = Instant::now();
+        let mut doc = Document {
+            id: 11,
+            uri: "page".into(),
+            ..Default::default()
+        };
+        doc.complete(
+            11,
+            false,
+            Some(COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED),
+            0,
+        );
+        assert!(matches!(
+            doc.failure(now, now),
+            Some(InspectError::Windows(_))
+        ));
+        doc.policy = "blocked";
+        assert!(
+            matches!(doc.failure(now,now),Some(InspectError::Windows(error)) if error.code()==E_ABORT)
+        );
+        doc.policy = "store";
+        doc.complete(11, false, None, 403);
+        assert!(doc.failure(now, now + Duration::from_secs(1)).is_none());
+        assert_eq!(doc.mitigation().label(), "unobserved");
+        doc.observe("page", "document", 403, Mitigation::Absent);
+        assert_eq!(doc.mitigation().label(), "absent");
+        doc.observe("page", "document", 403, Mitigation::Challenge);
+        assert_eq!(doc.mitigation().label(), "unobserved");
     }
 
     #[test]
@@ -815,10 +1167,15 @@ mod tests {
     #[test]
     fn cancellation_and_expiry_stop_polling_before_the_next_script() {
         let (tx, rx) = oneshot::channel();
+        let tx = RefCell::new(Some(tx));
+        let trace = Rc::new(RefCell::new(Trace::default()));
         let budget = Budget {
             site: Site::Fanatical,
+            page: "product",
+            started: Instant::now(),
             deadline: Instant::now(),
             tx: &tx,
+            trace: &trace,
         };
         assert_eq!(budget.check().unwrap_err().code(), WAIT_EXPIRED);
         drop(rx);

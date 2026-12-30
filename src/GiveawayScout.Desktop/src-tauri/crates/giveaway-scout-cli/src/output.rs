@@ -1,5 +1,8 @@
-use chrono::{DateTime, Local, TimeZone};
-use giveaway_scout_core::{AppSettings, DateFormat, NotificationRecord, TimeFormat};
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
+use giveaway_scout_core::{
+    AppSettings, DateFormat, GiveawaySource, NotificationRecord, SteamNewsDetails, SteamNewsStatus,
+    TimeFormat,
+};
 use serde::Serialize;
 use std::{
     borrow::Cow,
@@ -23,6 +26,14 @@ impl DisplayFormat {
         }
     }
 
+    fn date_pattern(self) -> &'static str {
+        match self.date {
+            DateFormat::Dmy => "%d.%m.%Y",
+            DateFormat::Mdy => "%-m/%-d/%Y",
+            DateFormat::Ymd => "%Y-%m-%d",
+        }
+    }
+
     fn date_time(self, value: &str, zone: &impl TimeZone) -> String {
         let Ok(instant) = DateTime::parse_from_rfc3339(value) else {
             return one_line(value);
@@ -30,16 +41,54 @@ impl DisplayFormat {
         // Resolve the offset at each event separately, including DST changes
         // between receipt and expiry of the same offer.
         let local = instant.with_timezone(zone).naive_local();
-        let date = match self.date {
-            DateFormat::Dmy => "%d.%m.%Y",
-            DateFormat::Mdy => "%-m/%-d/%Y",
-            DateFormat::Ymd => "%Y-%m-%d",
-        };
+        let date = self.date_pattern();
         let time = match self.time {
             TimeFormat::H24 => "%H:%M",
             TimeFormat::H12 => "%-I:%M %p",
         };
         format!("{}, {}", local.format(date), local.format(time))
+    }
+
+    fn news_status(self, news: &SteamNewsDetails) -> String {
+        use SteamNewsStatus::*;
+        match news.status {
+            Planned => {
+                let date = if let Some(at) = &news.at_utc {
+                    self.date_time(at, &Local)
+                } else {
+                    NaiveDate::parse_from_str(&news.date, "%Y-%m-%d")
+                        .map(|day| day.format(self.date_pattern()).to_string())
+                        .unwrap_or_else(|_| "—".into())
+                };
+                let label = if news.tentative {
+                    text(
+                        self.ru,
+                        "Предварительная дата перехода на платную модель —",
+                        "Expected to become a paid game on",
+                    )
+                } else {
+                    text(self.ru, "Станет платной", "Becomes a paid game on")
+                };
+                return format!("{label} {date}");
+            }
+            Overdue => text(
+                self.ru,
+                "Объявленная дата прошла, игра пока бесплатна",
+                "The announced date has passed. The game is still free.",
+            ),
+            Cancelled => text(
+                self.ru,
+                "Разработчик отменил переход на платную модель",
+                "The developer cancelled the price change.",
+            ),
+            Paid => text(self.ru, "Игра стала платной", "The game is now paid."),
+            Undated => text(
+                self.ru,
+                "Переход отложен, новая дата пока неизвестна",
+                "The price change was postponed. No new date has been announced.",
+            ),
+        }
+        .into()
     }
 }
 
@@ -72,6 +121,10 @@ pub fn notification(
     } else {
         let source = if record.is_hidden_games_for_farm_adult() {
             "Games for Farm"
+        } else if record.steam_news.is_some() {
+            "Steam News"
+        } else if record.origin_source == Some(GiveawaySource::EpicGamesStore) {
+            "Epic Games Store"
         } else if record.origin_name.is_none() && record.source.eq_ignore_ascii_case("fanatical") {
             "Fanatical"
         } else {
@@ -90,6 +143,16 @@ pub fn notification(
             one_line(source),
         )
         .map_err(|error| error.to_string())?;
+        if let Some(news) = &record.steam_news {
+            writeln!(
+                writer,
+                "{}\n{} {}",
+                format.news_status(news),
+                text(format.ru, "Объявление", "Announcement"),
+                one_line(&news.announcement_url),
+            )
+            .map_err(|error| error.to_string())?;
+        }
         if let Some(page) = &record.claim_page_title {
             writeln!(
                 writer,

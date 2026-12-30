@@ -1,124 +1,148 @@
-// Read the public catalogue in the store's own anonymous, isolated session.
+// Check known Epic products in the store's own anonymous, isolated session.
 // Never interact with an account page or try to satisfy a browser challenge.
 (() => {
-  const { country, slugs } = __INPUT__;
+  const { country, slugs, diagnostics } = __INPUT__;
   if (location.origin !== "https://store.epicgames.com") return null;
   const path = location.pathname.replace(/\/$/, "");
-  if (slugs ? path !== "" && path !== "/en-US" : !/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?browse$/i.test(path)) {
-    return null;
+  if (path !== "" && path !== "/en-US") return null;
+  if (!Array.isArray(slugs) || !slugs.length || slugs.length > 64 ||
+      !slugs.every(slug => typeof slug === "string" && /^[a-z0-9_-]{1,128}$/.test(slug)) ||
+      (country !== undefined && (typeof country !== "string" || !/^[A-Z]{2}$/.test(country)))) {
+    return { status: "invalid" };
   }
   const key = Symbol.for("giveaway-scout.epic." + country);
   if (window[key]) return window[key];
   if (!document.querySelector('a[href*="/p/"]')) return { pending: "grid" };
 
   const query = __QUERY__;
-  const pageSize = 20;
   const maxBytes = 256 * 1024;
-  let httpStatus;
+  let size = 0;
+  let failure = { status: "invalid" };
+  // Only fixed stage names and counters cross the diagnostic boundary.
+  // The pending getter is sampled by each ExecuteScript poll, even if a
+  // response body stalls after its headers have already arrived.
+  let request = 0, started, stage, http, challenge;
+  const trace = () => ({
+    request, stage, http, challenge, ms: Math.round(performance.now() - started),
+  });
   async function load(operation, variables) {
+    request++;
+    if (diagnostics) started = performance.now();
+    stage = "fetch";
+    http = challenge = undefined;
+    const signal = AbortSignal.timeout(7000);
+    const transportFailure = (error) => {
+      // Some engines report AbortError when a timeout interrupts a stream.
+      const timeout = signal.reason?.name === "TimeoutError" || error?.name === "TimeoutError";
+      failure = { status: timeout ? "timeout" : "connection" };
+      throw error;
+    };
     const response = await fetch("https://store.epicgames.com/graphql", {
       method: "POST",
       redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ query: operation, variables }),
-      signal: AbortSignal.timeout(7000),
-    });
+      signal,
+    }).catch(transportFailure);
+    stage = "headers";
+    http = response.status;
+    challenge = response.headers.get("cf-mitigated")?.trim().toLowerCase() === "challenge";
     if (response.status === 403 || response.status === 429) {
-      httpStatus = response.status;
+      failure = { status: challenge ? "challenge" : "failed", httpStatus: response.status };
+      throw new Error();
+    }
+    if (!response.ok) {
+      failure = { status: "failed" };
       throw new Error();
     }
     if (
-      !response.ok ||
       !/^application\/json\b/i.test(response.headers.get("content-type") || "") ||
-      Number(response.headers.get("content-length")) > maxBytes
+      size + Number(response.headers.get("content-length")) > maxBytes
     ) {
       throw new Error();
     }
+    stage = "body";
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let text = "";
-    let size = 0;
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await reader.read().catch(transportFailure);
       if (done) break;
       size += value.byteLength;
       if (size > maxBytes) {
+        stage = "size";
         await reader.cancel();
         throw new Error();
       }
       text += decoder.decode(value, { stream: true });
     }
+    stage = "json";
     const body = JSON.parse(text + decoder.decode());
-    if (body.errors != null && (!Array.isArray(body.errors) || body.errors.length)) {
-      throw new Error();
+    stage = "validate";
+    const records = body.data?.StorePageMapping;
+    if (!records || typeof records !== "object" || Array.isArray(records)) throw new Error();
+    // A GraphQL field error affects only that product. An unscoped error
+    // invalidates the response, even if the server returned some data.
+    if (body.errors != null) {
+      if (!Array.isArray(body.errors)) throw new Error();
+      for (const error of body.errors) {
+        const path = error?.path;
+        if (!Array.isArray(path) || path[0] !== "StorePageMapping" ||
+            !/^p[0-7]$/.test(path[1])) throw new Error();
+        delete records[path[1]];
+      }
     }
-    return body.data;
+    return records;
   }
 
+  const completed = [];
+  const fits = result => new TextEncoder().encode(JSON.stringify(result)).byteLength <= 65536;
   async function read() {
-    if (slugs) {
-      // Only resolve requested product pages. The slug is always a variable,
-      // never part of a GraphQL expression. No price/discovery query here.
-      const mappings = [];
-      for (let i = 0; i < slugs.length; i += 8) {
-        const batch = slugs.slice(i, i + 8);
-        const args = batch.map((_, n) => "$slug" + n + ": String!");
-        const fields = batch.map((_, n) => {
-          return "p" + n + ": mapping(pageSlug: $slug" + n + ") " + query;
-        });
-        const operation = "query ProductRegions(" + args.join(", ") + ") { StorePageMapping { " +
-          fields.join(" ") + " } }";
-        const variables = Object.fromEntries(batch.map((slug, n) => ["slug" + n, slug]));
-        const result = await load(operation, variables);
-        for (const [n, slug] of batch.entries()) {
-          const record = result.StorePageMapping["p" + n];
-          if (record?.pageSlug === slug) mappings.push(record);
-        }
+    // All slugs and the selected country travel as variables, never as
+    // GraphQL expressions. The region-only query has no price field.
+    for (let i = 0; i < slugs.length; i += 8) {
+      const batch = slugs.slice(i, i + 8);
+      const args = batch.map((_, n) => "$slug" + n + ": String!");
+      const fields = batch.map((_, n) => {
+        return "p" + n + ": mapping(pageSlug: $slug" + n + ") " + query;
+      });
+      const variables = Object.fromEntries(batch.map((slug, n) => ["slug" + n, slug]));
+      const name = country ? "ProductOffers" : "ProductRegions";
+      if (country) {
+        args.unshift("$country: String!");
+        variables.country = country;
       }
-      return { status: "loaded", mappings };
-    }
-    const offers = [];
-    let total;
-    // The sort key is the regional price after discount. Only the leading
-    // zero-priced offers can be eligible. Never report a truncated scan.
-    for (let start = 0; start < pageSize * 4; start += pageSize) {
-      const result = await load(query, { start, count: pageSize, country });
-      const page = result.Catalog.searchStore;
-      total ??= page.paging.total;
-      if (
-        !Number.isSafeInteger(total) ||
-        total < start ||
-        total !== page.paging.total ||
-        !Array.isArray(page.elements) ||
-        page.elements.length !== Math.min(pageSize, total - start)
-      ) {
+      const operation = "query " + name + "(" + args.join(", ") + ") { StorePageMapping { " +
+        fields.join(" ") + " } }";
+      const records = await load(operation, variables);
+      const mappings = [];
+      for (const [n, slug] of batch.entries()) {
+        const record = records["p" + n];
+        if (record?.pageSlug === slug) mappings.push(record);
+      }
+      // Keep only fully processed batches. A later refusal, malformed reply
+      // or size limit cannot invalidate a previously checked product.
+      if (!fits({ status: "loaded", country, mappings: completed.concat(mappings) })) {
+        stage = "size";
         throw new Error();
       }
-      let paid = false;
-      for (const offer of page.elements) {
-        const amount = offer.price.totalPrice.discountPrice;
-        if (!Number.isSafeInteger(amount) || amount < 0) throw new Error();
-        if (amount > 0) {
-          paid = true;
-        } else {
-          if (paid || offers.length >= 60) throw new Error();
-          offers.push(offer);
-        }
-      }
-      if (paid || offers.length === total) {
-        return { status: "loaded", country, offers };
-      }
+      completed.push(...mappings);
     }
-    throw new Error();
+    return { status: "loaded", country, mappings: completed };
   }
 
-  window[key] = { pending: "regional-catalogue" };
+  window[key] = {
+    pending: "regional-catalogue",
+    get graphql() { return diagnostics ? trace() : undefined; },
+  };
   read().then(
     (result) => {
       window[key] = result;
     },
     () => {
-      window[key] = httpStatus ? { status: "failed", httpStatus } : { status: "failed" };
+      const error = diagnostics ? { ...failure, graphql: trace() } : failure;
+      const partial = { ...error, previous: { country, mappings: completed } };
+      window[key] = completed.length && fits(partial) ? partial : error;
     },
   );
   return window[key];

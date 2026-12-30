@@ -17,6 +17,7 @@ Commands:
   config set KEY VALUE                         Update a setting
   update check                                 Check for a Windows release or show APT status
   update install                               Verify and launch the signed Windows setup
+  browser install --confirm                    Install Chromium Snap on Ubuntu using sudo
 
 Global options:
   --json             JSONL for check/watch; JSON for other commands
@@ -33,7 +34,10 @@ Examples:
   giveaway-scout-cli config set sourceCheckIntervals.giveeClub 30
   giveaway-scout-cli config set mobileGamesNotificationsEnabled true
   giveaway-scout-cli config set dlcNotificationsEnabled true
+  giveaway-scout-cli config set autoCleanupEnabled false
   giveaway-scout-cli config set steamCountry RU
+  giveaway-scout-cli config set steamNewsEnabled true
+  giveaway-scout-cli config set sourceCheckIntervals.steamNews 60
   giveaway-scout-cli config set dateFormat dmy
   giveaway-scout-cli config set timeFormat h24
   giveaway-scout-cli config set logLevels.debug false
@@ -43,15 +47,21 @@ Examples:
 Copy the full record ID from history or a console notification.
 read marks a record after successful output; open after the browser launcher succeeds.
 read --all affects the entire history and accepts no filters.
-Source names: freeSteamKeys, giveeClub, gamesForFarm, zeros, gamerPower, epicGamesStore, steamDb, fanatical
+Automatic cleanup is on by default. It removes giveaway details and read notifications
+90 days after an offer ends or disappears from listings. If Scout cannot confirm this,
+it waits a year from the last time it saw the offer. Unread notifications are kept.
+Source names: freeSteamKeys, giveeClub, gamesForFarm, zeros, gamerPower, epicGamesStore, steamDb, fanatical, steamNews
 Fanatical is enabled by default on Windows and Ubuntu.
-Fanatical and the extended Epic search require WebView2 (Windows) or giveaway-scout-wpe (Ubuntu).
+Fanatical and checks of Epic Games Store links from other sources require
+WebView2 (Windows) or Chromium Snap (Ubuntu). The regular Epic feed works without it.
 On Ubuntu, use APT for package updates. Enable the optional user service with
 systemctl --user enable --now giveaway-scout.service after setting up your profile.
 Stop it before opening the desktop application or using another command on this profile.
 Use config set fanaticalEnabled false to disable it.
 Set epicGamesCountry to your Epic store country (e.g. US) before enabling epicGamesStoreEnabled.
-Set steamCountry to your Steam store country for SteamDB and Steam package checks.
+Set steamCountry to your Steam store country for SteamDB, Steam News and Steam package checks.
+Steam News is off by default. It checks new developer announcements for free games
+scheduled to become paid. Each history entry includes a link to the announcement.
 GamerPower data provided by https://www.gamerpower.com/
 Stores: steam, epicGames, gog, unknown
 Text output uses local time with dateFormat (dmy, mdy, ymd) and timeFormat (h24, h12).
@@ -88,6 +98,8 @@ pub enum Command {
     },
     UpdateCheck,
     UpdateInstall,
+    #[cfg(target_os = "linux")]
+    BrowserInstall,
     MaintenanceCheck,
     Maintenance {
         components: u32,
@@ -244,6 +256,13 @@ pub fn parse(input: impl IntoIterator<Item = String>) -> Result<Arguments, Strin
             [_, action] if action == "install" => Command::UpdateInstall,
             _ => return Err("Use update check or update install".to_owned()),
         },
+        #[cfg(target_os = "linux")]
+        Some("browser") => {
+            if args != ["browser", "install", "--confirm"] {
+                return Err("To install Chromium from the Snap Store using sudo, run giveaway-scout-cli browser install --confirm".into());
+            }
+            Command::BrowserInstall
+        }
         Some("__maintenance") => {
             if args.len() == 2 && args[1] == "check-profile" {
                 return Ok(Arguments {
@@ -301,6 +320,22 @@ mod tests {
     use super::*;
     fn args(s: &[&str]) -> Result<Arguments, String> {
         parse(s.iter().map(|value| (*value).to_owned()))
+    }
+
+    #[test]
+    fn browser_install_requires_explicit_confirmation_on_linux() {
+        for invalid in [
+            &["browser", "install"][..],
+            &["browser", "--confirm"],
+            &["browser", "install", "--confirm", "other"],
+        ] {
+            assert!(args(invalid).is_err());
+        }
+        let confirmed = args(&["browser", "install", "--confirm"]);
+        #[cfg(target_os = "linux")]
+        assert_eq!(confirmed.unwrap().command, Command::BrowserInstall);
+        #[cfg(not(target_os = "linux"))]
+        assert!(confirmed.is_err());
     }
 
     #[test]

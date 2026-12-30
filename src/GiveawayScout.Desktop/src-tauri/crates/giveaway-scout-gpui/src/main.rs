@@ -13,7 +13,7 @@ mod settings;
 mod shell;
 #[cfg(test)]
 mod ui_tests;
-use backend::Backend;
+use backend::{Backend, HistoryAction};
 use format::{countries, default_settings};
 use giveaway_scout_core::{
     AppSettings, DateFormat, GiveawaySource, NotificationRecord, SourcePhase, TimeFormat,
@@ -49,6 +49,7 @@ enum Track {
     Fixed(ScrollHandle),
     History(ListState),
 }
+const HISTORY_ROW_ESTIMATE: Pixels = px(82.);
 impl Track {
     fn bounds(&self) -> Bounds<Pixels> {
         match self {
@@ -71,6 +72,10 @@ impl Track {
     fn set_offset(&self, pos: Point<Pixels>) {
         match self {
             Self::Fixed(h) => h.set_offset(pos),
+            // Off-screen cards have estimated heights. At either end, anchor
+            // to the actual first/last item rather than an estimated pixel.
+            Self::History(h) if pos.y >= px(0.) => h.scroll_to(ListOffset::default()),
+            Self::History(h) if pos.y <= -h.max_offset_for_scrollbar().y => h.scroll_to_end(),
             Self::History(h) => h.set_offset_from_scrollbar(pos),
         }
     }
@@ -80,6 +85,13 @@ struct DragBar {
     start: f32,
     offset: f32,
     scale: f32,
+}
+impl Drop for DragBar {
+    fn drop(&mut self) {
+        if let Track::History(list) = &self.handle {
+            list.scrollbar_drag_ended();
+        }
+    }
 }
 struct Scout {
     backend: Backend,
@@ -102,12 +114,41 @@ struct Scout {
     check_text: String,
     test_text: String,
     keyboard: Option<usize>,
-    keyboard_read: bool,
-    last_view: Option<(Size<Pixels>, Screen, usize)>,
+    keyboard_action: HistoryAction,
+    last_view: Option<(Size<Pixels>, Screen, usize, bool)>,
 }
 impl Scout {
-    fn new(backend: Backend, screen_arg: &str, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(mut backend: Backend, screen_arg: &str, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        if backend.demo && matches!(screen_arg, "steam-news" | "steam-news-settings") {
+            backend.demo_steam_news();
+        }
+        let expanded = if backend.demo && matches!(screen_arg, "epic-warning" | "epic-mixed") {
+            let mixed = screen_arg == "epic-mixed";
+            backend.demo_epic_fallback(mixed);
+            mixed.then_some(GiveawaySource::EpicGamesStore)
+        } else {
+            None
+        };
+        let show_epic_component = backend.demo && screen_arg == "epic-component";
+        if show_epic_component {
+            // Keep the optional component hint visible without scrolling at 760 × 600.
+            let mut order = vec![GiveawaySource::EpicGamesStore];
+            if cfg!(target_os = "linux") {
+                order.push(GiveawaySource::Fanatical);
+            }
+            backend.settings.source_display_order = Some(order);
+            backend.browser = false;
+        }
         let mut prefs = settings::SettingsUi::default();
+        #[cfg(target_os = "linux")]
+        if backend.demo && matches!(screen_arg, "chromium-install" | "chromium-missing") {
+            backend.browser = false;
+            backend.settings.fanatical_enabled = true;
+            backend.settings.source_display_order = Some(vec![GiveawaySource::Fanatical]);
+            backend
+                .save(backend.settings.clone())
+                .expect("demo profile");
+        }
         let mut draft = backend.settings.clone();
         let screen =
             if draft.initial_sync_mode.is_none() || (backend.demo && screen_arg == "onboarding") {
@@ -122,6 +163,8 @@ impl Scout {
                     draft.keep_running_in_tray = true;
                 }
                 Screen::Onboarding
+            } else if show_epic_component || (backend.demo && screen_arg == "steam-news-settings") {
+                Screen::Settings
             } else if backend.demo && screen_arg == "order" {
                 prefs.editing_order = true;
                 Screen::Settings
@@ -146,7 +189,7 @@ impl Scout {
         let shell = shell::Shell::new(w, &backend, cx);
         Self::bind_window(w, cx);
         let history_scroll = ListState::new(0, ListAlignment::Top, px(240.));
-        history_scroll.reset_with_uniform_height(backend.history.len(), px(82.));
+        history_scroll.reset_with_uniform_height(backend.history.len(), HISTORY_ROW_ESTIMATE);
         let weak = cx.weak_entity();
         history_scroll.set_scroll_handler(move |event, _, cx| {
             let _ = weak.update(cx, |v, cx| {
@@ -159,7 +202,7 @@ impl Scout {
                 cx.notify();
             });
         });
-        Scout {
+        let scout = Scout {
             backend,
             shell,
             screen,
@@ -175,14 +218,24 @@ impl Scout {
             modal_geometry: None,
             inputs: HashMap::new(),
             bar: None,
-            expanded: None,
+            expanded,
             error: String::new(),
             check_text: String::new(),
             test_text: String::new(),
             keyboard: None,
-            keyboard_read: false,
+            keyboard_action: HistoryAction::Open,
             last_view: None,
+        };
+        #[cfg(target_os = "linux")]
+        if scout.backend.demo && screen_arg == "chromium-install" {
+            let mut scout = scout;
+            scout.offer_chromium(
+                settings::ChromiumAction::Enable(GiveawaySource::EpicGamesStore),
+                cx,
+            );
+            return scout;
         }
+        scout
     }
     fn poll_backend(v: &mut Self, cx: &mut Context<Self>) -> bool {
         let focused = v
@@ -194,7 +247,7 @@ impl Scout {
         let changed = v.backend.poll();
         if changed && std::mem::take(&mut v.backend.history_changed) {
             v.history_scroll
-                .reset_with_uniform_height(v.backend.history.len(), px(82.));
+                .reset_with_uniform_height(v.backend.history.len(), HISTORY_ROW_ESTIMATE);
             if (top.item_ix != 0 || top.offset_in_item > px(0.))
                 && let Some(id) = anchor
                 && let Some(index) = v.backend.history.iter().position(|row| row.id == id)
@@ -207,6 +260,15 @@ impl Scout {
         }
         if changed && let Some(id) = focused {
             v.keyboard = v.backend.history.iter().position(|row| row.id == id);
+            if let Some(ix) = v.keyboard {
+                let row = &v.backend.history[ix];
+                if (v.keyboard_action == HistoryAction::MarkRead && row.read_at_utc.is_some())
+                    || (v.keyboard_action == HistoryAction::Announcement
+                        && row.steam_news.is_none())
+                {
+                    v.keyboard_action = HistoryAction::Open;
+                }
+            }
         }
         if let Some((started, running)) = v.backend.check_result.take() {
             v.check_text = v
@@ -232,6 +294,25 @@ impl Scout {
         changed
     }
     fn bind_window(w: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_activation(w, |view, window, cx| {
+            #[cfg(target_os = "linux")]
+            if window.is_window_active() && view.prefs.chromium.is_none() {
+                let old = view.backend.browser;
+                view.backend.refresh_browser();
+                if view.backend.browser != old {
+                    cx.notify();
+                }
+            }
+            // A quick switch to Scout and back can fit between two shell polls.
+            #[cfg(windows)]
+            if window.is_window_active() {
+                view.shell.clear_attention();
+            }
+            if !window.is_window_active() && view.bar.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |window, cx| {
             let Some(view) = weak.upgrade() else {
@@ -335,6 +416,13 @@ impl Scout {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
+        #[cfg(target_os = "linux")]
+        if self.prefs.chromium.is_some() {
+            if key == "escape" {
+                self.cancel_chromium(cx);
+            }
+            return;
+        }
         if self.screen != Screen::Home {
             if key == "escape" {
                 self.settings_escape(cx);
@@ -358,35 +446,56 @@ impl Scout {
             "f5" => self.run_check(cx),
             "escape" => {
                 self.keyboard = None;
-                self.keyboard_read = false;
+                self.keyboard_action = HistoryAction::Open;
             }
             "enter" | "space" if self.keyboard.is_some() => {
                 if let Some(record) = self.keyboard.and_then(|i| self.backend.history.get(i)) {
                     let id = record.id.clone();
-                    let read = self.keyboard_read;
-                    self.visit(&id, read, cx);
-                    self.keyboard_read = false;
+                    self.visit(&id, self.keyboard_action, cx);
+                    self.keyboard_action = HistoryAction::Open;
                 }
             }
             "tab" | "up" | "down" | "home" | "end" if count > 0 => {
                 let pos = self.keyboard.map(|ix| ix.min(count - 1));
                 let prev = key == "up" || (key == "tab" && e.keystroke.modifiers.shift);
-                let mut read = false;
+                let mut action = HistoryAction::Open;
                 let next = if key == "home" {
                     0
                 } else if key == "end" {
                     count - 1
                 } else if let Some(i) = pos {
+                    let row = &self.backend.history[i];
                     if key == "tab"
                         && !prev
-                        && !self.keyboard_read
-                        && self.backend.history[i].read_at_utc.is_none()
+                        && self.keyboard_action == HistoryAction::Open
+                        && row.steam_news.is_some()
                     {
-                        read = true;
+                        action = HistoryAction::Announcement;
                         i
-                    } else if prev && self.keyboard_read {
+                    } else if key == "tab"
+                        && !prev
+                        && self.keyboard_action != HistoryAction::MarkRead
+                        && row.read_at_utc.is_none()
+                    {
+                        action = HistoryAction::MarkRead;
+                        i
+                    } else if prev && self.keyboard_action != HistoryAction::Open {
+                        if key == "tab"
+                            && self.keyboard_action == HistoryAction::MarkRead
+                            && row.steam_news.is_some()
+                        {
+                            action = HistoryAction::Announcement;
+                        }
                         i
                     } else if prev {
+                        if key == "tab" && i > 0 {
+                            let previous = &self.backend.history[i - 1];
+                            if previous.read_at_utc.is_none() {
+                                action = HistoryAction::MarkRead;
+                            } else if previous.steam_news.is_some() {
+                                action = HistoryAction::Announcement;
+                            }
+                        }
                         i.saturating_sub(1)
                     } else {
                         (i + 1).min(count - 1)
@@ -395,7 +504,7 @@ impl Scout {
                     0
                 };
                 self.keyboard = Some(next);
-                self.keyboard_read = read;
+                self.keyboard_action = action;
                 self.history_scroll.scroll_to_reveal_item(next);
             }
             _ => return,
@@ -408,18 +517,10 @@ impl Render for Scout {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.history_scroll.item_count() != self.backend.history.len() {
             self.history_scroll
-                .reset_with_uniform_height(self.backend.history.len(), px(82.));
+                .reset_with_uniform_height(self.backend.history.len(), HISTORY_ROW_ESTIMATE);
         }
         let size = w.viewport_size();
-        let state = (size, self.screen, self.prefs.tab);
         let first_draw = self.last_view.is_none();
-        if self.last_view != Some(state) {
-            self.last_view = Some(state);
-            if self.screen == Screen::Home {
-                w.focus(&self.focus, cx);
-            }
-            cx.on_next_frame(w, |_, _, cx| cx.notify());
-        }
         let modal = self.screen != Screen::Home;
         let geometry = modal.then(|| (size, w.scale_factor()));
         if self.modal_geometry != geometry {
@@ -429,6 +530,27 @@ impl Render for Scout {
             if let Some(texture) = self.backdrop.take() {
                 let _ = w.drop_image(texture);
             }
+        }
+        // The modal is measured only after its backdrop is ready. Refresh the
+        // thumbs once that layout has populated the scroll handles.
+        let state = (size, self.screen, self.prefs.tab, self.modal_ready);
+        if self.last_view != Some(state) {
+            self.bar = None;
+            self.last_view = Some(state);
+            if self.screen == Screen::Home {
+                w.focus(&self.focus, cx);
+            }
+            cx.on_next_frame(w, |view, _, cx| {
+                if view.screen == Screen::Home {
+                    // GPUI discards height hints on the first layout and width changes.
+                    // Restore estimates for unseen cards without rendering the entire list.
+                    view.history_scroll = view
+                        .history_scroll
+                        .clone()
+                        .with_uniform_item_height(HISTORY_ROW_ESTIMATE);
+                }
+                cx.notify();
+            });
         }
         if modal && !self.modal_ready && !first_draw {
             // Complete the home frame first, including on an initial profile.
@@ -465,26 +587,25 @@ impl Render for Scout {
             .text_size(px(12.))
             .line_height(px(16.))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if let Some(drag) = &this.bar {
-                    let pos = (drag.offset - (f32::from(ev.position.y) - drag.start) * drag.scale)
-                        .clamp(-f32::from(drag.handle.max_offset().y), 0.);
-                    drag.handle.set_offset(point(px(0.), px(pos)));
+            .capture_key_down(cx.listener(|view, ev: &KeyDownEvent, _, cx| {
+                // Dialogs may consume Tab before it reaches the root key handler.
+                if matches!(
+                    ev.keystroke.key.as_str(),
+                    "escape" | "tab" | "enter" | "return"
+                ) && view.bar.take().is_some()
+                {
                     cx.notify();
                 }
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.bar = None),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.bar = None),
-            )
+            .on_key_down(cx.listener(Self::key))
+            .child(scrollbar_events(cx))
             .child(home);
         if modal && !self.modal_ready {
             view = view.child(div().absolute().inset_0().occlude());
+        }
+        #[cfg(target_os = "linux")]
+        if self.prefs.chromium.is_some() {
+            return view.child(self.chromium_prompt(w, cx));
         }
         if modal && self.modal_ready {
             let layer = if self.screen == Screen::Settings {
@@ -512,6 +633,53 @@ impl Render for Scout {
     }
 }
 
+// A modal or popup occludes the root div, so its hover-based mouse listeners
+// cannot follow the thumb. Observe moves and releases during window capture.
+fn scrollbar_events(cx: &Context<Scout>) -> AnyElement {
+    let move_thumb = cx.listener(|view, ev: &MouseMoveEvent, _, cx| {
+        let Some(drag) = &view.bar else { return };
+        if ev.dragging() {
+            let pos = (drag.offset - (f32::from(ev.position.y) - drag.start) * drag.scale)
+                .clamp(-f32::from(drag.handle.max_offset().y), 0.);
+            drag.handle.set_offset(point(px(0.), px(pos)));
+            cx.stop_propagation();
+        } else {
+            // The button may have been released outside the window.
+            view.bar = None;
+        }
+        cx.notify();
+    });
+    let release = cx.listener(|view, _: &MouseUpEvent, _, cx| {
+        let Some(drag) = view.bar.take() else { return };
+        // Programmatic list offsets don't invoke the wheel's paging callback.
+        if matches!(drag.handle, Track::History(_))
+            && view.backend.has_more
+            && -drag.handle.offset().y >= drag.handle.max_offset().y - px(1.)
+            && let Err(error) = view.backend.load_more()
+        {
+            view.error = error;
+        }
+        cx.notify();
+    });
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    move_thumb(ev, window, cx);
+                }
+            });
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
+                    release(ev, window, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
 fn scrollbar(id: &'static str, h: &ScrollHandle, cx: &mut Context<Scout>) -> AnyElement {
     track_bar(id, &Track::Fixed(h.clone()), cx)
 }
@@ -528,6 +696,7 @@ fn track_bar(id: &'static str, h: &Track, cx: &mut Context<Scout>) -> AnyElement
     let grab = h.clone();
     div()
         .id(id)
+        .debug_selector(move || id.into())
         .absolute()
         .top(px(anchor + 2.))
         .h(px((length - 4.).max(1.)))
@@ -540,6 +709,11 @@ fn track_bar(id: &'static str, h: &Track, cx: &mut Context<Scout>) -> AnyElement
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                v.bar = None;
+                if let Track::History(list) = &grab {
+                    list.scrollbar_drag_started();
+                    v.keyboard = None;
+                }
                 v.bar = Some(DragBar {
                     handle: grab.clone(),
                     start: f32::from(e.position.y),
@@ -547,6 +721,7 @@ fn track_bar(id: &'static str, h: &Track, cx: &mut Context<Scout>) -> AnyElement
                     scale: extent / (visible - length).max(1.),
                 });
                 cx.stop_propagation();
+                cx.notify();
             }),
         )
         .into_any_element()

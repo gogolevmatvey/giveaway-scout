@@ -5,6 +5,26 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+/// Only called after a separate installation confirmation. Neither a profile
+/// nor the environment supplies the privileged executable or package name.
+pub fn chromium_install_command(graphical: bool) -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let mut command = if graphical {
+        let mut pkexec = Command::new("/usr/bin/pkexec");
+        pkexec
+            .arg("--disable-internal-agent")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        pkexec
+    } else {
+        Command::new("/usr/bin/sudo")
+    };
+    command
+        .args(["/usr/bin/snap", "install", "chromium"])
+        .stdout(Stdio::null());
+    command
+}
+
 pub(super) fn system_region() -> Option<String> {
     // LC_MESSAGES / LANGUAGE can differ from the user's territory.
     let locale = ["LC_ALL", "LC_ADDRESS", "LANG"]

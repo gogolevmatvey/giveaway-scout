@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEFAULT_ORDER: [GiveawaySource; 8] = {
+pub(crate) const DEFAULT_ORDER: [GiveawaySource; GiveawaySource::ALL.len()] = {
     use GiveawaySource::*;
     [
         SteamDb,
@@ -37,8 +37,16 @@ const DEFAULT_ORDER: [GiveawaySource; 8] = {
         Zeros,
         Fanatical,
         EpicGamesStore,
+        SteamNews,
     ]
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryAction {
+    Open,
+    Announcement,
+    MarkRead,
+}
 
 pub struct Backend {
     pub settings: AppSettings,
@@ -68,6 +76,8 @@ pub struct Backend {
     pub log_dir: PathBuf,
     pub log_restart: bool,
     pub demo: bool,
+    #[cfg(all(windows, feature = "ui-tests"))]
+    pub taskbar_step: Option<usize>,
     pub show_requested: bool,
     engine: Option<Engine>,
     cursor: Option<String>,
@@ -222,11 +232,7 @@ impl Engine {
         let changes = tx.clone();
         let deps = RuntimeDependencies::production(
             Arc::new(move |item, settings| {
-                let request = notifications::request(
-                    item,
-                    language(settings),
-                    settings.notification_sound_enabled,
-                );
+                let request = notifications::request(item, settings);
                 notifications::show(
                     &request,
                     &sink_dir,
@@ -315,12 +321,20 @@ impl Backend {
         let flag = |name: &str| args.iter().any(|a| a == name);
         let value = |name: &str| args.windows(2).find(|a| a[0] == name).map(|p| &p[1]);
         if cfg!(feature = "ui-tests") && flag("--demo") {
-            let onboarding =
-                flag("--first-launch") || value("--screen").is_some_and(|s| s == "onboarding");
-            return Ok(Self::demo_profile(
+            let screen = value("--screen");
+            let recovery = screen.is_some_and(|s| s == "onboarding-recovery");
+            let mut demo = Self::demo_profile(
                 value("--lang").is_some_and(|l| l == "ru"),
-                onboarding,
-            ));
+                recovery || flag("--first-launch") || screen.is_some_and(|s| s == "onboarding"),
+            );
+            if recovery {
+                demo.recovery = Some("scout-backup.db".into());
+            }
+            #[cfg(all(windows, feature = "ui-tests"))]
+            if screen.is_some_and(|s| s == "taskbar-attention") {
+                demo.taskbar_step = Some(0);
+            }
+            return Ok(demo);
         }
         let custom = custom_data_directory(&args)?;
         let installed = !crate::development()
@@ -377,6 +391,8 @@ impl Backend {
             log_dir: PathBuf::new(),
             log_restart: false,
             demo: false,
+            #[cfg(all(windows, feature = "ui-tests"))]
+            taskbar_step: None,
             show_requested: false,
             engine: None,
             cursor: None,
@@ -386,6 +402,8 @@ impl Backend {
     }
 
     fn refresh_status(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        self.refresh_browser();
         if let Some(engine) = &self.engine {
             self.statuses = engine.monitor.source_states()?;
         } else {
@@ -403,6 +421,39 @@ impl Backend {
                 .position(|&id| id == s.source)
         });
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn refresh_browser(&mut self) {
+        let Some(engine) = &self.engine else { return };
+        let available = giveaway_scout_runtime::browser_available();
+        if available && !self.browser {
+            engine.monitor.browser_installed();
+        }
+        self.browser = available;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn install_chromium(&self) -> Option<tokio::task::JoinHandle<Result<(), &'static str>>> {
+        let worker = self.engine.as_ref()?.worker.as_ref()?;
+        Some(worker.spawn(async {
+            if giveaway_scout_runtime::browser_available() {
+                return Ok(());
+            }
+            if !std::path::Path::new("/usr/bin/snap").is_file() {
+                return Err("chromiumNoSnap");
+            }
+            let status = tokio::process::Command::from(platform::chromium_install_command(true))
+                .status()
+                .await
+                .map_err(|_| "chromiumFailed")?;
+            match status.code() {
+                Some(0) if giveaway_scout_runtime::browser_available() => Ok(()),
+                Some(126) => Err("chromiumCancelled"),
+                Some(127) => Err("chromiumDenied"),
+                _ => Err("chromiumFailed"),
+            }
+        }))
     }
 
     pub fn reload_history(&mut self) -> Result<(), String> {
@@ -439,6 +490,10 @@ impl Backend {
     }
 
     pub fn poll(&mut self) -> bool {
+        #[cfg(all(windows, feature = "ui-tests"))]
+        if self.poll_taskbar_fixture() {
+            return true;
+        }
         let mut status = false;
         let mut counts = false;
         let mut history = false;
@@ -582,11 +637,14 @@ impl Backend {
         Ok(())
     }
 
-    pub fn mark(&mut self, id: &str) -> Result<(), String> {
+    pub fn visit(&mut self, id: &str, action: HistoryAction) -> Result<(), String> {
         if let Some(engine) = &self.engine {
-            return engine.send(Command::Mark(id.to_owned(), false));
+            return engine.send(Command::Mark(id.to_owned(), action));
         }
         if let Some(item) = self.history.iter_mut().find(|r| r.id == id) {
+            if action == HistoryAction::Announcement {
+                checked_announcement(item)?;
+            }
             item.read_at_utc.get_or_insert_with(now_utc);
         }
         if self.demo {
@@ -621,10 +679,7 @@ impl Backend {
     }
 
     pub fn open(&mut self, id: &str) -> Result<(), String> {
-        if let Some(engine) = &self.engine {
-            return engine.send(Command::Mark(id.to_owned(), true));
-        }
-        self.mark(id)
+        self.visit(id, HistoryAction::Open)
     }
 
     pub fn test_notification(&self, settings: &AppSettings) -> Result<(), String> {
@@ -635,6 +690,42 @@ impl Backend {
             notifications::test_request(language(settings), settings.notification_sound_enabled);
         notifications::show(&request, &engine.directory, engine.tx.clone(), Event::Show)
     }
+}
+
+fn checked_announcement(record: &NotificationRecord) -> Result<url::Url, String> {
+    const INVALID: &str = "Invalid Steam announcement link";
+    let news = record.steam_news.as_ref().ok_or(INVALID)?;
+    let url = checked_url(&news.announcement_url)?;
+    let app = giveaway_scout_core::steam_store_app_id(&record.url).ok_or(INVALID)?;
+    let numeric = |id: &str| {
+        id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u64>().is_ok_and(|n| n != 0)
+    };
+    let path: Vec<_> = url.path().split('/').collect();
+    let valid_path = match (url.host_str(), path.as_slice()) {
+        (Some("steamcommunity.com"), ["", "ogg", game, "announcements", "detail", id]) => {
+            numeric(game) && game.parse::<u64>() == Ok(app) && numeric(id)
+        }
+        (
+            Some("store.steampowered.com"),
+            [
+                "",
+                "news",
+                "externalpost",
+                "steam_community_announcements",
+                id,
+            ],
+        ) => numeric(id),
+        _ => false,
+    };
+    if !valid_path
+        || url.scheme() != "https"
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(INVALID.into());
+    }
+    Ok(url)
 }
 
 fn checked_url(value: &str) -> Result<url::Url, String> {

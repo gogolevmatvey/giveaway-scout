@@ -2,7 +2,13 @@
 //! PICS describes a package, while the Store selects which package and parent
 //! game are currently available in the requested country.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use serde::Deserialize;
 use time::OffsetDateTime;
@@ -145,6 +151,9 @@ pub(crate) struct StoreItem {
     unvailable_for_country_restriction: bool,
     #[serde(default)]
     is_coming_soon: bool,
+    is_free: Option<bool>,
+    #[serde(default)]
+    is_free_temporarily: bool,
     related_items: Option<RelatedItems>,
     best_purchase_option: Option<PurchaseOption>,
     #[serde(default)]
@@ -297,6 +306,119 @@ impl StoreItem {
     }
 }
 
+type Entry = Arc<tokio::sync::Mutex<Option<Arc<StoreItem>>>>;
+
+/// One coordinator batch only. Callers interpret the same catalog rows as
+/// games, DLC, or parents and re-evaluate their deadlines on each use.
+#[derive(Default)]
+pub struct SteamCatalog {
+    entries: Mutex<HashMap<(String, u64), Entry>>,
+}
+
+impl SteamCatalog {
+    /// Price changes use the game's own licence, never a promotional sub.
+    pub async fn news_game(
+        &self,
+        fetcher: &impl PageFetcher,
+        country: &str,
+        id: u32,
+    ) -> Result<NewsGame, String> {
+        let rows = self
+            .lookup(fetcher, country, &[id], &AtomicUsize::new(0))
+            .await?;
+        let item = rows.get(&id).ok_or("missing Steam catalog row")?;
+        if item.available_type(id.into()).map_err(|e| e.to_string())? != Some(0)
+            || item.is_free_temporarily
+            || item
+                .purchase_options
+                .iter()
+                .chain(&item.best_purchase_option)
+                .any(|p| p.is_free_to_keep)
+        {
+            return Ok(NewsGame::Unavailable);
+        }
+        let paid = item
+            .best_purchase_option
+            .as_ref()
+            .and_then(|p| p.final_price_in_cents.as_ref())
+            .is_some_and(|price| match price {
+                StorePrice::Integer(n) => *n > 0,
+                StorePrice::Text(s) => s.parse::<u64>().is_ok_and(|n| n > 0),
+            });
+        match (item.is_free, paid) {
+            (Some(true), false) => Ok(NewsGame::Free(item.title().map_err(|e| e.to_string())?)),
+            (Some(true), true) => Err("conflicting Steam prices".into()),
+            (_, true) => Ok(NewsGame::Paid),
+            _ => Ok(NewsGame::Unavailable),
+        }
+    }
+
+    pub(crate) fn entry(&self, country: &str, app: u64) -> Entry {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((country.to_owned(), app))
+            .or_default()
+            .clone()
+    }
+
+    async fn lookup(
+        &self,
+        fetcher: &impl PageFetcher,
+        country: &str,
+        ids: &[u32],
+        saved: &AtomicUsize,
+    ) -> Result<HashMap<u32, Arc<StoreItem>>, String> {
+        // All callers reserve distinct IDs in ascending order. Only unfilled
+        // slots stay locked over I/O. Cancelling a request releases them, so
+        // another worker can fetch the missing rows without waiting forever.
+        debug_assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut results = HashMap::new();
+        let mut missing = Vec::new();
+        let mut slots = Vec::new();
+        for &id in ids {
+            let slot = self.entry(country, id.into()).lock_owned().await;
+            if let Some(app) = &*slot {
+                results.insert(id, app.clone());
+            } else {
+                missing.push(id);
+                slots.push(slot);
+            }
+        }
+        if missing.is_empty() {
+            saved.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let mut rows = match catalog(fetcher, country, &missing).await {
+                Ok(rows) => rows,
+                // A failed request for unrelated IDs cannot invalidate known
+                // rows. The caller treats every missing ID as unknown.
+                Err(error) if !results.is_empty() => {
+                    log::warn!("Steam catalog lookup incomplete: {error}");
+                    return Ok(results);
+                }
+                Err(error) => return Err(error),
+            };
+            for (id, mut slot) in missing.into_iter().zip(slots) {
+                if let Some(row) = rows.remove(&id) {
+                    let app = Arc::new(row);
+                    if app.available_type(id.into()).is_ok() {
+                        *slot = Some(app.clone());
+                    }
+                    results.insert(id, app);
+                }
+            }
+        }
+        Ok(results)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NewsGame {
+    Free(String),
+    Paid,
+    Unavailable,
+}
+
 async fn catalog(
     fetcher: &impl PageFetcher,
     country: &str,
@@ -333,6 +455,23 @@ pub async fn store_offers(
     country: &str,
     apps: &[u32],
 ) -> Result<HashMap<u32, SteamStoreResult>, String> {
+    store_offers_in_batch(
+        fetcher,
+        country,
+        apps,
+        &SteamCatalog::default(),
+        &AtomicUsize::default(),
+    )
+    .await
+}
+
+pub async fn store_offers_in_batch(
+    fetcher: &impl PageFetcher,
+    country: &str,
+    apps: &[u32],
+    batch: &SteamCatalog,
+    saved: &AtomicUsize,
+) -> Result<HashMap<u32, SteamStoreResult>, String> {
     if !valid_store_country(country) || apps.len() > MAX_APPS || apps.contains(&0) {
         return Err("invalid Steam country or app batch".to_owned());
     }
@@ -342,7 +481,7 @@ pub async fn store_offers(
     let mut ids = apps.to_vec();
     ids.sort_unstable();
     ids.dedup();
-    let items = catalog(fetcher, country, &ids).await?;
+    let items = batch.lookup(fetcher, country, &ids, saved).await?;
     let now = OffsetDateTime::now_utc();
     let mut results = HashMap::new();
     let mut parent_ids = Vec::new();
@@ -361,7 +500,8 @@ pub async fn store_offers(
         parent_ids.dedup();
         // A failed parent lookup only affects offers that still need a
         // parent check. Keep explicit DLC restrictions from the first batch.
-        let parents = catalog(fetcher, country, &parent_ids)
+        let parents = batch
+            .lookup(fetcher, country, &parent_ids, saved)
             .await
             .unwrap_or_else(|error| {
                 log::warn!("Steam parent game lookup failed: {error}");

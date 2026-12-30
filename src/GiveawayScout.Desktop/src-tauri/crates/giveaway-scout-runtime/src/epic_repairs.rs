@@ -120,12 +120,15 @@ impl Runtime {
         let due = db.due_epic_links().map_err(|e| e.to_string())?;
         let mut request = false;
         let mut released = Vec::new();
+        let mut changed = false;
         for original in urls.iter().filter(|url| due.contains(url)) {
             if let Some(product) = self.epic_regions.product_url(original) {
                 request |= db
                     .resolve_epic_link(original, &product)
                     .map_err(|e| e.to_string())?;
+                changed = true;
             } else if self.epic_regions.external(original) {
+                changed = true;
                 released.extend(
                     db.finish_external_epic_link(original)
                         .map_err(|e| e.to_string())?,
@@ -135,9 +138,11 @@ impl Runtime {
             }
         }
         drop(db);
+        if changed {
+            self.emit(crate::RuntimeEvent::HistoryChanged);
+        }
         if !released.is_empty() {
             let (_, error) = self.deliver_pending(|record| released.contains(&record.id));
-            self.emit(crate::RuntimeEvent::HistoryChanged);
             if self.dependencies.fail_on_delivery_error
                 && let Some(error) = error
             {

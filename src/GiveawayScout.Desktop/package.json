@@ -13,7 +13,7 @@
     "test:ui:browser": "node --test --test-concurrency=1 ./tests/ui/browser.wdio.mjs",
     "test:wdio:dependencies": "node --test ./tests/ui/wdio-dependencies.mjs",
     "test:fanatical:chrome": "node ./tests/ui/run-fanatical.mjs chrome",
-    "test:fanatical:wpe": "node ./tests/ui/run-fanatical.mjs wpe",
+    "test:fanatical:chromium": "node ./tests/ui/run-fanatical.mjs chromium",
     "test:fanatical": "node ./tests/ui/run-fanatical.mjs",
     "build:ui:native": "node ./scripts/build-native-ui.mjs",
     "check:ui:native": "node ./scripts/build-native-ui.mjs --check",

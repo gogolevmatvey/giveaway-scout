@@ -21,6 +21,7 @@ pub struct CheckStartResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RunToken {
     pub source: GiveawaySource,
+    pub archive: bool,
     epoch: u64,
     revision: u64,
     id: u64,
@@ -46,6 +47,16 @@ pub(crate) struct Launch {
     pub epic_country: Option<String>,
 }
 
+pub(crate) enum CheckIssue {
+    Warning(SourceFailure),
+    Error(SourceFailure),
+}
+
+enum EpicSnapshot {
+    Collected,
+    FollowUpRequested,
+}
+
 struct Entry {
     status: SourceStatus,
     enabled: bool,
@@ -54,8 +65,10 @@ struct Entry {
     running: Option<RunToken>,
     cancel: Option<Arc<Notify>>,
     due: Option<Instant>,
+    archive_due: Option<Instant>,
     completed: Option<Instant>,
     last_batch: Option<u64>,
+    epic_snapshot: Option<EpicSnapshot>,
     request_slot: Arc<Semaphore>,
 }
 
@@ -116,6 +129,7 @@ pub(crate) fn priority(source: GiveawaySource) -> usize {
         GiveawaySource::EpicGamesStore => 5,
         GiveawaySource::SteamDb => 6,
         GiveawaySource::Fanatical => 7,
+        GiveawaySource::SteamNews => 8,
     }
 }
 
@@ -157,8 +171,14 @@ impl Coordinator {
                     .cloned()
                     .unwrap_or_else(|| SourceStatus::new(source));
                 let source_enabled = enabled(settings, source);
+                // Older profiles surfaced individual Epic link checks as feed warnings.
+                // Keep the main feed's success time and any actual feed error.
+                if source == GiveawaySource::EpicGamesStore {
+                    status.last_warning = None;
+                }
                 // Persisted Checking describes a previous process, never this one.
                 status.phase = if !source_enabled {
+                    status.last_warning = None;
                     SourcePhase::Disabled
                 } else if status.last_error.is_some() {
                     SourcePhase::Error
@@ -176,8 +196,10 @@ impl Coordinator {
                     running: None,
                     cancel: None,
                     due: (source_enabled && ready).then_some(now),
+                    archive_due: None,
                     completed: None,
                     last_batch: None,
+                    epic_snapshot: None,
                     request_slot: Arc::new(Semaphore::new(1)),
                 }
             })
@@ -232,10 +254,13 @@ impl Coordinator {
             let check_changed = entry.status.source == GiveawaySource::EpicGamesStore
                 && epic_region_changed
                 || super::steam_checks::relevant(entry.status.source) && steam_changed
+                || entry.status.source == GiveawaySource::SteamNews
+                    && self.steam_country != settings.steam_country
                 || entry.status.source.exclusive_store().is_none() && stores_changed;
             if !source_enabled && entry.enabled {
                 Self::cancel(entry);
                 entry.status.phase = SourcePhase::Disabled;
+                entry.status.last_warning = None;
                 entry.due = None;
                 entry.status.next_check_at_utc = None;
                 changed = true;
@@ -278,8 +303,10 @@ impl Coordinator {
     }
 
     fn cancel(entry: &mut Entry) {
+        entry.archive_due = None;
         entry.revision = entry.revision.wrapping_add(1);
         entry.running = None;
+        entry.epic_snapshot = None;
         if let Some(cancel) = entry.cancel.take() {
             cancel.notify_one();
         }
@@ -302,12 +329,16 @@ impl Coordinator {
                 }
                 continue;
             }
-            if !manual && !entry.due.is_some_and(|due| due <= now) {
+            let archive = !manual
+                && entry.archive_due.is_some_and(|due| due <= now)
+                && entry.due.is_some_and(|due| due > now);
+            if !manual && !archive && !entry.due.is_some_and(|due| due <= now) {
                 continue;
             }
             self.next_id = self.next_id.wrapping_add(1);
             let token = RunToken {
                 source: entry.status.source,
+                archive,
                 epoch: self.epoch,
                 revision: entry.revision,
                 id: self.next_id,
@@ -326,8 +357,12 @@ impl Coordinator {
             let cancel = Arc::new(Notify::new());
             entry.running = Some(token);
             entry.last_batch = Some(batch);
+            entry.epic_snapshot = None;
             entry.cancel = Some(cancel.clone());
-            entry.due = None;
+            entry.archive_due = None;
+            if !archive {
+                entry.due = None;
+            }
             entry.status.phase = SourcePhase::Checking;
             entry.status.last_started_at_utc = Some(super::now_utc());
             entry.status.next_check_at_utc = None;
@@ -352,20 +387,36 @@ impl Coordinator {
             .any(|entry| entry.enabled && entry.running == Some(token) && self.epoch == token.epoch)
     }
 
-    /// Pull only the linked source forward. A check already launched in
-    /// this batch (or since) covers the request, even if it finished first.
+    /// Called while holding the same coordinator lock as the read of pending
+    /// products. Later confirmations cannot be in that request's URL list.
+    pub(crate) fn epic_products_collected(&mut self, token: RunToken) {
+        if token.source == GiveawaySource::EpicGamesStore
+            && let Some(entry) = self.entries.iter_mut().find(|e| e.running == Some(token))
+        {
+            entry.epic_snapshot.get_or_insert(EpicSnapshot::Collected);
+        }
+    }
+
+    /// Mixed feeds launched alongside Epic have already supplied their URLs.
+    /// A different batch can finish late, even if it started before Epic.
     pub(crate) fn request_confirmation(
         &mut self,
         source: GiveawaySource,
         batch: u64,
         now: Instant,
     ) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.status.source == source)
-            && self.ready
-            && entry.enabled
-            && entry.running.is_none()
-            && entry.last_batch.is_none_or(|last| last < batch)
-            && !entry.retrying()
+        let Some(entry) = self.entries.iter_mut().find(|e| e.status.source == source) else {
+            return;
+        };
+        if !self.ready || !entry.enabled || entry.retrying() {
+            return;
+        }
+        let late_product = entry.epic_snapshot.is_some() && entry.last_batch != Some(batch);
+        if entry.running.is_some() {
+            if late_product {
+                entry.epic_snapshot = Some(EpicSnapshot::FollowUpRequested);
+            }
+        } else if (late_product || entry.last_batch.is_none_or(|last| last < batch))
             && entry.due.is_none_or(|due| due > now)
         {
             entry.due = Some(now);
@@ -386,7 +437,7 @@ impl Coordinator {
     pub(crate) fn finish(
         &mut self,
         token: RunToken,
-        failure: Option<SourceFailure>,
+        issue: Option<CheckIssue>,
         new_items: u64,
         unresolved_links: u64,
         now: Instant,
@@ -399,14 +450,28 @@ impl Coordinator {
             .iter_mut()
             .find(|entry| entry.status.source == token.source)
             .unwrap();
-        entry.status.last_error = failure;
-        let interval = entry.next_interval();
+        (entry.status.last_error, entry.status.last_warning) = match issue {
+            Some(CheckIssue::Error(error)) => (Some(error), None),
+            Some(CheckIssue::Warning(warning)) => (None, Some(warning)),
+            None => (None, None),
+        };
+        let follow_up = matches!(entry.epic_snapshot, Some(EpicSnapshot::FollowUpRequested));
+        let interval = if follow_up {
+            Duration::ZERO
+        } else {
+            entry.next_interval()
+        };
         entry.running = None;
         entry.cancel = None;
-        entry.completed = Some(now);
-        entry.due = Some(now + interval);
+        // A background page never moves the next scheduled front-page poll.
+        if !token.archive {
+            entry.completed = (!follow_up).then_some(now);
+            entry.due = Some(now + interval);
+        }
         entry.status.last_completed_at_utc = Some(super::now_utc());
-        entry.status.next_check_at_utc = Some(timestamp_after(interval));
+        entry.status.next_check_at_utc = entry
+            .due
+            .map(|due| timestamp_after(due.saturating_duration_since(now)));
         entry.status.last_new_items = new_items;
         entry.status.unresolved_links = unresolved_links;
         if entry.status.last_error.is_some() {
@@ -443,7 +508,22 @@ impl Coordinator {
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        self.entries.iter().filter_map(|entry| entry.due).min()
+        self.entries
+            .iter()
+            .filter(|e| e.running.is_none())
+            .flat_map(|e| [e.due, e.archive_due])
+            .flatten()
+            .min()
+    }
+
+    pub(crate) fn resume_archive(&mut self, now: Instant) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.status.source == GiveawaySource::SteamNews && e.enabled)
+        {
+            entry.archive_due = Some(now + Duration::from_secs(30));
+        }
     }
 }
 
@@ -551,6 +631,73 @@ mod tests {
     }
 
     #[test]
+    fn late_epic_links_from_other_batches_trigger_one_check_after_the_snapshot() {
+        let now = Instant::now();
+        let source = GiveawaySource::EpicGamesStore;
+        let settings = AppSettings {
+            epic_games_store_enabled: true,
+            epic_games_country: Some("US".into()),
+            ..settings()
+        };
+        for after_finish in [false, true] {
+            let mut c = Coordinator::new(&settings, vec![], true, now);
+            c.start(false, now);
+            let first = c.active_preferred_checks()[0].unwrap().token;
+            assert!(c.finish(first, None, 0, 0, now));
+            c.request_retry_confirmation(source, now);
+            let current = c.start(false, now).1[0].token;
+            assert!(first.batch < current.batch);
+            c.epic_products_collected(current);
+            if after_finish {
+                assert!(c.finish(current, None, 0, 0, now));
+            }
+            // A slower feed from the original batch found a different URL.
+            c.request_confirmation(source, first.batch, now);
+            c.request_confirmation(source, first.batch, now);
+            if !after_finish {
+                assert!(c.next_deadline().is_none());
+                assert!(c.start(false, now).1.is_empty());
+                assert!(c.finish(current, None, 0, 0, now));
+            }
+            assert_eq!(c.next_deadline(), Some(now));
+            let (started, follow_up) = c.start(false, now);
+            assert_eq!(started.started_sources, [source]);
+            let token = follow_up[0].token;
+            // Before the new snapshot all requests are already covered.
+            c.epic_products_collected(current);
+            c.request_retry_confirmation(source, now);
+            c.epic_products_collected(token);
+            c.request_confirmation(source, token.batch, now);
+            assert!(c.finish(token, None, 0, 0, now));
+            assert_eq!(c.next_deadline(), Some(now + Duration::from_secs(3600)));
+        }
+    }
+
+    #[test]
+    fn changing_epic_country_discards_the_queued_product_check() {
+        let now = Instant::now();
+        let source = GiveawaySource::EpicGamesStore;
+        let mut settings = AppSettings {
+            epic_games_store_enabled: true,
+            epic_games_country: Some("US".into()),
+            ..settings()
+        };
+        let mut c = Coordinator::new(&settings, vec![], true, now);
+        c.start(false, now);
+        let old = c.active_preferred_checks()[0].unwrap().token;
+        c.epic_products_collected(old);
+        c.request_retry_confirmation(source, now);
+        settings.epic_games_country = Some("RU".into());
+        assert!(c.reconfigure(&settings, true, now));
+        assert!(!c.finish(old, None, 0, 0, now));
+        let current = c.start(false, now).1[0].token;
+        assert_eq!(current.source, source);
+        c.epic_products_collected(current);
+        assert!(c.finish(current, None, 0, 0, now));
+        assert_eq!(c.next_deadline(), Some(now + Duration::from_secs(3600)));
+    }
+
+    #[test]
     fn confirmations_cannot_start_disabled_or_unconfigured_sources() {
         let now = Instant::now();
         let mut coordinator = Coordinator::new(&settings(), vec![], false, now);
@@ -584,7 +731,13 @@ mod tests {
                     reason: reason.clone(),
                     message: "temporary catalogue failure".into(),
                 });
-                assert!(coordinator.finish(launch.token, failure, 0, 0, now));
+                assert!(coordinator.finish(
+                    launch.token,
+                    failure.map(CheckIssue::Error),
+                    0,
+                    0,
+                    now
+                ));
             }
             settings.source_check_intervals.fanatical = 30;
             coordinator.reconfigure(&settings, true, now);
@@ -607,6 +760,109 @@ mod tests {
     }
 
     #[test]
+    fn restoring_epic_drops_legacy_link_warning_and_keeps_the_configured_interval() {
+        let now = Instant::now();
+        let source = GiveawaySource::EpicGamesStore;
+        let mut settings = AppSettings {
+            epic_games_store_enabled: true,
+            epic_games_country: Some("RU".into()),
+            ..settings()
+        };
+        settings.source_check_intervals.epic_games_store = 17;
+        let warning = SourceFailure {
+            source,
+            reason: SourceFailureReason::EpicCatalogUnavailable,
+            message: "incomplete catalogue".into(),
+        };
+        let status = |c: &Coordinator| c.states().into_iter().find(|s| s.source == source).unwrap();
+        let mut c = Coordinator::new(&settings, vec![], true, now);
+        let token = c
+            .start(false, now)
+            .1
+            .into_iter()
+            .find(|l| l.token.source == source)
+            .unwrap()
+            .token;
+        c.epic_products_collected(token);
+        let finished = now + Duration::from_secs(8);
+        assert!(c.finish(token, None, 0, 0, finished));
+        let due = finished + Duration::from_secs(17 * 60);
+        assert_eq!(c.next_deadline(), Some(due));
+        assert_eq!(c.start(false, due).0.started_sources, [source]);
+        let mut checking = status(&c);
+        assert_eq!(checking.phase, SourcePhase::Checking);
+        checking.last_warning = Some(warning);
+        let json = serde_json::to_value(&checking).unwrap();
+        assert!(json.get("lastWarning").is_some());
+        let saved = serde_json::from_value(json).unwrap();
+        c.stop();
+        assert_eq!(status(&c).phase, SourcePhase::Ok);
+        assert!(status(&c).last_warning.is_none());
+
+        let mut restored = Coordinator::new(&settings, vec![saved], true, due);
+        let previous = status(&restored);
+        assert_eq!(previous.phase, SourcePhase::Ok);
+        assert!(previous.last_warning.is_none());
+        assert_eq!(
+            previous.last_successful_check_utc,
+            checking.last_successful_check_utc
+        );
+        assert_eq!(restored.next_deadline(), Some(due));
+        settings.epic_games_country = Some("RO".into());
+        restored.reconfigure(&settings, true, due);
+        assert_eq!(status(&restored).phase, SourcePhase::Waiting);
+        assert!(status(&restored).last_warning.is_none());
+        settings.epic_games_store_enabled = false;
+        c.reconfigure(&settings, true, due);
+        assert_eq!(status(&c).phase, SourcePhase::Disabled);
+        assert!(status(&c).last_warning.is_none());
+    }
+
+    #[test]
+    fn restoring_status_preserves_epic_feed_errors_and_other_source_warnings() {
+        let settings = AppSettings {
+            epic_games_store_enabled: true,
+            epic_games_country: Some("RU".into()),
+            steam_country: Some("RU".into()),
+            steam_news_enabled: true,
+            ..settings()
+        };
+        let mut epic = SourceStatus::new(GiveawaySource::EpicGamesStore);
+        epic.last_error = Some(SourceFailure {
+            source: epic.source,
+            reason: SourceFailureReason::Http { status: 503 },
+            message: "feed unavailable".into(),
+        });
+        let mut news = SourceStatus::new(GiveawaySource::SteamNews);
+        news.last_successful_check_utc = Some("2026-12-29T12:00:00Z".into());
+        news.last_warning = Some(SourceFailure {
+            source: news.source,
+            reason: SourceFailureReason::Timeout,
+            message: "announcement unavailable".into(),
+        });
+        let restored = Coordinator::new(&settings, vec![epic, news], true, Instant::now());
+        let statuses = restored.states();
+        let status = |source| statuses.iter().find(|s| s.source == source).unwrap();
+        let epic = status(GiveawaySource::EpicGamesStore);
+        assert_eq!(epic.phase, SourcePhase::Error);
+        assert!(epic.last_error.is_some());
+        let news = status(GiveawaySource::SteamNews);
+        assert_eq!(news.phase, SourcePhase::Ok);
+        assert!(news.last_warning.is_some());
+    }
+
+    #[test]
+    fn status_without_warning_uses_the_previous_json_format() {
+        let status = SourceStatus::new(GiveawaySource::EpicGamesStore);
+        let json = serde_json::to_value(&status).unwrap();
+        assert!(json.get("lastWarning").is_none());
+        assert_eq!(
+            serde_json::from_value::<SourceStatus>(json).unwrap(),
+            status
+        );
+    }
+
+    #[test]
     fn invalid_feeds_and_other_sources_do_not_use_the_fanatical_retry() {
         let now = Instant::now();
         let settings = AppSettings {
@@ -624,7 +880,7 @@ mod tests {
                 },
                 message: "fixture".into(),
             };
-            assert!(coordinator.finish(launch.token, Some(failure), 0, 0, now));
+            assert!(coordinator.finish(launch.token, Some(CheckIssue::Error(failure)), 0, 0, now));
         }
         assert_eq!(
             coordinator.next_deadline(),
@@ -981,11 +1237,11 @@ mod tests {
         let token = launches[0].token;
         coordinator.finish(
             token,
-            Some(SourceFailure {
+            Some(CheckIssue::Error(SourceFailure {
                 source: token.source,
                 message: "timeout".into(),
                 reason: giveaway_scout_core::SourceFailureReason::Timeout,
-            }),
+            })),
             0,
             0,
             now,

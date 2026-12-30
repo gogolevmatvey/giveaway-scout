@@ -13,6 +13,8 @@ use thiserror::Error;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::chromium_install_command;
 #[cfg(windows)]
 mod windows;
 
@@ -425,6 +427,7 @@ pub fn settings_with_value(
             gamer_power: interval,
             epic_games_store: interval,
             steam_db: interval,
+            steam_news: interval,
             fanatical: interval,
         };
     }

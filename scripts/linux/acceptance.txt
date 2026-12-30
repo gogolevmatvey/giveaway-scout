@@ -32,9 +32,16 @@ For cross-version testing, pass real previous binaries to the first command and
 choose their correct Debian version. A successful package downgrade alone cannot
 prove compatibility with an earlier database schema. Never use a real profile.
 
-The wizard offers the desktop and console. Pass --wpe with an independently
-built giveaway-scout-wpe DEB to include it in the APT snapshot. The wizard
-leaves the installed browser untouched.
+The wizard offers the desktop and console. Check that the installer leaves
+Chromium untouched, including when it is absent. In an isolated test profile
+without Chromium, check the regular Epic feed and decline the optional browser
+installation. Verify that cancellation leaves the browser absent. Then install
+Chromium Snap with explicit approval from Scout. On Server use
+giveaway-scout-cli browser install --confirm
+and check that the CLI works without a graphical session. Repeat with Chromium
+already installed. Verify both Fanatical sort orders, a product page and Epic
+links for the selected country. Confirm a blocked request preserves the regular
+Epic feed and reports a warning.
 
 To exercise the update banner in a disposable Ubuntu Desktop guest, add
 --apt-url http://127.0.0.1:18765/ --notes-en FILE --notes-ru FILE to the

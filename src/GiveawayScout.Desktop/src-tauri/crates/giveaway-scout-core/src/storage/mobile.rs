@@ -96,11 +96,15 @@ pub(super) fn resolve<'a>(
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
+        let mobile_platforms = match known {
+            Some(platform) => MobilePlatforms::from_storage_name(&platform),
+            None if super::cleanup::retired_mobile_only(tx, &mobile_key, &item.tracking_key())? => {
+                MobilePlatforms::Mobile
+            }
+            None => MobilePlatforms::None,
+        };
         return Ok(Cow::Owned(GiveawayItem {
-            mobile_platforms: known
-                .as_deref()
-                .map(MobilePlatforms::from_storage_name)
-                .unwrap_or_default(),
+            mobile_platforms,
             ..item.clone()
         }));
     }

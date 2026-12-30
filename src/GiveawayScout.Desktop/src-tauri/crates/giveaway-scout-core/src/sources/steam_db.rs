@@ -6,7 +6,7 @@ use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     GameStore, GiveawayItem, GiveawayKind, GiveawaySource,
-    steam_offers::{catalog_url, single_app},
+    steam_offers::{StoreItem, catalog_url, single_app},
     steam_store_app_id,
 };
 
@@ -167,16 +167,15 @@ pub fn parse_steam_db_store_page(
     page: &str,
     now: OffsetDateTime,
 ) -> Result<Option<GiveawayItem>, SourceParseError> {
-    parse_steam_db_offer(candidate, page, now, false)
+    parse_steam_db_offer(candidate, &single_app(page)?, now, false)
 }
 
 pub(crate) fn parse_steam_db_offer(
     candidate: &SteamDbCandidate,
-    page: &str,
+    app: &StoreItem,
     now: OffsetDateTime,
     include_dlc: bool,
 ) -> Result<Option<GiveawayItem>, SourceParseError> {
-    let app = single_app(page)?;
     let is_dlc = match app.available_type(candidate.app_id)? {
         Some(0) => false,
         Some(4) if include_dlc => true,

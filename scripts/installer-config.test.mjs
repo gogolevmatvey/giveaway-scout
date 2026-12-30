@@ -19,6 +19,13 @@ test('one NSIS setup uses Windows language, RU/EN and English fallback without c
   assert.equal(nsis.template,undefined,'Experimental targets retain the upstream NSIS workflow');
 });
 
+test('the finish page keeps the NSIS English text and uses Russian guillemets',()=>{
+  const hooks=fs.readFileSync(path.join(tauri,nsis.installerHooks),'utf8');
+  assert.ok(hooks.includes('!define MUI_FINISHPAGE_TEXT "$(ScoutFinishText)"'));
+  assert.ok(hooks.includes('LangString ScoutFinishText 1033 "$(MUI_TEXT_FINISH_INFO_TEXT)"'));
+  assert.match(hooks,/^LangString ScoutFinishText 1049 "[^"\r\n]*Нажмите кнопку «Готово» для выхода из программы установки\."\r?$/m);
+});
+
 test('the uninstall confirmation preserves English and uses Russian guillemets',()=>{
   const source=fs.readFileSync(path.join(tauri,'installer/components.nsi'),'utf8');
   const hooks=fs.readFileSync(path.join(tauri,'installer/hooks.nsh'),'utf8');

@@ -3,8 +3,12 @@ Giveaway Scout for Ubuntu 26.04 LTS
 To run the installer in a terminal, open the extracted directory and run
 python3 install.py --terminal
 For the graphical checklist, run python3 install.py on the desktop.
-Install giveaway-scout-wpe to check Fanatical and the extended Epic catalogue.
-Chromium is an optional fallback for unsupported pages.
+Scout uses Chromium Snap in headless mode for Fanatical and for checking
+individual Epic Games Store links from other sources. The regular Epic feed
+works without a browser. The wizard leaves Chromium untouched. Scout uses
+an existing installation. To install it separately, run
+giveaway-scout-cli browser install --confirm
+or use sudo snap install chromium. A desktop session is optional.
 
 The console package includes a systemd user unit. It starts disabled.
 The desktop app and CLI share one profile. Stop the running monitor before
@@ -26,8 +30,12 @@ all user services for that account. The installer does not change it.
 Giveaway Scout для Ubuntu 26.04 LTS
 
 Распакуйте архив и выполните python3 install.py. На сервере можно запустить
-python3 install.py --terminal. Для Fanatical и расширенного каталога Epic
-нужен giveaway-scout-wpe. Chromium используется для несовместимых страниц.
+python3 install.py --terminal. Для Fanatical и проверки ссылок на Epic Games
+Store из других источников Scout использует Chromium из Snap без открытия
+окна. Обычная лента Epic работает без браузера. Мастер установки оставляет
+уже установленный Chromium без изменений. Если браузера нет, установите его
+отдельно командой giveaway-scout-cli browser install --confirm или
+sudo snap install chromium. Графический сеанс для этого не требуется.
 
 Служба systemd устанавливается вместе с консолью и изначально выключена.
 Перед запуском проверьте настройки стран Steam и Epic командой

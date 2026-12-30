@@ -78,13 +78,20 @@ test('CI builds GPUI for NSIS and Ubuntu DEBs, with no packaging on ARM64',()=>{
     }
   }
 });
-test('optional Ubuntu WPE build checks the packaged engine and Chrome before collecting artifacts',()=>{
+test('Ubuntu x64 tests Fanatical with Chromium Snap and Chrome before packaging',()=>{
   const workflow=fs.readFileSync(new URL('../.github/workflows/desktop-candidate.yml',import.meta.url),'utf8');
   const step=workflow.split(/^      - /m).find(text=>text.includes('pnpm test:fanatical'));
-  assert.match(step,/if: inputs\.build_packages && runner\.os == 'Linux' && matrix\.machine == 'x86_64' && inputs\.build_wpe/);
-  assert.match(step,/apt-get install .*giveaway-scout-wpe_\*_amd64\.deb/);
-  assert.match(step,/SCOUT_WPE_WEBDRIVER_DIR="\$RUNNER_TEMP\/scout-wpe\/webdriver"/);
-  assert.ok(workflow.indexOf(step)<workflow.indexOf('ci-artifacts.mjs collect'));
+  assert.match(step,/if: runner\.os == 'Linux' && matrix\.machine == 'x86_64'/);
+  assert.match(step,/snap install chromium --channel=latest\/stable/);
+  assert.doesNotMatch(step,/dbus-run-session/);
+  assert.match(step,/pnpm test:fanatical\s*$/);
+  assert.ok(workflow.indexOf(step)<workflow.indexOf('scripts/linux/build.py'));
+  assert.doesNotMatch(workflow,/build_wpe|SCOUT_INCLUDE_WPE|linux-wpe|--wpe/);
+  for (const script of ['test-readers.py', 'epic-reader.test.mjs']) {
+    const relative='scripts/linux-chromium/'+script;
+    assert.ok(workflow.includes(relative));
+    assert.ok(fs.existsSync(new URL('../'+relative,import.meta.url)));
+  }
 });
 test('app/tool versions must be pinned and consistent',()=>{
   const pkg={version:'0.1.0',packageManager:'pnpm@12.31.0'};
@@ -111,7 +118,7 @@ test('Ubuntu CI package versions distinguish new runs and retries',()=>{
   assert.equal(result.status,0,result.stderr);
   assert.equal(result.stdout.trim(),app.version+'~test.42.2');
 });
-test('Ubuntu candidates require matching DEBs and archive, with an independent WPE version',()=>{
+test('Ubuntu candidates allow only the matching app DEBs and wizard archive',()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'giveaway-scout-debs-'));
   try {
     const version='1.5.0~test.42.2';
@@ -128,10 +135,8 @@ test('Ubuntu candidates require matching DEBs and archive, with an independent W
     assert.throws(()=>ubuntuPackages(root,version,{wizard:true}));
     fs.writeFileSync(wizard,'fixture');
     assert.deepEqual(ubuntuPackages(root,version,{wizard:true}),[gui,cli,wizard]);
-    assert.throws(()=>ubuntuPackages(root,version,{wizard:true,wpe:true}));
     fs.writeFileSync(wpe,'fixture');
     assert.throws(()=>ubuntuPackages(root,version,{wizard:true}));
-    assert.deepEqual(ubuntuPackages(root,version,{wizard:true,wpe:true}),[gui,cli,wpe,wizard]);
     fs.unlinkSync(wpe);
     fs.unlinkSync(wizard);
     fs.writeFileSync(path.join(root,`giveaway-scout_${version}_arm64.deb`),'fixture');

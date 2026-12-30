@@ -730,6 +730,20 @@ fn ambiguous_titles_and_a_repeat_of_the_same_product_in_another_period_stay_sepa
 }
 
 #[test]
+fn pending_epic_delivery_waits_for_confirmation_in_the_new_country() {
+    let mut database = Database::open_in_memory().unwrap();
+    configure(&database, "US");
+    let origin = active_offer("offer", "strange-antiquities", TITLE);
+    assert_eq!(discover(&mut database, &origin).len(), 1);
+    let original = database.pending_notifications().unwrap().pop().unwrap();
+    configure(&database, "RU");
+    assert!(database.pending_notifications().unwrap().is_empty());
+    assert_eq!(database.notifications().unwrap().len(), 1);
+    assert!(discover(&mut database, &origin).is_empty());
+    assert_eq!(database.pending_notifications().unwrap()[0].id, original.id);
+}
+
+#[test]
 fn current_region_must_confirm_the_offer_before_forcing_an_official_link() {
     let mut database = Database::open_in_memory().unwrap();
     configure(&database, "US");

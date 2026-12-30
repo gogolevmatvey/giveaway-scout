@@ -31,6 +31,18 @@ fn document(output: &Output) -> Value {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn chromium_install_without_confirmation_does_not_open_a_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("not-created");
+    let result = cli(&profile, &["browser", "install"]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("browser install --confirm"));
+    assert!(result.stdout.is_empty());
+    assert!(!profile.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn ubuntu_updates_are_managed_by_apt_without_opening_a_profile() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path().join("not-created");
@@ -236,6 +248,7 @@ fn settings_round_trip_utf8_nested_intervals_and_validation() {
         "gamerPower",
         "epicGamesStore",
         "steamDb",
+        "steamNews",
         "fanatical",
     ] {
         assert_eq!(all["sourceCheckIntervals"][source], 30);
@@ -263,6 +276,27 @@ fn settings_round_trip_utf8_nested_intervals_and_validation() {
             .code(),
         Some(2)
     );
+}
+
+#[test]
+fn steam_news_is_opt_in_and_has_an_independent_interval() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let initial = document(&cli(profile, &["config", "show"]));
+    assert_eq!(initial["steamNewsEnabled"], false);
+    assert_eq!(initial["sourceCheckIntervals"]["steamNews"], 60);
+    for (name, value) in [
+        ("steamCountry", "RU"),
+        ("steamNewsEnabled", "true"),
+        ("sourceCheckIntervals.steamNews", "75"),
+    ] {
+        document(&cli(profile, &["config", "set", name, value]));
+    }
+    let saved = document(&cli(profile, &["config", "show"]));
+    assert_eq!(saved["steamNewsEnabled"], true);
+    assert_eq!(saved["sourceCheckIntervals"]["steamNews"], 75);
+    assert_eq!(saved["sourceCheckIntervals"]["steamDb"], 60);
+    document(&cli(profile, &["history", "--source", "steamNews"]));
 }
 
 #[test]
@@ -420,7 +454,7 @@ fn check_refuses_when_only_store_blocked_sources_are_selected() {
         "steamCountry",
         "epicGamesCountry",
         "WebView2",
-        "giveaway-scout-wpe",
+        "Chromium Snap",
     ] {
         assert!(!errors.contains(hint), "{errors}");
     }

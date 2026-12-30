@@ -21,6 +21,7 @@ REPO = GUI + "-repository"
 NAMES = (GUI, CLI, REPO)
 CHANNEL_FILES = ("/etc/apt/sources.list.d/giveaway-scout.sources",
                  "/usr/share/keyrings/giveaway-scout-archive-keyring.gpg")
+PUBLIC_APT_URL = "https://gogolevmatvey.github.io/giveaway-scout/apt/"
 TITLE = "Giveaway Scout"
 APT = "/usr/bin/apt-get"
 RU = False
@@ -84,12 +85,15 @@ def installed_versions():
     return versions
 
 
-def selection(checked, graphical, available=NAMES):
+def selection(checked, graphical, available=NAMES, *, public=False):
     names = labels()
     options = [name for name in NAMES if name in available]
     prompt = tr("Select components. Unchecking an installed component removes it.",
                 "Выберите компоненты. Снимите отметку с установленного компонента для его удаления.")
-    if REPO in options:
+    if REPO in options and public:
+        prompt += tr("\nAPT will check for signed updates. The wizard does not enable automatic installation.",
+                     "\nAPT будет проверять подписанные обновления. Мастер не включает автоматическую установку.")
+    elif REPO in options:
         prompt += tr("\nThis test repository expires in three days. Automatic installation stays off.",
                      "\nТестовый репозиторий действует три дня. Автоматическая установка не включается.")
     if graphical:
@@ -173,29 +177,56 @@ def confirm(summary, graphical):
     return input(summary + tr(" [y/N] ", " [д/Н] ")).strip().casefold() in {"y", "yes", "д", "да"}
 
 
-def same_channel(package):
-    """Compare only data files. Do not extract an archive into the user's filesystem."""
-    data = subprocess.check_output(["/usr/bin/dpkg-deb", "--fsys-tarfile", str(package)])
+def channel_files(package):
+    """Read the two configuration files without extracting them onto the user's system."""
+    invalid = tr("Invalid repository package.", "Недопустимый пакет репозитория.")
+    if package.stat().st_size > 256 * 1024:
+        raise ValueError(invalid)
+    with subprocess.Popen(["/usr/bin/dpkg-deb", "--fsys-tarfile", str(package)],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        data = proc.stdout.read(512 * 1024 + 1)
+        proc.stdout.close()
+        if proc.wait(timeout=10) or len(data) > 512 * 1024:
+            raise ValueError(invalid)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
-        for path in CHANNEL_FILES:
-            local = Path(path)
-            member = archive.getmember("." + path)
-            if (not member.isfile() or not local.is_file() or local.is_symlink()
-                    or archive.extractfile(member).read() != local.read_bytes()):
-                return False
+        files = {}
+        for member in archive:
+            if member.isdir():
+                continue
+            name = member.name.removeprefix(".")
+            if (not member.isfile() or member.name != "." + name or name not in CHANNEL_FILES
+                    or name in files or not 0 < member.size <= 128 * 1024):
+                raise ValueError(invalid)
+            files[name] = archive.extractfile(member).read()
+    if set(files) != set(CHANNEL_FILES):
+        raise ValueError(tr("Incomplete repository package.", "Неполный пакет репозитория."))
+    return files
+
+
+def same_channel(package):
+    for path, data in channel_files(package).items():
+        local = Path(path)
+        if not local.is_file() or local.is_symlink() or data != local.read_bytes():
+            return False
     return True
+
+
+def public_channel(package):
+    source = channel_files(package)[CHANNEL_FILES[0]]
+    return f"URIs: {PUBLIC_APT_URL}".encode("ascii") in source.splitlines()
 
 
 def install(graphical, desktop):
     packages = inspect(HERE)
     previous = installed_versions()
-    selected = selection(defaults(previous, desktop, packages), graphical, packages)
+    public = REPO in packages and public_channel(packages[REPO][1])
+    selected = selection(defaults(previous, desktop, packages), graphical, packages, public=public)
     if selected is None:
         return
     if REPO in selected and REPO in previous and not same_channel(packages[REPO][1]):
         raise ValueError(tr(
-            "The repository address or signing key differs. To switch test channels, uncheck the existing repository first and then run the wizard again.",
-            "Адрес репозитория или ключ подписи отличается. Чтобы сменить тестовый канал, сначала снимите галочку репозитория и завершите установку. Затем запустите мастер ещё раз."))
+            "The repository address or signing key differs. Update the installed repository package via APT before retrying. To switch channels, remove the old one first.",
+            "Адрес репозитория или ключ подписи отличается. Обновите установленный пакет репозитория через APT и повторите попытку. Для смены канала сначала удалите прежний."))
     command, summary = transaction(selected, packages, previous)
     if not command:
         message(tr("No changes.", "Изменений нет."), graphical)
@@ -205,8 +236,12 @@ def install(graphical, desktop):
     if preview.returncode:
         raise ValueError(preview.stderr.strip() or preview.stdout.strip())
     for line in preview.stdout.splitlines():
-        if line.startswith("Inst ") and line.split()[1].partition(":")[0] == "giveaway-scout-wpe":
-            raise ValueError(tr("WPE must be installed separately.", "WPE устанавливается отдельно."))
+        if line.startswith("Inst "):
+            name = line.split()[1].partition(":")[0]
+            if name in ("chromium", "chromium-browser") or (
+                    (name == GUI or name.startswith(GUI + "-")) and name not in selected):
+                raise ValueError(tr("APT would install an unselected component.",
+                                    "APT хочет установить невыбранный компонент."))
         if line.startswith("Remv ") and line.split()[1] not in (previous.keys() & packages.keys() & set(NAMES)) - selected:
             raise ValueError(tr("APT would remove another package.", "APT хочет удалить другой пакет."))
     if not confirm(summary, graphical):
@@ -238,7 +273,7 @@ def main():
                           "Запустите python3 install.py --terminal в терминале или установите Zenity и pkexec.\n"))
     try:
         install(graphical, desktop)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
         message(str(error), graphical, error=True)
         return 1
     except (KeyboardInterrupt, EOFError):

@@ -46,6 +46,7 @@ fn defaults_and_older_settings_payloads_use_one_hour_per_source() {
     assert_eq!(partial.gamer_power, 60);
     assert_eq!(partial.epic_games_store, 60);
     assert_eq!(partial.steam_db, 60);
+    assert_eq!(partial.steam_news, 60);
     assert_eq!(partial.fanatical, 60);
 }
 
@@ -95,6 +96,7 @@ fn independent_intervals_survive_restart_with_disabled_sources() {
         gamer_power: 45,
         epic_games_store: 75,
         steam_db: 90,
+        steam_news: 28,
         fanatical: 35,
     };
     settings.givee_club_enabled = false;
@@ -118,6 +120,7 @@ fn independent_intervals_survive_restart_with_disabled_sources() {
             "gamerPower": 45,
             "epicGamesStore": 75,
             "steamDb": 90,
+            "steamNews": 28,
             "fanatical": 35
         })
     );
@@ -145,6 +148,7 @@ fn rejects_each_invalid_interval_without_saving_other_changes() {
                     &mut settings.source_check_intervals.epic_games_store
                 }
                 GiveawaySource::SteamDb => &mut settings.source_check_intervals.steam_db,
+                GiveawaySource::SteamNews => &mut settings.source_check_intervals.steam_news,
                 GiveawaySource::Fanatical => &mut settings.source_check_intervals.fanatical,
             };
             *interval = invalid;
@@ -526,7 +530,7 @@ fn published_v110_schema9_migrates_intervals_without_losing_or_repeating_history
                         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                     )
                     .unwrap(),
-                (32, 33)
+                (34, 35)
             );
         }
     }

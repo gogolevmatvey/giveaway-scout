@@ -121,6 +121,11 @@ impl Shell {
         self.0.hide(window)
     }
 
+    #[cfg(windows)]
+    pub fn clear_attention(&self) {
+        self.0.clear_attention();
+    }
+
     pub fn poll(&mut self, window: &mut Window, backend: &mut Backend) -> bool {
         let show = Self::activate_pending(backend);
         self.0.poll(window, backend, show)

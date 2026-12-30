@@ -6,6 +6,9 @@ LangString ScoutWelcomeText 1049 "Эта программа установит $
 LangString ScoutDirectoryText 1033 "Setup will install $(^NameDA) in the following folder. To install in a different folder, click Browse and select another folder. Click Next to continue."
 LangString ScoutDirectoryText 1049 "Программа установит $(^NameDA) в указанную папку. Чтобы установить приложение в другую папку, нажмите кнопку «Обзор» и укажите её. Нажмите кнопку «Далее» для продолжения."
 !define MUI_DIRECTORYPAGE_TEXT_TOP "$(ScoutDirectoryText)"
+LangString ScoutFinishText 1033 "$(MUI_TEXT_FINISH_INFO_TEXT)"
+LangString ScoutFinishText 1049 "Установка $(^NameDA) выполнена.$\r$\n$\r$\nНажмите кнопку «Готово» для выхода из программы установки."
+!define MUI_FINISHPAGE_TEXT "$(ScoutFinishText)"
 
 LangString ScoutUninstallConfirmText 1033 "$(^NameDA) will be uninstalled from the following folder. Click Uninstall to start the uninstallation."
 LangString ScoutUninstallConfirmText 1049 "Программа $(^NameDA) будет удалена из вашего ПК. Нажмите кнопку «Удалить», чтобы удалить программу."

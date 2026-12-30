@@ -55,7 +55,7 @@ it.each([
 });
 
 it.each([
-  ["epicGamesStore", "epicCatalogUnavailable", "каталоге Epic Games Store", "Epic Games Store catalog"],
+  ["epicGamesStore", "epicCatalogUnavailable", "ссылки на Epic Games Store", "Epic Games Store links"],
   ["epicGamesStore", "epicCatalogRegionUnverified", "выбранной стране", "selected country"],
   ["gamerPower", "dlcFeedUnavailable", "раздачи дополнений", "DLC giveaways"],
   ["freeSteamKeys", "dlcFeedUnavailable", "раздачи дополнений", "DLC giveaways"],

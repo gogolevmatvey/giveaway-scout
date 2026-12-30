@@ -1,8 +1,9 @@
-use rusqlite::Transaction;
+use rusqlite::{Transaction, params};
 use uuid::Uuid;
 
 use crate::models::{
-    GAMES_FOR_FARM_GIVEAWAYS_URL, GameStore, GiveawayItem, HIDDEN_GAMES_FOR_FARM_ID_PREFIX,
+    GAMES_FOR_FARM_GIVEAWAYS_URL, GameStore, GiveawayItem, GiveawayKind, GiveawaySource,
+    HIDDEN_GAMES_FOR_FARM_ID_PREFIX,
 };
 
 use super::{StorageError, metadata_value, set_metadata};
@@ -73,6 +74,34 @@ pub(super) fn observe(
         is_dlc: false,
         details: None,
     }))
+}
+
+/// Anonymous history IDs deliberately have no link to Steam app IDs. While
+/// any hidden card of a kind is present, we cannot prove which ones vanished.
+/// A confirmed absence ends that group, so later appearances start afresh.
+pub(super) fn refresh_presence(
+    transaction: &Transaction<'_>,
+    items: &[GiveawayItem],
+    observed_at: i64,
+) -> Result<(), StorageError> {
+    for kind in [GiveawayKind::Giveaway, GiveawayKind::Raffle] {
+        if items
+            .iter()
+            .any(|item| item.kind == kind && item.is_hidden_games_for_farm_adult())
+        {
+            transaction.execute(
+                "UPDATE campaign_members SET last_seen=?1,missing_since=NULL
+                 WHERE source=?2 AND kind=?3 AND source_id GLOB ?4 AND absent_at IS NULL",
+                params![
+                    observed_at,
+                    GiveawaySource::GamesForFarm.storage_name(),
+                    kind.storage_name(),
+                    format!("{HIDDEN_GAMES_FOR_FARM_ID_PREFIX}*"),
+                ],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn finish_check(transaction: &Transaction<'_>) -> Result<(), StorageError> {

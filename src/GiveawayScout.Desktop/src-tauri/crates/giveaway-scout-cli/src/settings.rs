@@ -15,6 +15,22 @@ mod tests {
     use giveaway_scout_runtime::source_enabled;
 
     #[test]
+    fn automatic_cleanup_accepts_only_booleans_and_preserves_other_settings() {
+        let current = AppSettings {
+            automatic_update_checks: false,
+            ..AppSettings::default()
+        };
+        assert!(current.auto_cleanup_enabled);
+        let key = "autoCleanupEnabled";
+        let disabled = changed(&current, key, "false").unwrap();
+        assert!(!disabled.auto_cleanup_enabled);
+        assert_eq!(changed(&disabled, key, "true").unwrap(), current);
+        for value in ["null", "0", "never"] {
+            assert!(changed(&current, key, value).is_err());
+        }
+    }
+
+    #[test]
     fn source_preference_can_be_set_before_or_after_its_store() {
         let current = AppSettings {
             steam_country: Some("RU".into()),
@@ -85,6 +101,7 @@ mod tests {
         assert_eq!(next.source_check_intervals.games_for_farm, 45);
         assert_eq!(next.source_check_intervals.zeros, 45);
         assert_eq!(next.source_check_intervals.fanatical, 45);
+        assert_eq!(next.source_check_intervals.steam_news, 45);
         assert!(changed(&next, "missing", "true").is_err());
         assert!(changed(&next, "startAtLogin", "sometimes").is_err());
         assert_eq!(

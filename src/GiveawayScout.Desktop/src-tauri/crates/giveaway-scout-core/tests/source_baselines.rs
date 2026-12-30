@@ -4,6 +4,14 @@ use giveaway_scout_core::{
 };
 use rusqlite::Connection;
 
+// Steam News uses a time boundary and an atomic cursor instead of a snapshot.
+// Its first check, pause/resume and cleanup are covered in steam_news_storage.
+fn snapshot_sources() -> impl Iterator<Item = GiveawaySource> {
+    GiveawaySource::ALL
+        .into_iter()
+        .filter(|s| *s != GiveawaySource::SteamNews)
+}
+
 fn item(source: GiveawaySource, id: u32) -> GiveawayItem {
     let (source_id, url) = match source {
         GiveawaySource::GiveeClub => (
@@ -34,6 +42,7 @@ fn item(source: GiveawaySource, id: u32) -> GiveawayItem {
             format!("{id}:{id}"),
             format!("https://store.steampowered.com/app/{id}/"),
         ),
+        GiveawaySource::SteamNews => unreachable!("Steam News requires a verified announcement"),
         GiveawaySource::Fanatical => {
             return giveaway_scout_core::sources::fanatical_giveaway(
                 &format!("fixture-{id}"),
@@ -77,14 +86,11 @@ fn downgrade_to_global_only_v4(path: &std::path::Path) {
 #[test]
 fn first_check_of_each_source_is_independent_and_later_new_games_notify_once() {
     for mode in [InitialSyncMode::Silent, InitialSyncMode::NotifyCurrent] {
-        for first in GiveawaySource::ALL {
+        for first in snapshot_sources() {
             if first == GiveawaySource::Fanatical && !cfg!(any(windows, target_os = "linux")) {
                 continue;
             }
-            let second = GiveawaySource::ALL
-                .into_iter()
-                .find(|s| *s != first)
-                .unwrap();
+            let second = snapshot_sources().find(|s| *s != first).unwrap();
             let mut database = Database::open_in_memory().unwrap();
             let mut settings = database.settings().unwrap();
             settings.zeros_enabled = true;
@@ -228,10 +234,7 @@ fn source_baselines_survive_reopening_and_cleanup_resets_all_sources_silently() 
     let mut settings = database.settings().unwrap();
     settings.initial_sync_mode = Some(InitialSyncMode::NotifyCurrent);
     database.update_settings(&settings).unwrap();
-    let items: Vec<_> = GiveawaySource::ALL
-        .into_iter()
-        .map(|s| item(s, 1))
-        .collect();
+    let items: Vec<_> = snapshot_sources().map(|s| item(s, 1)).collect();
     database
         .process_discovered_items(&items, &GiveawaySource::ALL)
         .unwrap();
@@ -250,6 +253,9 @@ fn source_baselines_survive_reopening_and_cleanup_resets_all_sources_silently() 
     assert!(!database.tracking_initialized().unwrap());
     for source in GiveawaySource::ALL {
         assert!(!database.source_tracking_initialized(source).unwrap());
+        if source == GiveawaySource::SteamNews {
+            continue;
+        }
         assert!(
             database
                 .process_discovered_items(&[item(source, 1)], &[source])
@@ -359,10 +365,7 @@ fn v4_global_flag_without_source_evidence_causes_one_conservative_silent_baselin
     for source in GiveawaySource::ALL {
         assert!(!database.source_tracking_initialized(source).unwrap());
     }
-    let items: Vec<_> = GiveawaySource::ALL
-        .into_iter()
-        .map(|s| item(s, 1))
-        .collect();
+    let items: Vec<_> = snapshot_sources().map(|s| item(s, 1)).collect();
     assert!(
         database
             .process_discovered_items(&items, &GiveawaySource::ALL)
@@ -400,10 +403,7 @@ fn metadata_write_failure_rolls_back_items_notifications_and_all_baseline_flags(
          BEGIN SELECT RAISE(ABORT, 'fixture baseline write failure'); END;",
         )
         .unwrap();
-    let items: Vec<_> = GiveawaySource::ALL
-        .into_iter()
-        .map(|s| item(s, 1))
-        .collect();
+    let items: Vec<_> = snapshot_sources().map(|s| item(s, 1)).collect();
     assert!(
         database
             .process_discovered_items(&items, &GiveawaySource::ALL)
@@ -434,14 +434,11 @@ fn metadata_write_failure_rolls_back_items_notifications_and_all_baseline_flags(
 
 #[test]
 fn failed_new_source_does_not_gain_a_baseline_or_block_new_items_from_a_known_source() {
-    for known in GiveawaySource::ALL {
+    for known in snapshot_sources() {
         if known == GiveawaySource::Fanatical && !cfg!(any(windows, target_os = "linux")) {
             continue;
         }
-        let added = GiveawaySource::ALL
-            .into_iter()
-            .find(|s| *s != known)
-            .unwrap();
+        let added = snapshot_sources().find(|s| *s != known).unwrap();
         let mut database = Database::open_in_memory().unwrap();
         let mut settings = database.settings().unwrap();
         settings.zeros_enabled = true;

@@ -1,0 +1,127 @@
+name: Publish signed Ubuntu APT indexes
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 2'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: giveaway-scout-pages
+  cancel-in-progress: false
+
+jobs:
+  # Adding the reviewed pins is a separate release decision. Never promote
+  # artifacts of the internal candidate build, a floating tag or "latest".
+  channel:
+    if: github.repository == 'gogolevmatvey/giveaway-scout' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    outputs:
+      enabled: ${{ steps.pins.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: pins
+        run: |
+          if test -f scripts/linux/apt-channel.json; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "No accepted Ubuntu release has been selected." >> "$GITHUB_STEP_SUMMARY"
+            test "$GITHUB_EVENT_NAME" = schedule
+          fi
+
+  snapshot:
+    needs: channel
+    if: needs.channel.outputs.enabled == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    environment: apt-signing
+    outputs:
+      inrelease: ${{ steps.verified.outputs.inrelease }}
+    env:
+      PINS: scripts/linux/apt-channel.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch packages pinned by the approved release
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils binutils gnupg gpgv
+          python3 -B scripts/linux/apt_pages.py --channel "$PINS" --packages "$RUNNER_TEMP/debs" fetch
+      - name: Reject stale runs before accessing the signing key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+      - name: Sign the index with the archive signing subkey
+        env:
+          APT_SIGNING_SUBKEY: ${{ secrets.APT_SIGNING_SUBKEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          test -n "$APT_SIGNING_SUBKEY"
+          GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/apt-gpg.XXXXXXXX")"
+          export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent || true; rm -rf -- "$GNUPGHOME"' EXIT
+          printf '%s' "$APT_SIGNING_SUBKEY" | gpg --no-options --batch --quiet --import
+          unset APT_SIGNING_SUBKEY
+          python3 -B scripts/linux/apt_pages.py --channel "$PINS" --packages "$RUNNER_TEMP/debs" \
+            sign --gpg-home "$GNUPGHOME" --output "$RUNNER_TEMP/site"
+      - name: Check the signed snapshot with an isolated APT client
+        id: verified
+        run: |
+          python3 -B scripts/linux/verify_apt_channel.py --channel "$PINS" \
+            --keyring "$RUNNER_TEMP/site/apt/giveaway-scout-archive-keyring.gpg" \
+            --local-repository "$RUNNER_TEMP/site/apt"
+          digest=$(sha256sum "$RUNNER_TEMP/site/apt/dists/resolute/InRelease")
+          echo "inrelease=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    needs: snapshot
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}apt/
+    steps:
+      - name: Reject stale runs before replacing the published repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  check-delivery:
+    needs: [snapshot, deploy]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the public key and all pinned DEBs through the published URL
+        env:
+          EXPECTED_INDEX: ${{ needs.snapshot.outputs.inrelease }}
+        run: |
+          for delay in 0 30 90 180 360; do
+            sleep "$delay"
+            if curl -fsS --proto '=https' --max-time 30 --max-filesize 1048576 \
+              https://gogolevmatvey.github.io/giveaway-scout/apt/giveaway-scout-archive-keyring.gpg \
+              -o "$RUNNER_TEMP/keyring.gpg" && \
+              python3 -B scripts/linux/verify_apt_channel.py --channel scripts/linux/apt-channel.json \
+                --keyring "$RUNNER_TEMP/keyring.gpg" --inrelease-sha256 "$EXPECTED_INDEX"; then
+              exit 0
+            fi
+          done
+          exit 1

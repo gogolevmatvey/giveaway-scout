@@ -94,6 +94,56 @@ mod tests {
     }
 
     #[test]
+    fn steam_news_has_two_links_a_calendar_date_and_machine_readable_status() {
+        use giveaway_scout_core::{DateFormat, SteamNewsDetails, SteamNewsStatus};
+        let (database, mut row) = seed("https://store.steampowered.com/app/3751810/");
+        let link = "https://steamcommunity.com/ogg/3751810/announcements/detail/759583093144160201";
+        row.kind = GiveawayKind::GoingPaid.storage_name().into();
+        row.source = GiveawaySource::SteamNews.storage_name().into();
+        row.steam_news = Some(SteamNewsDetails {
+            date: "2026-12-29".into(),
+            at_utc: None,
+            tentative: true,
+            status: SteamNewsStatus::Planned,
+            announcement_url: link.into(),
+        });
+        for (language, date, label) in [
+            (
+                "en",
+                DateFormat::Mdy,
+                "Expected to become a paid game on 12/29/2026",
+            ),
+            (
+                "ru",
+                DateFormat::Dmy,
+                "Предварительная дата перехода на платную модель — 29.12.2026",
+            ),
+        ] {
+            let mut settings = database.settings().unwrap();
+            settings.language_code = Some(language.into());
+            settings.date_format = date;
+            let format = crate::output::DisplayFormat::new(&settings);
+            let mut output = Vec::new();
+            crate::output::history_record(&mut output, &row, format).unwrap();
+            let result = String::from_utf8(output).unwrap();
+            assert!(result.lines().any(|line| line == label));
+            assert!(
+                result.contains("Steam News") && result.contains(link) && result.contains(&row.url)
+            );
+            let mut json = Vec::new();
+            crate::output::notification(&mut json, &row, format, true).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            let record = &value["record"];
+            assert_eq!(record["kind"], "goingPaid");
+            assert_eq!(record["steamNews"]["date"], "2026-12-29");
+            assert_eq!(record["steamNews"]["tentative"], true);
+            assert_eq!(record["steamNews"]["announcementUrl"], link);
+            assert_eq!(record["steamNews"]["status"], "planned");
+            assert!(record.get("expiresAtUtc").is_none());
+        }
+    }
+
+    #[test]
     fn claim_page_is_localized_and_in_json() {
         let (database, mut record) = seed("https://store.steampowered.com/app/123/");
         record.claim_page_title = Some("Winter ride".into());
@@ -114,6 +164,30 @@ mod tests {
             let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
             assert_eq!(value["record"]["claimPageTitle"], "Winter ride");
         }
+    }
+
+    #[test]
+    fn epic_fallback_uses_the_store_in_text_and_keeps_discovery_metadata_in_json() {
+        let (database, mut record) = seed("https://example.invalid/game");
+        record.source = GiveawaySource::GamerPower.storage_name().into();
+        record.origin_source = Some(GiveawaySource::EpicGamesStore);
+        record.origin_name = None;
+        record.store = GameStore::EpicGames;
+        record.detected_sources = vec![GiveawaySource::GamerPower, GiveawaySource::GiveeClub];
+        let format = crate::output::DisplayFormat::new(&database.settings().unwrap());
+        let mut output = Vec::new();
+        crate::output::history_record(&mut output, &record, format).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("Epic Games Store"));
+        assert!(!text.contains(&record.source));
+        let mut json = Vec::new();
+        crate::output::notification(&mut json, &record, format, true).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["record"]["source"], record.source);
+        assert_eq!(
+            value["record"]["detectedSources"].as_array().unwrap().len(),
+            2
+        );
     }
 
     #[test]

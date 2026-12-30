@@ -294,6 +294,9 @@ impl Database {
             {
                 return Err(StorageError::InvalidDiscoveryBatch);
             }
+            if crate::storage::cleanup::skip_package(&tx, candidate, now.unix_timestamp())? {
+                continue;
+            }
             if candidate.game.is_none() && (candidate.offer.is_none() || offer.is_some()) {
                 let deadline = offer.map_or(until, |o| o.deadline);
                 tx.execute(
@@ -331,6 +334,9 @@ impl Database {
                 )?
             {
                 published.push(notification);
+            }
+            if complete {
+                crate::storage::cleanup::observe(&tx, [key.as_str()], now.unix_timestamp())?;
             }
         }
         if complete {

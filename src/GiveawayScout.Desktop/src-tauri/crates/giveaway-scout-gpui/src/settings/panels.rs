@@ -110,6 +110,7 @@ impl Scout {
             return card.opacity(0.65).into_any_element();
         }
         card.id(key)
+            .debug_selector(move || key.into())
             .keyboard()
             .cursor_pointer()
             .hover(|e| e.border_color(rgb(0x46547e)))
@@ -641,7 +642,17 @@ impl Scout {
         if self.prefs.cleared {
             summary = summary.child(caption(self.t("clearDataSuccess"), 12., 0x7fd6ac, false));
         }
-        col(16.).child(updates).child(summary)
+        col(16.)
+            .child(updates)
+            .child(self.check_card(
+                "autoCleanupEnabled",
+                "autoCleanupDescription",
+                self.draft.auto_cleanup_enabled,
+                true,
+                |s| s.auto_cleanup_enabled ^= true,
+                cx,
+            ))
+            .child(summary)
     }
     pub(super) fn clear_prompt(&self, cx: &mut Context<Self>) -> Div {
         let Some([cancel, delete]) = &self.prefs.clear_buttons else {

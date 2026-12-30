@@ -1,7 +1,7 @@
 //! Notification body and callback delivery. A toast can request Show or an
 //! existing database record by UUID. The URL itself never crosses the IPC boundary.
 use super::Event;
-use giveaway_scout_core::NotificationRecord;
+use giveaway_scout_core::{GiveawaySource, NotificationRecord};
 use giveaway_scout_notifications::activation::Activation;
 use std::{path::Path, sync::mpsc};
 
@@ -286,9 +286,28 @@ fn configure_platform(notification: &mut Notification, play_sound: bool) -> Resu
 
 pub(super) fn request(
     notification: &NotificationRecord,
-    language: &str,
-    play_sound: bool,
+    settings: &giveaway_scout_core::AppSettings,
 ) -> NotificationRequest {
+    let language = super::language(settings);
+    let play_sound = settings.notification_sound_enabled;
+    if let Some(news) = &notification.steam_news {
+        let ru = language == "ru";
+        return NotificationRequest {
+            title: notification.title.clone(),
+            body: format!(
+                "{}\n{}",
+                crate::format::describe(notification, ru),
+                crate::format::news_status(news, settings, ru)
+            ),
+            action_label: if ru {
+                "Открыть в Steam"
+            } else {
+                "Open in Steam"
+            }
+            .into(),
+            play_sound,
+        };
+    }
     let discovered_source = match notification.source.as_str() {
         "giveeClub" | "GiveeClub" => "Givee Club",
         "gamesForFarm" | "GamesForFarm" => "Games for Farm",
@@ -300,10 +319,14 @@ pub(super) fn request(
         "fanatical" | "Fanatical" => "Fanatical",
         value => value,
     };
-    let source = notification
-        .origin_name
-        .as_deref()
-        .unwrap_or(discovered_source);
+    let source = if notification.origin_source == Some(GiveawaySource::EpicGamesStore) {
+        crate::format::name(GiveawaySource::EpicGamesStore)
+    } else {
+        notification
+            .origin_name
+            .as_deref()
+            .unwrap_or(discovered_source)
+    };
     let is_raffle = notification.kind.eq_ignore_ascii_case("raffle");
     let (prefix, source_label, link_label, action_label) = if language == "ru" {
         (

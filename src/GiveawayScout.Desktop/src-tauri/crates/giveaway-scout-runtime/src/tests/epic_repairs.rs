@@ -224,8 +224,7 @@ async fn live_demonic_mahjong_epic_history() {
     let lookup = crate::epic_regions::production_epic_region_lookup();
     let fetcher = Arc::new(PageFetcherAdapter {
         pages: HttpPageFetcher::with_policy(8, 0).unwrap(),
-        steam_pages: None,
-        live_catalog: false,
+        http: None,
     });
     let rt = isolated_runtime(db.clone(), fetcher.clone(), lookup);
     let settings = db.lock().unwrap().settings().unwrap();

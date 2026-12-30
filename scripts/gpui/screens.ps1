@@ -25,7 +25,7 @@ function Save-Scene([string]$key) {
     $file="$lang-$dimName-$key.png"
     $path="$reports\$file"
     if(Test-Path -LiteralPath $path){throw "Duplicate $file"}
-    if($mode -eq 'gog'){
+    if($mode -in 'gog','epic-warning','epic-mixed','epic-component','steam-news','steam-news-settings'){
         $method=[ScoutCapture]::SaveOwnedClient($app,$window,$width,$height,$path)
     }else{
         [ScoutCapture]::Check($window,$width,$height)
@@ -36,7 +36,86 @@ function Save-Scene([string]$key) {
 function Save-Sizes([string]$key) {
     foreach($dim in $stage.sizes){Select-Dim $dim;Save-Scene $key}
 }
+function Test-Thumb([string]$before,[string]$after,[int]$x,[int]$endY) {
+    $prefix="$reports\$lang-$dimName"
+    $start=[ScoutCapture]::ThumbY("$prefix-$before.png",$x)
+    [ScoutCapture]::DragThumb($window,$x,$start,$endY)
+    Save-Scene $after
+    $finish=[ScoutCapture]::ThumbY("$prefix-$after.png",$x)
+    if(($finish-$start)*[Math]::Sign($endY-$start) -lt 12){
+        throw "Scrollbar did not follow the drag in $lang-$dimName-$after ($start to $finish)"
+    }
+    if($after -eq 'history-end'){
+        # A virtual list can move but still stop short while measuring new rows.
+        $nearBottom=if($width -eq 1100){$height-60}else{$height-40}
+        $image=[Drawing.Bitmap]::new("$prefix-$after.png")
+        try {
+            if(($image.GetPixel($x,$nearBottom).ToArgb() -band 0xffffff) -ne 0x59667e){
+                throw "History thumb stopped before the end in $lang-$dimName"
+            }
+        } finally { $image.Dispose() }
+    }
+}
+function Test-Scrollbars {
+    if($mode -eq 'onboarding-recovery'){
+        # A recovery notice makes the setup page overflow at minimum size.
+        Select-Dim '760x600'
+        Save-Scene 'setup'
+        Test-Thumb 'setup' 'setup-end' ($center+254) ($height-30)
+        return
+    }
+    foreach($dim in $stage.sizes){
+        Select-Dim $dim
+        $wide=$width -eq 1100
+        if($mode -eq 'onboarding'){
+            Send-Point ($center+115) ([int]($height/2)+10)
+            Save-Scene 'first-steam'
+            Test-Thumb 'first-steam' 'first-steam-top' ($center+224) 60
+            Send-Esc
+            continue
+        }
+        $sourceX,$historyX=if($wide){316,1044}else{268,724}
+        Save-Scene 'home'
+        Test-Thumb 'home' 'sources-end' $sourceX ($height-30)
+        [ScoutCapture]::Wheel($window,106,267,16)
+        Test-Thumb 'home' 'history-end' $historyX ($height-30)
+        [ScoutCapture]::Wheel($window,($width-150),295,18)
+    }
+    if($mode -eq 'onboarding'){return}
+    Select-Dim '1100x740'
+    Send-Point 1006 60
+    foreach($dim in $stage.sizes){
+        Select-Dim $dim
+        $steamX,$epicX,$settingsX=if($width -eq 1100){612,896,944}else{432,692,736}
+        Save-Scene 'settings'
+        Send-Point $left 172
+        Save-Scene 'steam'
+        Test-Thumb 'steam' 'steam-top' $steamX 60
+        Send-Esc
+        Send-Point $right 172
+        Save-Scene 'epic'
+        Test-Thumb 'epic' 'epic-top' $epicX 60
+        Send-Esc
+        Test-Thumb 'settings' 'settings-end' $settingsX ($height-30)
+        [ScoutCapture]::Wheel($window,($center+60),275,18)
+    }
+}
 function Invoke-Scenes {
+    if($scrollbarsOnly){Test-Scrollbars;return}
+    if($mode -eq 'cleanup'){
+        Save-Sizes 'home'
+        Select-Dim '1100x740'
+        Send-Point 1006 60
+        Send-Point $side 320
+        Save-Sizes 'cleanup-on'
+        Select-Dim '1100x740'
+        Send-Point ($center+60) 265
+        Save-Sizes 'cleanup-off'
+        Select-Dim '1100x740'
+        Send-Point 875 688
+        Start-Sleep -Milliseconds 900
+        return
+    }
     if($mode -eq 'stores'){
         Save-Sizes 'onboarding'
         foreach($dim in $stage.sizes){
@@ -247,8 +326,15 @@ function Invoke-Scenes {
         }
         Select-Dim '1100x740'
         Send-Point $side 320
-        $y=350
-        Send-Point ($center+70) $y
+        # The cleanup explanation moves the manual clear button by a different
+        # number of lines per language. Find its fill in this run's Updates view.
+        $panel=[Drawing.Bitmap]::new("$reports\$lang-1100x740-updates.png")
+        try {
+            $y=300
+            while($y -lt 620 -and ($panel.GetPixel(405,$y).ToArgb() -band 0xffffff) -ne 0x35242b){$y++}
+            if($y -ge 620){throw "Clear button missing in $lang"}
+        } finally { $panel.Dispose() }
+        Send-Point ($center+70) ($y+16)
         Start-Sleep -Milliseconds 700
         Save-Sizes 'clear'
         Select-Dim '1100x740'

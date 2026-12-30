@@ -6,11 +6,11 @@ use giveaway_scout_core::{
     storage::{GogOffer, GogRetry, is_gog_listing},
 };
 use std::{
-    sync::Arc,
+    sync::{Arc, atomic::AtomicUsize},
     time::{Duration, Instant},
 };
 
-use crate::{Runtime, RuntimeEvent, gog_fetch::GogLookup};
+use crate::{Runtime, RuntimeEvent, gog_fetch::GogLookup, url_batch::UrlBatch};
 
 #[derive(Default)]
 pub(super) struct Evidence {
@@ -32,13 +32,19 @@ impl Evidence {
     }
 }
 
-async fn check(lookup: &Arc<dyn GogLookup>, urls: Vec<String>, banner: bool) -> Evidence {
+async fn check(
+    lookup: &Arc<dyn GogLookup>,
+    urls: Vec<String>,
+    banner: bool,
+    batch: &UrlBatch,
+    shared: &AtomicUsize,
+) -> Evidence {
     let mut links = Vec::new();
     let mut active = None;
     let lookup_links = async {
         let requests = stream::iter(urls.clone())
             .map(|url: String| async move {
-                let slug = lookup.resolve(&url).await;
+                let slug = batch.gog_link(&url, shared, || lookup.resolve(&url)).await;
                 (url, slug)
             })
             .buffer_unordered(3);
@@ -74,6 +80,8 @@ impl Runtime {
         source: GiveawaySource,
         result: &SourceCheckResult,
         settings: &AppSettings,
+        batch: &UrlBatch,
+        shared: &AtomicUsize,
     ) -> Option<Evidence> {
         let lookup = self.dependencies.gog_lookup.as_ref()?;
         if !settings.gog_notifications_enabled
@@ -117,7 +125,7 @@ impl Runtime {
             return None;
         }
         let check_banner = banner || !urls.is_empty();
-        let mut evidence = check(lookup, urls, check_banner).await;
+        let mut evidence = check(lookup, urls, check_banner, batch, shared).await;
         evidence.repair = repair;
         Some(evidence)
     }
@@ -134,7 +142,14 @@ impl Runtime {
             .collect::<Vec<_>>();
         urls.sort();
         urls.dedup();
-        let evidence = check(lookup, urls, true).await;
+        let evidence = check(
+            lookup,
+            urls,
+            true,
+            &UrlBatch::default(),
+            &AtomicUsize::new(0),
+        )
+        .await;
         Some((jobs, evidence))
     }
 

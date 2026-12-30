@@ -116,6 +116,8 @@ fn settings_accept_all_existing_fields_and_reject_unknown_or_invalid_changes() {
         ("sourceCheckIntervals.giveeClub", "15"),
         ("sourceCheckIntervals.fanatical", "5"),
         ("sourceCheckIntervals.fanatical", "1440"),
+        ("sourceCheckIntervals.steamNews", "60"),
+        ("steamNewsEnabled", "true"),
         ("fanaticalEnabled", "true"),
         ("httpTimeoutSeconds", "45"),
     ] {
@@ -139,6 +141,9 @@ fn settings_accept_all_existing_fields_and_reject_unknown_or_invalid_changes() {
         ("sourceCheckIntervals.giveeClub.other", "15"),
         ("sourceCheckIntervals.fanatical", "4"),
         ("sourceCheckIntervals.fanatical", "1441"),
+        ("sourceCheckIntervals.steamNews", "4"),
+        ("sourceCheckIntervals.steamNews", "1441"),
+        ("steamNewsEnabled", "sometimes"),
         ("fanaticalEnabled", "sometimes"),
         ("autostartTarget", "other"),
         ("startAtLogin", "yes"),
@@ -311,4 +316,20 @@ fn installation_identity_requires_the_exact_existing_file() {
         &current,
         &installed.path().join("missing.exe")
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn chromium_install_only_requests_the_stable_snap() {
+    let gui = super::chromium_install_command(true);
+    let cli = super::chromium_install_command(false);
+    assert_eq!(gui.get_program(), "/usr/bin/pkexec");
+    assert_eq!(cli.get_program(), "/usr/bin/sudo");
+    assert!(gui.get_args().eq([
+        "--disable-internal-agent",
+        "/usr/bin/snap",
+        "install",
+        "chromium"
+    ]));
+    assert!(cli.get_args().eq(["/usr/bin/snap", "install", "chromium"]));
 }

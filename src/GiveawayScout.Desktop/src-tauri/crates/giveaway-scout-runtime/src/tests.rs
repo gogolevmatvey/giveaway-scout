@@ -6,9 +6,77 @@ use tokio::sync::Semaphore;
 use super::*;
 use crate::epic_regions::{EpicRegionLookup, Restrictions};
 
+mod cleanup;
+mod epic_products;
 mod epic_repairs;
 mod games_for_farm;
 mod gog;
+
+#[tokio::test]
+#[ignore = "Read the four public lists using the production transport and an in-memory profile"]
+async fn live_feed_revalidation_through_runtime() {
+    let db = database(Some(InitialSyncMode::Silent));
+    let mut settings = db.lock().unwrap().settings().unwrap();
+    settings.givee_club_enabled = false;
+    settings.free_steam_keys_enabled = true;
+    settings.gamer_power_enabled = true;
+    settings.dlc_notifications_enabled = true;
+    // Keep only the list downloads live, without any regional store or browser checks.
+    settings.steam_country = None;
+    db.lock().unwrap().update_settings(&settings).unwrap();
+    let mut deps = RuntimeDependencies::production(Arc::new(|_, _| Ok(())), Arc::new(|_| {}));
+    deps.disable_epic_region_lookup_for_fixtures();
+    deps.resolver = Arc::new(NoResolver);
+    deps.set_fanatical_lookup(|_| Box::pin(async { None }));
+    let runtime = Runtime::new(db, deps).unwrap();
+    let fetcher = runtime.fetcher.lock().unwrap().clone();
+    let mut waiting = DeliveryWait::new();
+    for (phase, manual) in [("first", false), ("scheduled", false), ("manual", true)] {
+        // Move only the scheduler past the next due time. Cache age is real.
+        let (_, launches) = runtime
+            .coordinator
+            .lock()
+            .unwrap()
+            .start(manual, Instant::now() + Duration::from_secs(3_601));
+        assert_eq!(launches.len(), 2);
+        let requests = RequestBatch {
+            manual,
+            ..Default::default()
+        };
+        for launch in launches {
+            let completed = runtime
+                .fetch_check(fetcher.as_ref(), launch.token, None, &settings, &requests)
+                .await;
+            let full = completed.feeds.iter().filter(|feed| feed.full()).count();
+            let reused = completed
+                .feeds
+                .iter()
+                .filter(|feed| !feed.full() && feed.not_modified == 1)
+                .count();
+            let bytes: usize = completed.feeds.iter().map(|feed| feed.bytes).sum();
+            let report = runtime
+                .apply_completed_check(completed, &mut waiting, [None; 2])
+                .unwrap()
+                .unwrap();
+            let outcome = report.outcome.unwrap();
+            println!(
+                "{phase} {:?}: full={full} reused={reused} bytes={bytes} new={} delivered={}",
+                report.source,
+                outcome.new_items.len(),
+                report.delivery.delivered
+            );
+            assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+            assert_eq!(full + reused, 2);
+            if phase != "scheduled" {
+                assert_eq!(full, 2);
+            }
+            if phase == "first" || reused == 2 {
+                assert!(outcome.new_items.is_empty());
+                assert_eq!(report.delivery.delivered, 0);
+            }
+        }
+    }
+}
 
 #[tokio::test]
 #[ignore = "Live Steam PICS and regional store check during the December 2026 promotions"]
@@ -292,16 +360,15 @@ async fn supplemental_feeds_follow_enabled_sources_region_and_dlc_switch() {
         })
     }
     impl SourceFetcher for Probe {
-        fn check(&self, source: GiveawaySource, _: Option<String>) -> SourceFuture<'_> {
+        fn check(&self, source: GiveawaySource, country: Option<String>) -> SourceFuture<'_> {
+            if source == GiveawaySource::EpicGamesStore {
+                self.regions.lock().unwrap().push(country.unwrap());
+            }
             empty(source)
         }
         fn dlc_feed(&self, source: GiveawaySource) -> Option<SourceFuture<'_>> {
             self.dlc.lock().unwrap().push(source);
             Some(empty(source))
-        }
-        fn epic_catalog(&self, country: String) -> Option<SourceFuture<'_>> {
-            self.regions.lock().unwrap().push(country);
-            Some(empty(GiveawaySource::EpicGamesStore))
         }
     }
     let db = database(Some(InitialSyncMode::Silent));
@@ -371,7 +438,13 @@ async fn stale_mixed_response_between_save_and_reconfigure_keeps_store_baseline(
         assert_eq!(launches.len(), 1);
         assert_eq!(launches[0].token.source, source);
         let old = runtime
-            .fetch_check(&StaticFetcher(vec![]), launches[0].token, None, &settings)
+            .fetch_check(
+                &StaticFetcher(vec![]),
+                launches[0].token,
+                None,
+                &settings,
+                &RequestBatch::default(),
+            )
             .await;
 
         settings.steam_notifications_enabled = true;
@@ -904,6 +977,8 @@ async fn fanatical_partial_check_keeps_verified_items_and_reports_the_error() {
     runtime
         .completions
         .send(CompletedCheck {
+            feeds: Default::default(),
+            epic_step: EpicStep::Single,
             token,
             steam: None,
             epic_history: None,
@@ -918,6 +993,7 @@ async fn fanatical_partial_check_keeps_verified_items_and_reports_the_error() {
             unresolved_links: 0,
             games_for_farm: None,
             ended_fanatical: vec![],
+            news: None,
         })
         .unwrap();
     let report = runtime.run(RunMode::Once).await.unwrap();

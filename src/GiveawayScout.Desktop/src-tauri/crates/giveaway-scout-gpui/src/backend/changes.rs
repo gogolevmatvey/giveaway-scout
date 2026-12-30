@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) enum Command {
     Read(Option<String>, usize),
-    Mark(String, bool),
+    Mark(String, HistoryAction),
     ReadAll,
     Clear,
     Save(Box<AppSettings>),
@@ -51,13 +51,17 @@ fn run(command: Command, monitor: &Arc<Runtime>, installed: bool) -> Result<Even
             db()?.mark_all_notifications_read().map_err(message)?;
             Ok(Event::History)
         }
-        Command::Mark(id, open) => {
-            if open {
+        Command::Mark(id, action) => {
+            if action != HistoryAction::MarkRead {
                 let row = db()?
                     .notification(&id)
                     .map_err(message)?
                     .ok_or("Notification no longer available")?;
-                let url = checked_url(&row.url)?;
+                let url = if action == HistoryAction::Announcement {
+                    checked_announcement(&row)?
+                } else {
+                    checked_url(&row.url)?
+                };
                 open::that(url.as_str()).map_err(message)?;
             }
             db()?.mark_notification_read(&id).map_err(message)?;
@@ -103,7 +107,10 @@ pub(super) fn start(
         .spawn(move || {
             let _entered = handle.enter();
             while let Ok(command) = rx.recv() {
-                let opening = matches!(command, Command::Mark(_, true));
+                let opening = matches!(
+                    command,
+                    Command::Mark(_, HistoryAction::Open | HistoryAction::Announcement)
+                );
                 let event = run(command, &monitor, installed).unwrap_or_else(Event::Error);
                 if opening && matches!(&event, Event::Error(_)) {
                     let _ = tx.send(Event::Show);

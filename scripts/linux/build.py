@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Build Ubuntu DEBs, an optional wizard and a signed test-only APT snapshot.
+"""Build Ubuntu DEBs and an optional component wizard.
 
 Run after a locked release build on Ubuntu 26.04, passing the two Linux executables.
 Example:
   python3 -B scripts/linux/build.py --gui /build/giveaway-scout \
-      --cli /build/giveaway-scout-cli --wpe /build/giveaway-scout-wpe.deb \
+      --cli /build/giveaway-scout-cli \
       --version 1.5.0-1 --output /build/scout-debs --wizard \
       --local-test-repo --apt-url http://127.0.0.1:18765/
 
-WPE is distributed separately. Only an explicit test URL enables the repository
-choice in the wizard. Serve the resulting apt-test folder at that URL inside
-the test VM. Only the public key is packaged. This script does not install
-software or modify APT configuration.
+Serve apt-test at the selected URL inside the test VM. For a stable amd64
+wizard, supply --public-keyring, --keyring-sha256, --primary-fingerprint and
+--signing-fingerprint instead of the test options. The repository DEB also
+goes next to the GUI and CLI DEBs for inclusion in the signed APT index.
+The optional Chromium Snap is managed outside APT. This script never installs or publishes files.
 """
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -25,6 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 
@@ -32,14 +35,16 @@ HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parents[1]
 RUST = PROJECT / "src/GiveawayScout.Desktop/src-tauri"
 APP_ID = "com.giveawayscout.desktop"
-GUI = "giveaway-scout"
-CLI = GUI + "-cli"
-WPE = GUI + "-wpe"
-REPO = GUI + "-repository"
-KEYRING = GUI + "-archive-keyring.gpg"
 spec = importlib.util.spec_from_file_location("repository", HERE.parent / "prepare-apt-repository.py")
 repository = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(repository)
+GUI = repository.PACKAGE
+CLI = GUI + "-cli"
+REPO = repository.REPOSITORY
+KEYRING = repository.KEYRING
+PUBLIC_APT_URL = repository.PUBLIC_APT_URL
+PUBLIC_APT_UID = "Giveaway Scout Archive Signing Key"
+STABLE_VERSION = re.compile(r"(?:(?:0|[1-9][0-9]*)\.){2}(?:0|[1-9][0-9]*)-[1-9][0-9]*")
 
 
 def copy(source, destination, mode=0o644):
@@ -73,9 +78,10 @@ def dependencies(executable, package, temporary, sysroot=None):
                    if line.startswith("shlibs:Depends=")), "")
     if not linked:
         raise ValueError(f"No native library dependencies found for {package}")
-    packages = [linked, "ca-certificates"]
+    # Both binaries run their embedded Chromium helper using /usr/bin/python3.
+    packages = [linked, "ca-certificates", "python3"]
     if package == GUI:
-        for extra in ("python3", "apt", "pkexec", "xdg-utils", "gnome-session-canberra", "libwayland-client0",
+        for extra in ("apt", "pkexec", "xdg-utils", "gnome-session-canberra", "libwayland-client0",
                       "libxkbcommon0", "libxkbcommon-x11-0", "libx11-6",
                       "libvulkan1 | libegl1", "fonts-dejavu-core"):
             if not any(value.split()[0] == extra for value in linked.split(",")):
@@ -131,7 +137,7 @@ def build_deb(source, package, version, arch, directory, sysroot=None):
             "Maintainer: Giveaway Scout <gogolevmatvey@users.noreply.github.com>\n"
             "Section: utils\nPriority: optional\n"
             "Homepage: https://github.com/gogolevmatvey/giveaway-scout\n"
-            f"Depends: {depends}\nSuggests: {WPE}\nDescription: {description}\n"
+            f"Depends: {depends}\nDescription: {description}\n"
         )
         output = directory / f"{package}_{version}_{arch}.deb"
         repository.run(["dpkg-deb", "--root-owner-group", "--threads-max=1", "--build", str(stage), str(output)])
@@ -144,6 +150,8 @@ def validate_test_url(url):
     if not re.fullmatch(r"[a-z]+://[A-Za-z0-9._~:/-]+", url):
         raise ValueError("Invalid APT URL")
     parsed = urlsplit(url)
+    if parsed.hostname and parsed.hostname.rstrip(".") == urlsplit(PUBLIC_APT_URL).hostname:
+        raise ValueError("The public APT host cannot be used with a local test key")
     if parsed.port == 0 or ".." in parsed.path.split("/"):
         raise ValueError("Invalid APT URL")
     if parsed.scheme == "https" and parsed.hostname:
@@ -155,25 +163,75 @@ def validate_test_url(url):
     raise ValueError("Use HTTPS, a loopback test server with an explicit port or a local file URL")
 
 
-def repository_deb(directory, url, key, version, arch):
+def validate_public_keyring(path, sha256, primary_fingerprint, signing_fingerprint):
+    """Return precisely the pinned public bytes. Never consult a personal GnuPG home."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 128 * 1024:
+        raise ValueError("Expected a small regular public keyring file")
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", sha256):
+        raise ValueError("Expected a complete keyring SHA256")
+    fingerprints = [primary_fingerprint.upper(), signing_fingerprint.upper()]
+    if (fingerprints[0] == fingerprints[1]
+            or not all(re.fullmatch(r"(?:[A-F0-9]{40}|[A-F0-9]{64})", f) for f in fingerprints)):
+        raise ValueError("Expected two distinct full key fingerprints")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != sha256.lower():
+        raise ValueError("Public keyring SHA256 mismatch")
+
+    with tempfile.TemporaryDirectory(prefix="scout-public-key-") as home:
+        def gpg(*options, contents=None):
+            # Do not log user IDs, packet contents or secret material on malformed input.
+            command = ["gpg", "--no-options", "--homedir", home, "--batch", "--no-autostart",
+                       "--no-auto-key-retrieve", *options]
+            result = subprocess.run(command, input=contents, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=30)
+            if result.returncode:
+                raise ValueError("GnuPG rejected the public keyring")
+            return result.stdout
+
+        listing = gpg("--with-colons", "--show-keys", contents=data)
+        records = [line.split(":") for line in listing.decode("utf-8", "replace").splitlines()]
+        keys = [entry for entry in records if entry[0] in ("pub", "sub", "sec", "ssb")]
+        if ([entry[0] for entry in keys] != ["pub", "sub"]
+                or [entry[9] for entry in records if entry[0] == "fpr"] != fingerprints):
+            raise ValueError("Expected exactly the pinned public primary key and signing subkey")
+        if [entry[9] for entry in records if entry[0] in ("uid", "uat")] != [PUBLIC_APT_UID]:
+            raise ValueError("Expected the dedicated Giveaway Scout archive identity")
+        now = int(time.time())
+        for key, capability in zip(keys, ("c", "s")):
+            if (key[1] in ("r", "e", "d", "i") or "D" in key[11]
+                    or set(key[11]).intersection("cesa") != {capability}
+                    or int(key[5]) > now or (key[6] and int(key[6]) <= now)):
+                raise ValueError("Expected an active certification key and a dedicated signing subkey")
+        # A parser may accept trailing packets or ignore extra data. Only the
+        # canonical minimal export of the validated public certificate is allowed.
+        gpg("--import-options", "import-minimal", "--import", contents=data)
+        if gpg("--export-options", "export-minimal", "--export", fingerprints[0]) != data:
+            raise ValueError("Expected an exact minimal binary public key export")
+    return data
+
+
+def repository_deb(directory, url, key, version, arch, *, output_dir=None):
     """Data-only package. APT installs/removes both files together on explicit selection."""
     stage = directory / REPO
-    key_path = "usr/share/keyrings/" + KEYRING
-    copy(key, stage / key_path)
+    key_path = stage / "usr/share/keyrings" / KEYRING
+    key_path.parent.mkdir(parents=True)
+    key_path.write_bytes(key)
+    key_path.chmod(0o644)
     source = stage / "etc/apt/sources.list.d/giveaway-scout.sources"
     source.parent.mkdir(parents=True)
-    source.write_text(f"Types: deb\nURIs: {url}\nSuites: resolute\nComponents: main\n"
-                      f"Architectures: {arch}\nSigned-By: /{key_path}\n")
+    source.write_bytes(repository.repository_source(url, arch))
     source.chmod(0o644)
     control = stage / "DEBIAN/control"
     control.parent.mkdir()
+    channel = "stable" if url == PUBLIC_APT_URL else "test"
     control.write_text(
         f"Package: {REPO}\nVersion: {version}\nArchitecture: {arch}\n"
         "Maintainer: Giveaway Scout <gogolevmatvey@users.noreply.github.com>\n"
         "Section: admin\nPriority: optional\nDepends: apt, ca-certificates\n"
-        "Description: Signed Giveaway Scout test repository for Ubuntu 26.04\n"
+        f"Description: Signed Giveaway Scout {channel} repository for Ubuntu 26.04\n"
     )
-    output = directory / f"{REPO}_{version}_{arch}.deb"
+    output = (output_dir or directory) / f"{REPO}_{version}_{arch}.deb"
     repository.run(["dpkg-deb", "--root-owner-group", "--build", str(stage), str(output)])
     return output
 
@@ -182,7 +240,8 @@ def archive(directory, debs, version, arch, apt_url=None):
     prefix = f"{GUI}_{version}_{arch}"
     with tempfile.TemporaryDirectory(prefix="scout-wizard-") as work:
         if apt_url:
-            debs = [*debs, repository_deb(Path(work), apt_url, directory / "apt-test" / KEYRING, version, arch)]
+            key = (directory / "apt-test" / KEYRING).read_bytes()
+            debs = [*debs, repository_deb(Path(work), apt_url, key, version, arch)]
         hashes = {path.name: repository.digest(path) for path in debs}
         manifest = Path(work) / "packages.json"
         manifest.write_text(json.dumps(hashes, indent=2, sort_keys=True) + "\n")
@@ -227,6 +286,16 @@ def make_test_repo(debs, destination, previous=None, notes_en=None, notes_ru=Non
 def build(args):
     apt_url = getattr(args, "apt_url", None)
     notes_en, notes_ru = getattr(args, "notes_en", None), getattr(args, "notes_ru", None)
+    pins = [getattr(args, name, None) for name in
+            ("public_keyring", "keyring_sha256", "primary_fingerprint", "signing_fingerprint")]
+    stable = any(value is not None for value in pins)
+    if stable:
+        if not all(pins):
+            raise ValueError("Provide the public keyring, SHA256 and both key fingerprints together")
+        if args.local_test_repo or apt_url is not None or args.previous or notes_en or notes_ru:
+            raise ValueError("Do not mix public packages and local APT test options")
+        if not STABLE_VERSION.fullmatch(args.version):
+            raise ValueError("Expected a stable version with a Debian revision, e.g. 1.6.0-1")
     if apt_url is not None:
         validate_test_url(apt_url)
     if (apt_url or notes_en or notes_ru) and not args.local_test_repo:
@@ -234,6 +303,9 @@ def build(args):
     arch = repository.run(["dpkg", "--print-architecture"]).decode().strip()
     if arch not in repository.MACHINES:
         raise ValueError("Build on amd64 or arm64 Ubuntu")
+    if stable and arch != "amd64":
+        raise ValueError("Public APT packages require Ubuntu amd64")
+    public_key = validate_public_keyring(*pins) if stable else None
     if not re.fullmatch(r"[0-9][0-9A-Za-z.+~\-]*", args.version):
         raise ValueError("Invalid package version")
     repository.run(["dpkg", "--validate-version", args.version])
@@ -256,18 +328,17 @@ def build(args):
         stage = Path(tmp)
         apps = [build_deb(path, name, args.version, arch, stage, args.sysroot)
                 for path, name in ((args.gui, GUI), (args.cli, CLI))]
-        debs = list(apps)
-        if args.wpe:
-            name, browser_version, architecture = repository.inspect_package(args.wpe.resolve(strict=True))
-            if name != WPE or architecture != arch:
-                raise ValueError(f"Expected {WPE} for {arch}")
-            package = stage / f"{WPE}_{browser_version}_{arch}.deb"
-            copy(args.wpe, package)
-            repository.inspect_abi(package, arch, repository.SUITES["resolute"], WPE)
-            debs.append(package)
         if args.local_test_repo:
-            make_test_repo(debs, stage / "apt-test", previous, notes_en, notes_ru)
-        if args.wpe or args.wizard or apt_url:
+            make_test_repo(apps, stage / "apt-test", previous, notes_en, notes_ru)
+        if public_key is not None:
+            # Include the exact same data-only DEB in the wizard and in the
+            # publication inputs. APT can then deliver a later keyring update.
+            with tempfile.TemporaryDirectory(prefix="scout-channel-") as work:
+                channel = repository_deb(Path(work), PUBLIC_APT_URL, public_key, args.version, arch,
+                                         output_dir=stage)
+                repository.check_repository_deb(channel, "resolute", arch, public_key)
+                apps.append(channel)
+        if args.wizard or apt_url or stable:
             archive(stage, apps, args.version, arch, apt_url)
         directory.mkdir()
         os.replace(stage, directory)
@@ -280,10 +351,13 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--gui", required=True, type=Path)
     parser.add_argument("--cli", required=True, type=Path)
-    parser.add_argument("--wpe", type=Path, help="Include a standalone WPE DEB alongside the app wizard")
     parser.add_argument("--wizard", action="store_true", help="Create a desktop and CLI installer archive")
     parser.add_argument("--local-test-repo", action="store_true", help="Create a short-lived local APT snapshot")
     parser.add_argument("--apt-url", help="Offer this test snapshot in the wizard using its generated public key")
+    parser.add_argument("--public-keyring", type=Path, help="Stable wizard: minimal binary public GnuPG export")
+    parser.add_argument("--keyring-sha256", help="Pinned SHA256 of the stable public keyring")
+    parser.add_argument("--primary-fingerprint", help="Full primary certification key fingerprint")
+    parser.add_argument("--signing-fingerprint", help="Full release signing subkey fingerprint")
     parser.add_argument("--notes-en", type=Path, help="English text for the current signed APT index")
     parser.add_argument("--notes-ru", type=Path, help="Russian text for the current signed APT index")
     parser.add_argument("--previous", type=Path, help="Sign an older pair of DEBs for the upgrade and rollback test")

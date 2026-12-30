@@ -1,8 +1,14 @@
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 
-use giveaway_scout_core::is_gamer_power_redirect;
 #[cfg(any(windows, target_os = "linux", test))]
 use giveaway_scout_core::models::valid_epic_games_country;
+use giveaway_scout_core::{GiveawayItem, SourceFailure, is_gamer_power_redirect};
 use reqwest::{
     Client, Response, StatusCode, Url,
     header::{HeaderMap, LOCATION},
@@ -18,6 +24,16 @@ const MAX_EVENT_BYTES: usize = 512 * 1024;
 const MAX_GIVEE_REDIRECTS: usize = 3;
 
 pub(crate) type RegionFuture<'a, T> = Pin<Box<dyn Future<Output = Option<T>> + Send + 'a>>;
+
+#[derive(Debug, Default)]
+pub(crate) struct ProductCheck {
+    pub restrictions: HashMap<String, Restrictions>,
+    pub items: Vec<GiveawayItem>,
+    /// Only canonical URLs with an explicit negative for the requested country.
+    pub rejected: HashSet<String>,
+    /// A failed batch or an unverified product does not erase its verified peers.
+    pub failure: Option<SourceFailure>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Restrictions {
@@ -48,6 +64,10 @@ impl Restrictions {
             .flatten()
             .chain(&denied)
             .all(|country| valid_epic_games_country(country))
+            || allowed
+                .iter()
+                .flatten()
+                .any(|country| denied.contains(country))
         {
             return None;
         }
@@ -64,6 +84,18 @@ impl Restrictions {
 }
 
 pub(crate) trait EpicRegionLookup: Send + Sync {
+    fn supports_products(&self) -> bool {
+        false
+    }
+
+    fn product_offers<'a>(
+        &'a self,
+        _products: &'a [String],
+        _country: &'a str,
+    ) -> RegionFuture<'a, Result<ProductCheck, SourceFailure>> {
+        Box::pin(async { None })
+    }
+
     /// Return the observed destination without following links off the source site.
     /// A failed or ambiguous lookup has no destination.
     fn resolve<'a>(&'a self, original: &'a str) -> RegionFuture<'a, String>;
@@ -111,6 +143,22 @@ pub(crate) fn production_epic_region_lookup() -> Arc<dyn EpicRegionLookup> {
 }
 
 impl EpicRegionLookup for EpicCatalogLookup {
+    #[cfg(any(windows, target_os = "linux"))]
+    fn supports_products(&self) -> bool {
+        // The platform supports this check even when its optional browser is
+        // missing. A nonempty lookup must then report an incomplete check.
+        true
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn product_offers<'a>(
+        &'a self,
+        products: &'a [String],
+        country: &'a str,
+    ) -> RegionFuture<'a, Result<ProductCheck, SourceFailure>> {
+        Box::pin(async move { Some(crate::epic_catalog::check(products, country).await) })
+    }
+
     fn resolve<'a>(&'a self, original: &'a str) -> RegionFuture<'a, String> {
         Box::pin(async move {
             if let Some(product) = canonical_epic_product_url(original) {
@@ -407,6 +455,12 @@ mod tests {
     const GAMER_POWER: &str = "https://www.gamerpower.com/open/demonic-mahjong-epic-games-giveaway";
     const GAMER_POWER_ARTICLE: &str =
         "https://www.gamerpower.com/demonic-mahjong-epic-games-giveaway";
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn product_support_does_not_require_an_installed_browser() {
+        assert!(EpicCatalogLookup { client: None }.supports_products());
+    }
 
     fn location(target: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();

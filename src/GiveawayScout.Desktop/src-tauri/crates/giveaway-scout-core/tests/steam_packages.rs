@@ -251,6 +251,34 @@ fn confirmed_dlc_requires_filter_and_unavailable_store_cancels_wait() {
 }
 
 #[test]
+fn retired_package_ignores_the_same_period_but_allows_a_new_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retired-package.db");
+    let mut db = Database::open(&path).unwrap();
+    configure(&db, false, InitialSyncMode::NotifyCurrent);
+    let mut offer = candidate(GP, Some(true));
+    assert_eq!(apply(&db, &offer).len(), 1);
+    let id = db.notifications().unwrap().remove(0).id;
+    db.record_notification_delivered(&id).unwrap();
+    db.mark_notification_read(&id).unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "UPDATE campaigns SET expires_at_utc=strftime('%Y-%m-%dT%H:%M:%SZ','now','-91 days');
+         UPDATE cleanup_schedule SET due_at=0;",
+        )
+        .unwrap();
+    assert_eq!(db.cleanup_due().unwrap().unwrap().campaigns, 1);
+    assert!(apply(&db, &offer).is_empty());
+    assert!(db.notifications().unwrap().is_empty());
+    offer.package.as_mut().unwrap().start += 600;
+    offer.start = Some(offer.package.as_ref().unwrap().start);
+    assert_eq!(apply(&db, &offer).len(), 1);
+    assert!(apply(&db, &offer).is_empty());
+    assert_eq!(db.notifications().unwrap().len(), 1);
+}
+
+#[test]
 fn extensions_keep_identity_and_a_new_period_can_use_the_same_post_and_package() {
     let db = Database::open_in_memory().unwrap();
     configure(&db, false, InitialSyncMode::NotifyCurrent);

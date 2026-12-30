@@ -1,5 +1,5 @@
 //! An eligible cross-source link is only a request to check its destination.
-//! It owns no history row until that source actually reports the same offer.
+//! Unavailable Epic product checks may also have a visible fallback card.
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::{Database, StorageError, campaigns};
@@ -98,6 +98,55 @@ pub(super) fn defer(
 }
 
 impl Database {
+    /// Products still awaiting confirmation from the selected Epic store.
+    /// A listing with no known expiry stays eligible until its wait is settled.
+    pub fn pending_epic_products(&self, country: &str) -> Result<Vec<String>, StorageError> {
+        let settings = self.settings()?;
+        if !settings.allows_source(GiveawaySource::EpicGamesStore)
+            || settings.epic_games_country.as_deref() != Some(country)
+        {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT w.target_key,COALESCE(r.resolved_url,m.url)
+             FROM origin_waits w JOIN campaign_members m USING(tracking_key)
+             JOIN tracked_giveaways t USING(tracking_key)
+             JOIN campaigns c ON c.id=m.campaign_id
+             LEFT JOIN epic_link_checks p USING(tracking_key)
+             LEFT JOIN redirect_cache r ON r.original_url=m.url
+             WHERE w.target_source='epicGamesStore' AND w.epic_country=?1 AND w.target_key<>''
+               AND ((m.source='giveeClub' AND ?2) OR (m.source='gamerPower' AND ?3))
+               AND m.store='epicGames' AND m.kind='giveaway' AND NOT m.is_dlc AND m.mobile_platforms='none'
+               AND (c.anchor_history_id IS NULL OR c.anchor_history_id=p.notification_id)
+               AND (c.epic_country IS NULL OR c.epic_country=?1)
+               AND c.origin_source IS NOT 'epicGamesStore'
+               AND (c.expires_at_utc IS NULL OR julianday(c.expires_at_utc)>julianday('now'))
+             ORDER BY p.tracking_key IS NULL, p.last_attempt, julianday(t.first_seen_utc) DESC, w.rowid DESC",
+        )?;
+        let mut rows = statement.query(params![
+            country,
+            settings.allows_source(GiveawaySource::GiveeClub),
+            settings.allows_source(GiveawaySource::GamerPower),
+        ])?;
+        let mut products = Vec::new();
+        while let Some(row) = rows.next()? {
+            let slug: String = row.get(0)?;
+            // A wrapper may now lead to a different game. Never use a stale
+            // target or let an unvalidated database value become an address.
+            if epic_store_product_slug(&row.get::<_, String>(1)?).as_ref() != Some(&slug) {
+                continue;
+            }
+            let url = format!("https://store.epicgames.com/p/{slug}");
+            if !products.contains(&url) {
+                products.push(url);
+                if products.len() == 64 {
+                    break;
+                }
+            }
+        }
+        Ok(products)
+    }
+
     /// Repeated feed polls must not keep pushing the first retry into the future.
     pub fn postpone_epic_link(&self, original: &str) -> Result<(), StorageError> {
         let now = OffsetDateTime::now_utc();
@@ -117,7 +166,9 @@ impl Database {
         Ok(self.connection.query_row(
             "SELECT MIN(unixepoch(r.retry_after_utc)) FROM origin_waits w
              JOIN campaign_members m USING(tracking_key) JOIN redirect_cache r ON r.original_url=m.url
-             WHERE w.target_source='epicGamesStore' AND w.target_key=''",
+             JOIN settings s ON s.id=1 AND s.epic_games_store_enabled AND s.epic_games_notifications_enabled
+             WHERE w.target_source='epicGamesStore' AND w.target_key='' AND w.epic_country=s.epic_games_country
+               AND ((m.source='giveeClub' AND s.givee_club_enabled) OR (m.source='gamerPower' AND s.gamer_power_enabled))",
             [], |row| row.get(0),
         )?)
     }
@@ -126,7 +177,9 @@ impl Database {
         let mut statement = self.connection.prepare(
             "SELECT DISTINCT m.url FROM origin_waits w JOIN campaign_members m USING(tracking_key)
              JOIN redirect_cache r ON r.original_url=m.url
-             WHERE w.target_source='epicGamesStore' AND w.target_key=''
+             JOIN settings s ON s.id=1 AND s.epic_games_store_enabled AND s.epic_games_notifications_enabled
+             WHERE w.target_source='epicGamesStore' AND w.target_key='' AND w.epic_country=s.epic_games_country
+               AND ((m.source='giveeClub' AND s.givee_club_enabled) OR (m.source='gamerPower' AND s.gamer_power_enabled))
                AND julianday(r.retry_after_utc)<=julianday('now')
              ORDER BY r.retry_after_utc LIMIT 16",
         )?;
@@ -241,7 +294,7 @@ impl Database {
     }
 
     /// Promote all waits for this address to one catalog request per product.
-    /// The caller still has to wait for the local store feed to confirm it.
+    /// Previously visible listings can now share one direct store link.
     pub fn resolve_epic_link(&self, original: &str, product: &str) -> Result<bool, StorageError> {
         let Some(slug) = epic_store_product_slug(product) else {
             return Ok(false);
@@ -252,11 +305,15 @@ impl Database {
             "SELECT EXISTS(SELECT 1 FROM origin_waits WHERE target_source='epicGamesStore' AND target_key=?1)",
             [&slug], |r|r.get(0),
         )?;
+        super::epic_fallback::separate_retargeted(&tx, original, &slug)?;
         let changed = tx.execute(
-            "UPDATE origin_waits SET target_key=?1 WHERE target_source='epicGamesStore' AND target_key=''
+            "UPDATE origin_waits SET target_key=?1 WHERE target_source='epicGamesStore' AND target_key<>?1
              AND tracking_key IN (SELECT tracking_key FROM campaign_members WHERE url=?2)",
             params![slug,original],
         )?;
+        if changed > 0 {
+            super::epic_fallback::resolved(&tx, &slug)?;
+        }
         tx.commit()?;
         Ok(changed > 0 && !requested)
     }
@@ -353,7 +410,10 @@ pub(super) fn expire(tx: &Transaction<'_>) -> Result<(), StorageError> {
         "DELETE FROM origin_waits WHERE tracking_key IN (
             SELECT w.tracking_key FROM origin_waits w JOIN campaign_members m USING(tracking_key)
             JOIN campaigns c ON c.id=m.campaign_id
-            WHERE c.anchor_history_id IS NOT NULL OR julianday(c.expires_at_utc)<=julianday('now')
+            LEFT JOIN epic_link_checks p USING(tracking_key)
+            WHERE (c.anchor_history_id IS NOT NULL AND
+                  (c.origin_source='epicGamesStore' OR p.notification_id IS NOT c.anchor_history_id))
+               OR julianday(c.expires_at_utc)<=julianday('now')
         )",
         [],
     )?;
@@ -372,8 +432,9 @@ pub(super) fn cancel_disabled(
     for source in GiveawaySource::ALL {
         if !settings.allows_source(source) {
             tx.execute(
-                "DELETE FROM origin_waits WHERE target_source=?1 OR tracking_key IN (
-                SELECT tracking_key FROM campaign_members WHERE source=?1)",
+                "DELETE FROM origin_waits WHERE (target_source=?1 OR tracking_key IN (
+                SELECT tracking_key FROM campaign_members WHERE source=?1)) AND tracking_key NOT IN
+                 (SELECT tracking_key FROM epic_link_checks WHERE notification_id IS NOT NULL)",
                 [source.storage_name()],
             )?;
         }
@@ -382,13 +443,30 @@ pub(super) fn cancel_disabled(
         if !settings.allows_store(store) {
             tx.execute(
                 "DELETE FROM origin_waits WHERE tracking_key IN (
-                SELECT tracking_key FROM campaign_members WHERE store=?1)",
+                SELECT tracking_key FROM campaign_members WHERE store=?1) AND tracking_key NOT IN
+                 (SELECT tracking_key FROM epic_link_checks WHERE notification_id IS NOT NULL)",
                 [store.storage_name()],
             )?;
         }
     }
+    if let Some(country) = &settings.epic_games_country {
+        // The user has already seen these cards. Verify them in the new
+        // country, but never let an in-flight reply for the old one decide.
+        tx.execute(
+            "UPDATE origin_waits SET epic_country=?1 WHERE target_source='epicGamesStore'
+             AND epic_country IS NOT ?1 AND tracking_key IN
+               (SELECT tracking_key FROM epic_link_checks WHERE notification_id IS NOT NULL)",
+            [country],
+        )?;
+        tx.execute(
+            "UPDATE campaigns SET epic_country=?1 WHERE anchor_history_id IN
+               (SELECT notification_id FROM epic_link_checks WHERE notification_id IS NOT NULL)",
+            [country],
+        )?;
+    }
     tx.execute(
-        "DELETE FROM origin_waits WHERE target_source='epicGamesStore' AND epic_country IS NOT ?1",
+        "DELETE FROM origin_waits WHERE target_source='epicGamesStore' AND epic_country IS NOT ?1
+           AND tracking_key NOT IN (SELECT tracking_key FROM epic_link_checks WHERE notification_id IS NOT NULL)",
         [&settings.epic_games_country],
     )?;
     Ok(())

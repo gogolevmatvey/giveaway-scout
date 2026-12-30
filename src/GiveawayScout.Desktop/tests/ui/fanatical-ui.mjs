@@ -6,7 +6,7 @@ const scripts = new URL('../../src-tauri/crates/giveaway-scout-runtime/src/fanat
 const catalogue = readFileSync(new URL('catalog.js', scripts), 'utf8');
 const offer = readFileSync(new URL('offer.js', scripts), 'utf8');
 
-// Exercise the actual WebView2 scripts with a browser's innerText, visibility
+// Exercise the shared store scripts with a browser's innerText, visibility
 // and URL resolution. The clock advances between polls without real sleeps.
 async function probe(browser, source, samples) {
   return browser.execute(`

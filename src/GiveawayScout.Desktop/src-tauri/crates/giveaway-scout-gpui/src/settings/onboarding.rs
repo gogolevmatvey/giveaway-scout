@@ -203,11 +203,11 @@ impl Scout {
                         cx.notify();
                         return;
                     }
-                    s.draft.initial_sync_mode = Some(mode);
-                    if !s.save_settings(cx) {
-                        s.draft.initial_sync_mode = None;
-                        cx.notify();
+                    #[cfg(target_os = "linux")]
+                    if s.offer_chromium(ChromiumAction::Setup(mode), cx) {
+                        return;
                     }
+                    s.complete_setup(mode, cx);
                 })),
             );
         }
@@ -238,6 +238,13 @@ impl Scout {
             body = body.child(caption(e.clone(), 12., ERROR, false));
         }
         body
+    }
+    pub(super) fn complete_setup(&mut self, mode: InitialSyncMode, cx: &mut Context<Self>) {
+        self.draft.initial_sync_mode = Some(mode);
+        if !self.save_settings(cx) {
+            self.draft.initial_sync_mode = None;
+            cx.notify();
+        }
     }
     pub(crate) fn onboarding_view(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let width = (f32::from(w.viewport_size().width) - 32.).min(520.);

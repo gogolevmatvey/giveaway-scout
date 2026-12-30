@@ -15,7 +15,6 @@ import time
 
 GUI = "giveaway-scout"
 CLI = GUI + "-cli"
-WPE = GUI + "-wpe"
 UNIT = GUI + ".service"
 CTL = ["systemctl", "--user"]
 
@@ -119,7 +118,7 @@ def preflight(component, upgrade_from, previous_version, previous_hash, current_
         require(binary_hash(Path("/usr/bin") / component) == previous_hash,
                 "The installed executable does not match the previous test build")
         require_stopped()
-    for name in (GUI, CLI, WPE):
+    for name in (GUI, CLI):
         if upgrade_from is None or name != component:
             require(not installed(name), f"Unexpected installed package {name}")
             require(not os.path.lexists("/usr/bin/" + name), "Unexpected existing executable")
@@ -130,13 +129,17 @@ def preflight(component, upgrade_from, previous_version, previous_hash, current_
 
 def apply(component, package, digest, *flags):
     version, deb = package
+    chromium = Path("/snap/bin/chromium")
+    had_chromium = chromium.exists()
     args = ["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=180", "--no-install-recommends", "--no-remove", "--assume-yes", *flags, "install", str(deb)]
     simulation = output(*args, "--simulate", env={**os.environ, "LC_ALL": "C"})
     for line in simulation.splitlines():
         require(not line.startswith(("Remv ", "Purg ")), "Unexpected package removal")
         if line.startswith("Inst "):
             name = line.split()[1].split(":")[0]
-            require(name == component or ("[" not in line.split("(", 1)[0] and not flags and name not in (GUI, CLI, WPE)),
+            require(name == component or (not flags and "[" not in line.split("(", 1)[0]
+                                          and name not in (GUI, "chromium", "chromium-browser")
+                                          and not name.startswith(GUI + "-")),
                     f"Unexpected dependency change: {line}")
     # Ubuntu resolves dependencies from its normal archives. Only the exact
     # local DEB verified by the private APT client is passed to the live system.
@@ -144,7 +147,7 @@ def apply(component, package, digest, *flags):
     subprocess.run(["sudo", "--", *args], check=True)
     require(installed(component) == version, f"Expected {component} {version}")
     require(binary_hash(Path("/usr/bin") / component) == digest, "Installed binary hash mismatch")
-    require(not installed(WPE), "The optional browser was implicitly installed")
+    require(chromium.exists() == had_chromium, "Installation changed the Chromium Snap")
     require(not installed(CLI if component == GUI else GUI), "The other app was implicitly installed")
     require("not found" not in output("ldd", f"/usr/bin/{component}"), "Missing runtime library")
     if component == GUI:

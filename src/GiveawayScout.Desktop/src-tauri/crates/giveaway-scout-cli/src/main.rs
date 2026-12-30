@@ -214,22 +214,28 @@ async fn monitor(
         let component = if cfg!(windows) {
             "WebView2"
         } else {
-            "giveaway-scout-wpe"
+            "Chromium Snap"
         };
         let feature = match (fanatical, epic) {
             (true, true) => output::text(
                 ru,
-                "Fanatical и расширенного поиска Epic",
-                "Fanatical and extended Epic search",
+                "Fanatical и проверки ссылок на Epic Games Store из других источников",
+                "Fanatical and checks of Epic Games Store links from other sources",
             ),
             (true, false) => "Fanatical",
-            _ => output::text(ru, "расширенного поиска Epic", "extended Epic search"),
+            _ => output::text(
+                ru,
+                "проверки ссылок на Epic Games Store из других источников",
+                "checks of Epic Games Store links from other sources",
+            ),
         };
         if ru {
             diagnostic!("Для {feature} установите {component}.");
         } else {
             diagnostic!("Install {component} for {feature}.");
         }
+        #[cfg(target_os = "linux")]
+        diagnostic!("giveaway-scout-cli browser install --confirm");
     }
     let output_failed = Arc::new(AtomicBool::new(false));
     let sink_failed = output_failed.clone();
@@ -257,6 +263,18 @@ async fn monitor(
                     observer_failed.store(true, Ordering::Release);
                 }
             } else {
+                if matches!(mode, RunMode::Once)
+                    && completed.steam_news_catch_up_pending == Some(true)
+                {
+                    diagnostic!(
+                        "{}",
+                        output::text(
+                            ru,
+                            "Steam News проверен частично. Прогресс сохранён. Для фоновой проверки остальных новостей запустите watch.",
+                            "Steam News has more posts to check. Progress saved. Run watch to catch up in the background."
+                        )
+                    );
+                }
                 match &completed.outcome {
                     Ok(outcome) => {
                         for failure in &outcome.failures {
@@ -461,6 +479,35 @@ async fn update(arguments: &Arguments, install: bool) -> Result<u8> {
     Ok(0)
 }
 
+#[cfg(target_os = "linux")]
+fn install_chromium(json_output: bool) -> Result<u8> {
+    let ready = giveaway_scout_runtime::browser_available();
+    if !ready {
+        if !std::path::Path::new("/usr/bin/snap").is_file() {
+            return Err(Failure::execution("Install snapd first, then retry."));
+        }
+        let status = giveaway_scout_platform::chromium_install_command(false)
+            .status()
+            .map_err(Failure::execution)?;
+        if !status.success() || !giveaway_scout_runtime::browser_available() {
+            return Err(Failure::execution(
+                "Could not install Chromium Snap. Check sudo access and snap list chromium.",
+            ));
+        }
+    }
+    if json_output {
+        let status = if ready {
+            "alreadyInstalled"
+        } else {
+            "installed"
+        };
+        output::json(&json!({"status":status,"snap":"chromium"})).map_err(Failure::execution)?;
+    } else {
+        print_line("Chromium Snap is installed.")?;
+    }
+    Ok(0)
+}
+
 async fn execute(arguments: Arguments) -> Result<u8> {
     match &arguments.command {
         Command::Help => {
@@ -495,6 +542,8 @@ async fn execute(arguments: Arguments) -> Result<u8> {
         }
         Command::UpdateCheck => return update(&arguments, false).await,
         Command::UpdateInstall => return update(&arguments, true).await,
+        #[cfg(target_os = "linux")]
+        Command::BrowserInstall => return install_chromium(arguments.json),
         _ => {}
     }
     let profile = Profile::open(profile_directory(&arguments)?)?;

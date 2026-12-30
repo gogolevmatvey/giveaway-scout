@@ -1,17 +1,7 @@
 use super::*;
+use crate::backend::DEFAULT_ORDER;
 use crate::format::name;
 use GiveawaySource as Source;
-
-const DEFAULT_ORDER: [Source; 8] = [
-    Source::SteamDb,
-    Source::FreeSteamKeys,
-    Source::GamerPower,
-    Source::GiveeClub,
-    Source::GamesForFarm,
-    Source::Zeros,
-    Source::Fanatical,
-    Source::EpicGamesStore,
-];
 
 pub(crate) fn order(s: &AppSettings) -> Vec<Source> {
     let mut list = Vec::with_capacity(DEFAULT_ORDER.len());
@@ -39,6 +29,7 @@ pub(super) fn change_interval(s: &mut AppSettings, src: Source, n: u32) {
         Source::Zeros => i.zeros = n,
         Source::EpicGamesStore => i.epic_games_store = n,
         Source::SteamDb => i.steam_db = n,
+        Source::SteamNews => i.steam_news = n,
         Source::Fanatical => i.fanatical = n,
     }
 }
@@ -51,6 +42,7 @@ fn toggle(s: &mut AppSettings, src: Source) {
         Source::Zeros => &mut s.zeros_enabled,
         Source::EpicGamesStore => &mut s.epic_games_store_enabled,
         Source::SteamDb => &mut s.steam_db_enabled,
+        Source::SteamNews => &mut s.steam_news_enabled,
         Source::Fanatical => &mut s.fanatical_enabled,
     };
     *val = !*val;
@@ -212,15 +204,19 @@ impl Scout {
                     )))
                     .child(hint(reason.clone()).ml(px(26.)));
             } else {
-                let enabled = if src == Source::EpicGamesStore {
-                    self.draft.epic_games_store_enabled
-                } else {
-                    self.draft.allows_source(src)
+                let enabled = match src {
+                    Source::EpicGamesStore => self.draft.epic_games_store_enabled,
+                    Source::SteamNews => self.draft.steam_news_enabled,
+                    _ => self.draft.allows_source(src),
                 };
                 left = left.child(
                     check_label(("source-enabled", i), name(src).to_string(), enabled)
                         .debug_selector(move || format!("source-{}", src.storage_name()))
                         .on_click(cx.listener(move |s, _, _, cx| {
+                            #[cfg(target_os = "linux")]
+                            if !enabled && s.offer_chromium(ChromiumAction::Enable(src), cx) {
+                                return;
+                            }
                             toggle(&mut s.draft, src);
                             cx.notify();
                         })),
@@ -229,7 +225,6 @@ impl Scout {
             if reason.is_none()
                 && matches!(src, Source::Fanatical | Source::EpicGamesStore)
                 && !self.backend.browser
-                && !self.backend.demo
             {
                 let key = if src == Source::Fanatical {
                     "browserRequired"
@@ -241,9 +236,29 @@ impl Scout {
                     if cfg!(windows) {
                         "Microsoft Edge WebView2"
                     } else {
-                        "giveaway-scout-wpe"
+                        "Chromium Snap"
                     },
                 )));
+                #[cfg(target_os = "linux")]
+                {
+                    left = left.child(
+                        row(0.).child(
+                            action(
+                                ("install-chromium", i),
+                                self.t("chromiumInstall"),
+                                false,
+                                true,
+                            )
+                            .debug_selector(move || format!("install-{}", src.storage_name()))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.offer_chromium(ChromiumAction::Install, cx);
+                            })),
+                        ),
+                    );
+                }
+            }
+            if src == Source::SteamNews && reason.is_none() {
+                left = left.child(hint(self.t("steamNewsHint")).ml(px(26.)));
             }
             if src == Source::GamerPower {
                 left = left.child(
@@ -290,8 +305,8 @@ mod tests {
         };
         let o = order(&s);
         assert_eq!(&o[..2], &[Source::GamerPower, Source::Zeros]);
-        assert_eq!(o.len(), 8);
-        for src in DEFAULT_ORDER {
+        assert_eq!(o.len(), Source::ALL.len());
+        for src in Source::ALL {
             assert!(o.contains(&src));
         }
     }

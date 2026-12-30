@@ -3,16 +3,40 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$StageDirectory,
 
-    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe', 'GpuiUi')]
+    [ValidateSet('NativeUi', 'InstallerUi', 'PreviewDiagnostics', 'FanaticalProbe', 'GpuiUi', 'WebView2Diagnostics')]
     [string]$Suite = 'NativeUi',
 
     [string]$Setup,
     [switch]$StoreControlsOnly,
-    [string]$GogProfile
+    [switch]$SteamNewsOnly,
+    [switch]$AutoCleanupOnly,
+    [switch]$EpicWarningsOnly,
+    [switch]$ScrollbarsOnly,
+    [switch]$TaskbarAttentionOnly,
+    [string]$GogProfile,
+    [string]$RuntimeTestExe
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if (($Suite -eq 'WebView2Diagnostics') -ne [bool]$RuntimeTestExe) {
+    throw 'Specify -RuntimeTestExe only and always for WebView2Diagnostics.'
+}
+if ($SteamNewsOnly -and ($Suite -ne 'GpuiUi' -or $StoreControlsOnly -or $AutoCleanupOnly -or $EpicWarningsOnly -or $ScrollbarsOnly -or $TaskbarAttentionOnly -or $GogProfile)) {
+    throw 'Select only the GpuiUi Steam News scenario.'
+}
+if ($AutoCleanupOnly -and ($Suite -ne 'GpuiUi' -or $StoreControlsOnly -or $EpicWarningsOnly -or $ScrollbarsOnly -or $TaskbarAttentionOnly -or $GogProfile)) {
+    throw 'Select only the GpuiUi auto cleanup scenario.'
+}
+if ($TaskbarAttentionOnly -and ($Suite -ne 'GpuiUi' -or $StoreControlsOnly -or $EpicWarningsOnly -or $ScrollbarsOnly -or $GogProfile)) {
+    throw 'Select only the GpuiUi taskbar scenario.'
+}
+if ($ScrollbarsOnly -and ($Suite -ne 'GpuiUi' -or $StoreControlsOnly -or $EpicWarningsOnly -or $GogProfile)) {
+    throw 'Select only the GpuiUi scrollbar scenario.'
+}
+if ($EpicWarningsOnly -and ($Suite -ne 'GpuiUi' -or $StoreControlsOnly -or $GogProfile)) {
+    throw 'Select only the GpuiUi Epic warning scenario.'
+}
 
 function Invoke-Checked([string]$Executable, [string[]]$ToolArguments) {
     & $Executable @ToolArguments
@@ -87,18 +111,51 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 $repository = Split-Path -Parent $PSScriptRoot
 $desktop = Join-Path $repository 'src\GiveawayScout.Desktop'
+if ($Suite -eq 'WebView2Diagnostics') {
+    # Require the exact Cargo test artefact, not the newest binary from a previous build.
+    $target = Join-Path $desktop 'src-tauri\target-windows-x64-next'
+    $binary = Get-Item -LiteralPath $RuntimeTestExe
+    if ($binary.PSIsContainer -or ($binary.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $binary.Name -cnotmatch '^giveaway_scout_runtime-([0-9a-f]{16})\.exe$') {
+        throw 'Expected the Windows runtime test executable produced by Cargo.'
+    }
+    # The per-package build layout places test binaries in a hash-specific out directory.
+    $hash = $Matches[1]
+    $allowed = @('debug', 'x86_64-pc-windows-msvc\debug') | ForEach-Object {
+        $base = Join-Path $target $_
+        Join-Path $base 'deps'
+        Join-Path $base "build\giveaway-scout-runtime\$hash\out"
+    }
+    if ($binary.DirectoryName -notin $allowed) {
+        throw 'Unexpected runtime test location in target-windows-x64-next.'
+    }
+    for ($item = $binary.Directory; $item -and $item.FullName -ine $repository; $item = $item.Parent) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link in the runtime test path.' }
+    }
+    Copy-StagedFile $binary.FullName (Join-Path $stage 'webview2-test.exe')
+    return
+}
 if ($Suite -eq 'GpuiUi') {
     $target = Join-Path $desktop 'src-tauri\target-windows-x64-next'
     # Separate test binaries from the installer inputs.
     $app = Join-Path $target 'debug\giveaway-scout.exe'
     $cli = Join-Path $target 'release\giveaway-scout-cli.exe'
     Copy-StagedFile $app (Join-Path $stage 'giveaway-scout.exe')
-    if ($StoreControlsOnly -or $GogProfile) {
+    if ($StoreControlsOnly -or $SteamNewsOnly -or $AutoCleanupOnly -or $EpicWarningsOnly -or $ScrollbarsOnly -or $TaskbarAttentionOnly -or $GogProfile) {
         # Targeted checks never stage release binaries or run benchmarks.
         foreach ($file in 'measure-guest.ps1', 'Capture.cs', 'screens.ps1') {
             Copy-StagedFile (Join-Path $PSScriptRoot "gpui\$file") (Join-Path $stage $file)
         }
-        if ($GogProfile) {
+        if ($TaskbarAttentionOnly) {
+            foreach ($file in 'TaskbarCapture.cs', 'taskbar-guest.ps1') {
+                Copy-StagedFile (Join-Path $PSScriptRoot "gpui\$file") (Join-Path $stage $file)
+            }
+        } elseif ($SteamNewsOnly) {
+            New-Item -ItemType File -Path (Join-Path $stage 'steam-news.flag') | Out-Null
+        } elseif ($AutoCleanupOnly) {
+            Copy-StagedFile (Join-Path $target 'debug\giveaway-scout-cli.exe') (Join-Path $stage 'giveaway-scout-cli.exe')
+            New-Item -ItemType File -Path (Join-Path $stage 'auto-cleanup.flag') | Out-Null
+        } elseif ($GogProfile) {
             # Only the closed test fixture is transferable. Never copy a live profile.
             $fixture = Get-Item -LiteralPath $GogProfile
             if ($StoreControlsOnly -or $fixture.PSIsContainer -or $fixture.Extension -ne '.db' -or
@@ -109,6 +166,10 @@ if ($Suite -eq 'GpuiUi') {
             }
             Copy-StagedFile $fixture.FullName (Join-Path $stage 'memoria.db')
             Copy-StagedFile (Join-Path $target 'debug\giveaway-scout-cli.exe') (Join-Path $stage 'giveaway-scout-cli.exe')
+        } elseif ($ScrollbarsOnly) {
+            New-Item -ItemType File -Path (Join-Path $stage 'scrollbars.flag') | Out-Null
+        } elseif ($EpicWarningsOnly) {
+            New-Item -ItemType File -Path (Join-Path $stage 'epic-warnings.flag') | Out-Null
         } else {
             New-Item -ItemType File -Path (Join-Path $stage 'store-controls.flag') | Out-Null
         }

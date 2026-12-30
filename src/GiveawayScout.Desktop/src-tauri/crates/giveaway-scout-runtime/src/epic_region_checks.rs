@@ -4,6 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use giveaway_scout_core::{
+    GiveawaySource, SourceCheckResult, SourceFailure, SourceFailureReason,
+    storage::EpicProductStatus,
+};
 use tokio::{
     sync::{OnceCell, Semaphore},
     task::JoinSet,
@@ -15,7 +19,7 @@ use crate::epic_regions::{
 };
 
 const MAX_CACHE_ENTRIES: usize = 512;
-const MAX_BATCH_URLS: usize = 64;
+pub(super) const MAX_BATCH_URLS: usize = 64;
 const CHECK_BUDGET: Duration = Duration::from_secs(5);
 const KNOWN_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const UNKNOWN_LIFETIME: Duration = Duration::from_secs(60);
@@ -77,6 +81,17 @@ impl<T: Clone> Cache<T> {
             .clone()
     }
 
+    // Drop results for cells evicted or cleared while the browser was running.
+    fn refresh(&self, key: &str, cell: &Arc<OnceCell<Option<T>>>, value: T) {
+        let mut entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = entries.get_mut(key)
+            && Arc::ptr_eq(&entry.value, cell)
+        {
+            entry.value = Arc::new(OnceCell::from(Some(value)));
+            entry.started = Instant::now();
+        }
+    }
+
     fn clear(&self) {
         self.0
             .lock()
@@ -106,6 +121,86 @@ impl EpicRegionChecks {
 
     pub(crate) fn enabled(&self) -> bool {
         self.lookup.is_some()
+    }
+
+    pub(super) fn supports_products(&self) -> bool {
+        self.lookup
+            .as_ref()
+            .is_some_and(|lookup| lookup.supports_products())
+    }
+
+    /// Prices and promotion periods belong to one country and one run. Only
+    /// the country lists may be shared with the existing region filter.
+    pub(super) async fn products(
+        &self,
+        urls: Vec<String>,
+        country: &str,
+    ) -> (SourceCheckResult, Vec<(String, EpicProductStatus)>) {
+        let source = GiveawaySource::EpicGamesStore;
+        let mut feed = SourceCheckResult {
+            checked_sources: vec![source],
+            ..Default::default()
+        };
+        if urls.is_empty() {
+            return (feed, Vec::new());
+        }
+        let request = async {
+            let _guard = self.region_batch.lock().await;
+            let lookup = self.lookup.as_ref()?;
+            let cells: Vec<_> = urls.iter().map(|url| self.restrictions.cell(url)).collect();
+            let checked = lookup.product_offers(&urls, country).await?;
+            Some(checked.map(|mut checked| {
+                for (url, cell) in urls.iter().zip(cells) {
+                    if let Some(rules) = checked.restrictions.remove(url) {
+                        if rules.blocks(country) {
+                            checked.rejected.insert(url.clone());
+                        }
+                        self.restrictions.refresh(url, &cell, rules);
+                    }
+                }
+                checked
+            }))
+        };
+        let mut rejected = HashSet::new();
+        match tokio::time::timeout(Duration::from_secs(90), request).await {
+            Ok(Some(Ok(checked))) => {
+                feed.items = checked.items;
+                feed.failures.extend(checked.failure);
+                rejected = checked.rejected;
+            }
+            Ok(Some(Err(failure))) => feed.failures.push(failure),
+            Ok(None) => feed.failures.push(SourceFailure {
+                source,
+                reason: SourceFailureReason::EpicCatalogUnavailable,
+                message: "Epic product lookup unavailable".into(),
+            }),
+            Err(_) => feed.failures.push(SourceFailure {
+                source,
+                reason: SourceFailureReason::Timeout,
+                message: "Epic product check timed out".into(),
+            }),
+        }
+        let confirmed: HashSet<_> = feed
+            .items
+            .iter()
+            .filter_map(|item| canonical_epic_product_url(&item.url))
+            .collect();
+        // A missing price or mapping is inconclusive, even when the regional
+        // rules are present. Only settle the URLs actually sent in this run.
+        let decisions = urls
+            .into_iter()
+            .map(|url| {
+                let status = if confirmed.contains(&url) {
+                    EpicProductStatus::Confirmed
+                } else if rejected.contains(&url) {
+                    EpicProductStatus::Rejected
+                } else {
+                    EpicProductStatus::Unavailable
+                };
+                (url, status)
+            })
+            .collect();
+        (feed, decisions)
     }
 
     pub(crate) fn clear(&self) {

@@ -1,0 +1,79 @@
+Ubuntu 26.04 amd64 release channel
+
+The archive lives at https://gogolevmatvey.github.io/giveaway-scout/apt/.
+Publishing this workflow replaces the entire project Pages site. Use the
+GitHub Actions source for Pages. Check for an existing site before enabling it.
+Keep the Windows latest release and its upgrade manifests intact.
+
+1. Prepare the public installer on Ubuntu.
+
+Use the release GUI and CLI built from the same commit and the binary
+minimal public export from the dedicated archive key. Match
+both fingerprints and the keyring SHA256 against the publisher's record.
+Use absolute paths and an empty destination that does not exist yet.
+
+    python3 -B scripts/linux/build.py --gui "$gui" --cli "$cli" \
+      --version "$version" --output "$packages" --wizard \
+      --public-keyring "$keyring" --keyring-sha256 "$keyring_sha256" \
+      --primary-fingerprint "$primary" --signing-fingerprint "$signing"
+
+The package version includes a Debian revision, e.g. 1.6.0-1. The installer
+contains the GUI, CLI and repository configuration. Scout can separately
+request Chromium from the Snap Store. Preserve the SHA256 of each DEB,
+the installer archive and the source commit. Never replace published bytes
+for an existing Debian version.
+
+2. Verify before selecting a release.
+
+Follow acceptance.txt on disposable Desktop and Server VMs. Use an isolated
+test source and a disposable key for loopback tests. Compare the GUI and CLI
+DEBs with the exact staged files. Test the production configuration
+package separately, including removal and opt-out. Check the real graphical
+authorization prompt in GNOME, cancellation, installation, restart, profile
+retention, CLI service and behavior with and without Chromium Snap.
+Save screenshots and logs. Keep test channels and private keys out of Pages.
+
+Record the approved hashes locally using the same checkout as the installer.
+Optional --notes-en FILE and --notes-ru FILE supply plain UTF-8 release notes.
+
+    python3 -B scripts/linux/apt_pages.py --channel "$new_pins" --packages "$packages" \
+      pin --version "$version" --keyring "$keyring" \
+      --primary "$primary" --signing "$signing"
+
+For a local signing rehearsal use an isolated GnuPG home containing only
+the signing subkey. Keep it outside the checkout and never archive the home.
+Run verification as a regular user.
+
+    python3 -B scripts/linux/apt_pages.py --channel "$new_pins" --packages "$packages" \
+      sign --gpg-home "$signing_home" --output "$site"
+    python3 -B scripts/linux/verify_apt_channel.py --channel "$new_pins" \
+      --keyring "$keyring" --local-repository "$site/apt"
+
+3. Publish only after acceptance and explicit release approval.
+
+Keep the primary certification key, its passphrase and revocation material
+offline from CI. Limit the apt-signing and github-pages environments to main.
+Use the apt-signing environment secret APT_SIGNING_SUBKEY for an ASCII-armored
+export of only the designated signing subkey, usable without interactive
+input. Check the isolated export for one absent primary (sec#) and one usable
+signing subkey (ssb). Never print, commit or upload a secret as an artifact.
+Protect changes to the signing workflow, its scripts and the release pins.
+
+Publish the three accepted DEBs with their exact basenames in a GitHub Release
+tagged ubuntu-$version, alongside the wizard and checksums. Keep that release
+out of the Windows latest route. Review and add the public pins as
+scripts/linux/apt-channel.json on main. Run ubuntu-apt.yml from main and check
+the deployed InRelease digest and the anonymous APT download of all three DEBs.
+The workflow ignores scheduled runs until the pins exist. A new snapshot
+replaces the preceding pool. Refresh cached lists after a version change.
+
+4. Maintain the channel.
+
+The workflow renews the signed index on Tuesdays at 04:23 UTC. Each index
+expires after 30 days. Monitor failures and the actual Valid-Until timestamp.
+Public repositories can lose scheduled workflows after 60 days of inactivity.
+Re-enable scheduling and run the workflow manually before expiry if needed.
+Verify that release assets remain accessible. Restart from current main if a
+workflow rejected a stale run. Plan a keyring package upgrade while the old
+signer is still valid. After a compromise, distribute a newly verified keyring
+through a trusted independent channel and disable the affected secret.

@@ -13,7 +13,7 @@ fn cancel_pending(tx: &Transaction<'_>, store: GameStore) -> Result<(), StorageE
         "UPDATE notification_history SET delivery_state='suppressed'
          WHERE delivery_state NOT IN ('delivered','suppressed')
            AND (store=?1 OR (store='unknown' AND (
-                (?1='steam' AND source IN ('steamDb','freeSteamKeys','zeros','fanatical'))
+                (?1='steam' AND source IN ('steamDb','steamNews','freeSteamKeys','zeros','fanatical'))
                 OR (?1='epicGames' AND source='epicGamesStore'))))",
         [store.storage_name()],
     )?;
@@ -54,7 +54,7 @@ pub(super) fn cancel_legacy_pending(database: &Database) -> Result<(), StorageEr
 fn key(source: GiveawaySource, store: GameStore, coverage: FeedCoverage) -> String {
     let feed = match coverage {
         FeedCoverage::Primary | FeedCoverage::Partial => "primary",
-        FeedCoverage::Supplement(_) => "supplement",
+        FeedCoverage::Supplement(_) | FeedCoverage::PartialSupplement(_) => "supplement",
     };
     format!(
         "store.resume.{}.{}.{feed}",
@@ -78,7 +78,11 @@ pub(super) fn settings_changed(
             continue;
         }
         for source in GiveawaySource::ALL {
-            if !new.allows_source(source) || source.exclusive_store().is_some_and(|s| s != store) {
+            // Steam News starts at the resume timestamp, not with a complete snapshot.
+            if source == GiveawaySource::SteamNews
+                || !new.allows_source(source)
+                || source.exclusive_store().is_some_and(|s| s != store)
+            {
                 continue;
             }
             set_metadata(tx, &key(source, store, FeedCoverage::Primary), "silent")?;
@@ -124,7 +128,10 @@ pub(super) fn resume_baselines(
         for store in STORES {
             if settings.allows_store(store) && pending(tx, source, store, coverage)? {
                 silent.push((source, store));
-                if coverage != FeedCoverage::Partial {
+                if !matches!(
+                    coverage,
+                    FeedCoverage::Partial | FeedCoverage::PartialSupplement(_)
+                ) {
                     tx.execute(
                         "DELETE FROM app_metadata WHERE key=?1",
                         [key(source, store, coverage)],

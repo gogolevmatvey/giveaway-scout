@@ -163,6 +163,68 @@ fn baseline_is_silent_and_reappearance_notifies_after_two_successful_misses() {
 }
 
 #[test]
+fn presence_of_a_hidden_kind_protects_only_its_unconfirmed_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profile.db");
+    let mut database = Database::open(&path).unwrap();
+    notify_current_in_russian(&database);
+    database.process_discovered_items(&[], &[SOURCE]).unwrap();
+    let cards = [
+        hidden_card(100, GiveawayKind::Giveaway),
+        hidden_card(101, GiveawayKind::Giveaway),
+        hidden_card(102, GiveawayKind::Raffle),
+        normal_card(),
+    ];
+    let new = database
+        .process_discovered_items(&cards, &[SOURCE])
+        .unwrap()
+        .new_items;
+    assert_eq!(new.len(), 4);
+    for row in database.notifications().unwrap() {
+        database.record_notification_delivered(&row.id).unwrap();
+        database.mark_notification_read(&row.id).unwrap();
+    }
+
+    // The last full check missed all four cards. Seeing just one hidden
+    // giveaway cannot tell us which of the two anonymous UUIDs it belongs to.
+    let sql = Connection::open(&path).unwrap();
+    sql.execute_batch(
+        "UPDATE campaign_members SET last_seen=unixepoch('now','-100 days'),
+             missing_since=unixepoch('now','-95 days');
+         UPDATE cleanup_schedule SET due_at=0;",
+    )
+    .unwrap();
+    let result = database
+        .process_discovered_items(&cards[..1], &[SOURCE])
+        .unwrap();
+    assert!(result.new_items.is_empty());
+    assert_eq!(database.cleanup_due().unwrap().unwrap().campaigns, 2);
+    let remaining = database.notifications().unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert!(
+        remaining
+            .iter()
+            .all(|row| row.is_hidden_games_for_farm_adult()
+                && row.kind == GiveawayKind::Giveaway.storage_name())
+    );
+
+    // A later hidden giveaway should not extend a previously confirmed absence.
+    sql.execute_batch(
+        "UPDATE campaign_members SET last_seen=unixepoch('now','-100 days'),
+             missing_since=unixepoch('now','-95 days'),absent_at=unixepoch('now','-94 days');
+         UPDATE cleanup_schedule SET due_at=0;",
+    )
+    .unwrap();
+    let next = hidden_card(103, GiveawayKind::Giveaway);
+    let result = database
+        .process_discovered_items(&[next], &[SOURCE])
+        .unwrap();
+    assert_eq!(result.new_items.len(), 1);
+    assert_eq!(database.cleanup_due().unwrap().unwrap().campaigns, 2);
+    assert_eq!(database.notifications().unwrap().len(), 1);
+}
+
+#[test]
 fn settings_gate_delivery_and_reset_baseline_without_erasing_history() {
     let mut database = Database::open_in_memory().unwrap();
     notify_current_in_russian(&database);

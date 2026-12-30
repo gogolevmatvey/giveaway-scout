@@ -183,7 +183,7 @@ pub(crate) async fn scan_catalogue() -> Scan {
         let reader = if cfg!(windows) {
             "Microsoft Edge WebView2 Runtime"
         } else {
-            "giveaway-scout-wpe"
+            "Chromium Snap"
         };
         return (
             Vec::new(),

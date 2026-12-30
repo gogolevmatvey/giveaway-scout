@@ -7,6 +7,10 @@ use giveaway_scout_core::{
 use gpui::{prelude::*, *};
 
 mod choices;
+#[cfg(target_os = "linux")]
+mod chromium;
+#[cfg(target_os = "linux")]
+pub(super) use chromium::ChromiumAction;
 mod onboarding;
 mod panels;
 mod sources;
@@ -30,6 +34,8 @@ const ERROR: u32 = 0xff99a3;
 
 #[derive(Default)]
 pub(super) struct SettingsUi {
+    #[cfg(target_os = "linux")]
+    pub(super) chromium: Option<chromium::Prompt>,
     pub(super) tab: usize,
     scroll: ScrollHandle,
     menu: Option<Menu>,
@@ -530,6 +536,7 @@ impl Scout {
             false,
             !self.prefs.confirm_close,
         )
+        .debug_selector(|| "defaults".into())
         .min_w(px(112.))
         .min_h(px(38.))
         .on_click(cx.listener(|s, _, _, cx| {

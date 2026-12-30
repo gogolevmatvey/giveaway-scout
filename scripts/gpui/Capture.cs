@@ -185,6 +185,43 @@ public static class ScoutCapture {
         mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(40);mouse_event(4,0,0,0,UIntPtr.Zero);
         Thread.Sleep(35);SetCursorPos(work.l,work.b);
     }
+    // Locate the thumb by its solid interior. Its height and position depend
+    // on the language, selected country and measured notification rows.
+    public static int ThumbY(string file,int x) {
+        using(var b=new Bitmap(file)){
+            int run=0;
+            for(int y=0;y<b.Height;y++){
+                run=(b.GetPixel(x,y).ToArgb()&0xffffff)==0x59667e ? run+1 : 0;
+                if(run==18)return y-8;
+            }
+        }
+        throw new Exception("No scrollbar at x="+x+" in "+file);
+    }
+    public static void DragThumb(IntPtr h,int x,int y,int endY) {
+        var client=Area(h);
+        var start=new Point(client.Left+x,client.Top+y);
+        // Leave the track laterally while holding the button.
+        var end=new Point(start.X-64,client.Top+endY);
+        if(!client.Contains(start)||!client.Contains(end)||!SetCursorPos(start.X,start.Y))
+            throw new Exception("Invalid drag position");
+        Thread.Sleep(100);
+        if(GetForegroundWindow()!=h||GetAncestor(WindowFromPoint(start),2)!=h)
+            throw new Exception("Scrollbar is not in the active window");
+        mouse_event(2,0,0,0,UIntPtr.Zero);
+        try {
+            for(int i=1;i<=8;i++){
+                Thread.Sleep(55);
+                if(GetForegroundWindow()!=h||!SetCursorPos(start.X+(end.X-start.X)*i/8,start.Y+(end.Y-start.Y)*i/8))
+                    throw new Exception("Lost drag target");
+            }
+            Thread.Sleep(100);
+        } finally {
+            mouse_event(4,0,0,0,UIntPtr.Zero);
+            Thread.Sleep(80);
+            SetCursorPos(work.l,work.b);
+        }
+        Thread.Sleep(320);
+    }
     public static void Escape(IntPtr h) {
         if(GetForegroundWindow()!=h)throw new Exception("Cannot send Escape to an inactive window");
         keybd_event(27,0,0,UIntPtr.Zero);keybd_event(27,0,2,UIntPtr.Zero);
@@ -197,6 +234,32 @@ public static class ScoutCapture {
             if(Math.Abs(u.R-v.R)+Math.Abs(u.G-v.G)+Math.Abs(u.B-v.B)>22)n++;
         }
         return n;
+    }
+    public static void CheckEpicFrame(string file,int banner){
+        using(var b=new Bitmap(file)){
+            var dot=Color.FromArgb(banner);
+            int matches=0;
+            for(int y=20;y<135;y++)for(int x=20;x<68;x++){
+                var c=b.GetPixel(x,y);
+                if(Math.Abs(c.R-dot.R)<10 && Math.Abs(c.G-dot.G)<10 && Math.Abs(c.B-dot.B)<10)matches++;
+            }
+            if(matches<12)throw new Exception("Unexpected monitoring indicator: "+file);
+            // A fallback card alone leaves Epic healthy. The mixed scene has
+            // a red Epic feed error and a separate amber Steam News warning.
+            // Only sample the right-aligned status labels. Subpixel rendering
+            // on white source names can produce amber-looking edge pixels.
+            int right=b.Width<900?260:b.Width<1000?274:304;
+            int amber=0,red=0,green=0;
+            for(int y=120;y<350;y++)for(int x=right-60;x<=right;x++){
+                var c=b.GetPixel(x,y);
+                if(c.R>225 && Math.Abs(c.G-208)<24 && Math.Abs(c.B-133)<20)amber++;
+                if(c.R>225 && Math.Abs(c.G-162)<24 && Math.Abs(c.B-170)<20)red++;
+                if(y<225 && Math.Abs(c.R-127)<20 && Math.Abs(c.G-214)<24 && Math.Abs(c.B-172)<20)green++;
+            }
+            bool mixed=banner==0xdf5b66;
+            if((amber>=4)!=mixed || (red>=4)!=mixed || (green>=4)==mixed)
+                throw new Exception("Unexpected source statuses (green="+green+", red="+red+", amber="+amber+"): "+file);
+        }
     }
     public static void SaveWindowFrame(IntPtr h, string path){
         R rect;

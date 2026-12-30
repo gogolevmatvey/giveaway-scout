@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from email.utils import format_datetime
 import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -27,10 +28,12 @@ import time
 
 
 PACKAGE = "giveaway-scout"
+REPOSITORY = PACKAGE + "-repository"
+PUBLIC_APT_URL = "https://gogolevmatvey.github.io/giveaway-scout/apt/"
+KEYRING = "giveaway-scout-archive-keyring.gpg"
 EXECUTABLES = {
     PACKAGE: "usr/bin/giveaway-scout",
     PACKAGE + "-cli": "usr/bin/giveaway-scout-cli",
-    PACKAGE + "-wpe": "usr/lib/giveaway-scout/wpe-reader",
 }
 MACHINES = {"amd64": 62, "arm64": 183}
 SUITES = {"bookworm": (2, 36), "noble": (2, 39), "resolute": (2, 43)}
@@ -50,11 +53,47 @@ def inspect_package(path):
     fields = [run(["dpkg-deb", "--field", str(path), field]).decode().strip()
               for field in ("Package", "Version", "Architecture")]
     package, version, arch = fields
-    if package not in EXECUTABLES or arch not in MACHINES:
+    if (package not in EXECUTABLES and package != REPOSITORY) or arch not in MACHINES:
         raise ValueError("Only giveaway-scout DEBs for amd64/arm64 are accepted")
     if not re.fullmatch(r"[0-9][0-9A-Za-z.+:~\-]*", version):
         raise ValueError("Invalid Debian package version")
     return package, version, arch
+
+
+def repository_source(url, arch):
+    return (f"Types: deb\nURIs: {url}\nSuites: resolute\nComponents: main\n"
+            f"Architectures: {arch}\nSigned-By: /usr/share/keyrings/{KEYRING}\n").encode("ascii")
+
+
+def check_repository_deb(deb, suite, arch, public_key):
+    """Only the keyring and deb822 source may be shipped in the configuration package."""
+    if (suite, arch) != ("resolute", "amd64") or deb.stat().st_size > 256 * 1024:
+        raise ValueError("Unexpected repository configuration package")
+    files = {"usr/share/keyrings/" + KEYRING: public_key,
+             "etc/apt/sources.list.d/giveaway-scout.sources": repository_source(PUBLIC_APT_URL, arch)}
+    for action, expected in (("--ctrl-tarfile", {"control": None}), ("--fsys-tarfile", files)):
+        with subprocess.Popen(["dpkg-deb", action, str(deb)], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as proc:
+            data = proc.stdout.read(512 * 1024 + 1)
+            proc.stdout.close()
+            if proc.wait(timeout=10) or len(data) > 512 * 1024:
+                raise ValueError("Invalid repository package archive")
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            directories = {parent for name in expected for parent in PurePosixPath(name).parents}
+            for entry in archive:
+                path = PurePosixPath(entry.name)
+                if entry.uid or entry.gid or entry.mode & 0o7022:
+                    raise ValueError("Unsafe repository package permissions")
+                if entry.isdir() and path in directories:
+                    continue
+                if (not entry.isfile() or str(path) not in expected
+                        or (action == "--fsys-tarfile" and entry.mode != 0o644)):
+                    raise ValueError("Unexpected repository package entry")
+                content = expected.pop(str(path))
+                if content is not None and archive.extractfile(entry).read() != content:
+                    raise ValueError("Repository package does not match the signing key or source")
+            if expected:
+                raise ValueError("Incomplete repository package")
 
 
 def inspect_abi(package, arch, maximum, name_expected=PACKAGE):
@@ -193,7 +232,6 @@ def prepare(args):
     if epoch < 0 or epoch > time.time() + 5 or epoch + args.valid_days * 86400 <= time.time():
         raise ValueError("Release timestamp is invalid, in the future or already expired")
     inputs = []
-    versions = {}
     seen = set()
     architectures = set()
     for source in args.deb:
@@ -204,13 +242,12 @@ def prepare(args):
         if (name, arch) in seen:
             raise ValueError("Provide exactly one package per architecture for each component")
         seen.add((name, arch))
-        family = "wpe" if name.endswith("-wpe") else "scout"
-        if versions.setdefault(family, version) != version:
-            raise ValueError("All architecture packages of a component must have the same version")
         architectures.add(arch)
         inputs.append((source, name, version, arch))
     if not inputs:
         raise ValueError("Provide at least one package")
+    if len({version for _, _, version, _ in inputs}) != 1:
+        raise ValueError("All Scout packages must have the same version")
     notes = release_notes(args)
     if notes and not any(name == PACKAGE for name, _ in seen):
         raise ValueError("Release notes require the giveaway-scout GUI package")
@@ -239,6 +276,10 @@ def prepare(args):
     architectures = sorted(architectures)
     with tempfile.TemporaryDirectory(prefix=".giveaway-scout-apt-", dir=output.parent) as temporary:
         stage = Path(temporary)
+        public_key = stage / KEYRING
+        public_key.write_bytes(run([*gpg, "--export-options", "export-minimal", "--export", fingerprint]))
+        if not public_key.stat().st_size:
+            raise ValueError("Public key export was empty")
         packages = []
         for source, name, version, arch in sorted(inputs, key=lambda item: (item[3], item[1])):
             pool = stage / "pool" / "main" / "g" / PACKAGE / arch
@@ -247,7 +288,11 @@ def prepare(args):
             shutil.copyfile(source, target)
             if inspect_package(target) != (name, version, arch):
                 raise ValueError("Package metadata changed while copying")
-            glibc = inspect_abi(target, arch, SUITES[args.suite], name)
+            if name == REPOSITORY:
+                check_repository_deb(target, args.suite, arch, public_key.read_bytes())
+                glibc = None
+            else:
+                glibc = inspect_abi(target, arch, SUITES[args.suite], name)
             packages.append({"name": name, "version": version, "architecture": arch,
                              "file": target.relative_to(stage).as_posix(),
                              "size": target.stat().st_size, "sha256": digest(target),
@@ -288,10 +333,6 @@ def prepare(args):
         release = distribution / "Release"
         release.write_bytes(release_metadata(distribution, indexes, args.suite, architectures,
                                              epoch, args.valid_days))
-        public_key = stage / "giveaway-scout-archive-keyring.gpg"
-        public_key.write_bytes(run([*gpg, "--export-options", "export-minimal", "--export", fingerprint]))
-        if not public_key.stat().st_size:
-            raise ValueError("Public key export was empty")
         signing = [*gpg, "--local-user", fingerprint + "!", "--digest-algo", "SHA256",
                    "--faked-system-time", str(epoch)]
         run([*signing, "--output", str(distribution / "InRelease"), "--clearsign", str(release)])

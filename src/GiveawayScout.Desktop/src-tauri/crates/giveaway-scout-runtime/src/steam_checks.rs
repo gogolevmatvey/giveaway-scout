@@ -3,10 +3,13 @@ use super::{DeliveryWait, MonitoringOutcome, Runtime, RuntimeEvent, SourceComple
 use giveaway_scout_core::{
     AppSettings, Database, GameStore, GiveawayItem, GiveawaySource, HttpPageFetcher,
     SourceCheckResult, SteamCandidate, is_free_steam_keys_redirect, is_gamer_power_redirect,
-    steam_offers::{PicsPackage, SteamStoreResult, candidate_app_id, store_offers},
+    steam_offers::{
+        PicsPackage, SteamCatalog, SteamStoreResult, candidate_app_id, store_offers_in_batch,
+    },
 };
 use std::{
     collections::HashMap,
+    sync::atomic::AtomicUsize,
     time::{Duration, Instant},
 };
 use time::OffsetDateTime;
@@ -171,6 +174,7 @@ impl Runtime {
         }
         let completed = SourceCompletion {
             source,
+            steam_news_catch_up_pending: None,
             outcome: Ok(MonitoringOutcome {
                 new_items,
                 ..Default::default()
@@ -188,6 +192,8 @@ impl Runtime {
         settings: &AppSettings,
         feed: &mut SourceCheckResult,
         retry: bool,
+        catalog: &SteamCatalog,
+        saved: &AtomicUsize,
     ) -> Option<SteamBatch> {
         let country = settings.steam_country.as_deref()?;
         if !settings.steam_notifications_enabled || !feed.failures.is_empty() {
@@ -205,7 +211,7 @@ impl Runtime {
         let mut listings = HashMap::new();
         let mut packages = HashMap::new();
         for chunk in ids.chunks(10) {
-            match store_offers(http, country, chunk).await {
+            match store_offers_in_batch(http, country, chunk, catalog, saved).await {
                 Ok(found) => {
                     let mut requested = found
                         .values()
@@ -314,6 +320,8 @@ impl Runtime {
             return Vec::new();
         };
         let mut batches = Vec::new();
+        let catalog = SteamCatalog::default();
+        let saved = AtomicUsize::default();
         for source in GiveawaySource::ALL
             .into_iter()
             .filter(|s| relevant(*s) && settings.allows_source(*s))
@@ -334,10 +342,14 @@ impl Runtime {
                     failures: vec![],
                 })
                 .await;
-            if let Some(batch) = self.prepare_steam(http, &settings, &mut feed, true).await {
+            if let Some(batch) = self
+                .prepare_steam(http, &settings, &mut feed, true, &catalog, &saved)
+                .await
+            {
                 batches.push((source, batch));
             }
         }
+        log::debug!("Steam retry shared {} catalog requests", saved.into_inner());
         batches
     }
 }

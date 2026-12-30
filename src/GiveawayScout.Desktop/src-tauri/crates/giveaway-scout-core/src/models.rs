@@ -14,10 +14,11 @@ pub enum GiveawaySource {
     EpicGamesStore,
     SteamDb,
     Fanatical,
+    SteamNews,
 }
 
 impl GiveawaySource {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::FreeSteamKeys,
         Self::GiveeClub,
         Self::GamesForFarm,
@@ -26,15 +27,18 @@ impl GiveawaySource {
         Self::EpicGamesStore,
         Self::SteamDb,
         Self::Fanatical,
+        Self::SteamNews,
     ];
 
     /// Only single-store sources can be paused as a whole by a store filter.
     /// Mixed feeds still need to record skipped offers and detect other stores.
     pub const fn exclusive_store(self) -> Option<GameStore> {
         match self {
-            Self::SteamDb | Self::FreeSteamKeys | Self::Zeros | Self::Fanatical => {
-                Some(GameStore::Steam)
-            }
+            Self::SteamDb
+            | Self::SteamNews
+            | Self::FreeSteamKeys
+            | Self::Zeros
+            | Self::Fanatical => Some(GameStore::Steam),
             Self::EpicGamesStore => Some(GameStore::EpicGames),
             Self::GiveeClub | Self::GamesForFarm | Self::GamerPower => None,
         }
@@ -49,6 +53,7 @@ impl GiveawaySource {
             Self::GamerPower => "GamerPower",
             Self::EpicGamesStore => "EpicGamesStore",
             Self::SteamDb => "SteamDb",
+            Self::SteamNews => "SteamNews",
             Self::Fanatical => "Fanatical",
         }
     }
@@ -62,6 +67,7 @@ impl GiveawaySource {
             Self::GamerPower => "gamerPower",
             Self::EpicGamesStore => "epicGamesStore",
             Self::SteamDb => "steamDb",
+            Self::SteamNews => "steamNews",
             Self::Fanatical => "fanatical",
         }
     }
@@ -72,6 +78,7 @@ impl GiveawaySource {
 pub enum GiveawayKind {
     Giveaway,
     Raffle,
+    GoingPaid,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +237,7 @@ impl GiveawayKind {
         match self {
             Self::Giveaway => "giveaway",
             Self::Raffle => "raffle",
+            Self::GoingPaid => "goingPaid",
         }
     }
 
@@ -239,6 +247,8 @@ impl GiveawayKind {
             (Self::Raffle, true) => "Новый розыгрыш 18+",
             (Self::Giveaway, false) => "New 18+ giveaway",
             (Self::Raffle, false) => "New 18+ raffle",
+            (Self::GoingPaid, true) => "Игра станет платной",
+            (Self::GoingPaid, false) => "Game going paid",
         }
     }
 }
@@ -339,6 +349,8 @@ pub struct AppSettings {
     pub steam_country: Option<String>,
     #[serde(default)]
     pub steam_db_enabled: bool,
+    #[serde(default)]
+    pub steam_news_enabled: bool,
     #[serde(default = "default_fanatical_enabled")]
     pub fanatical_enabled: bool,
     #[serde(default = "enabled_by_default")]
@@ -355,6 +367,8 @@ pub struct AppSettings {
     /// Applies only to background application update checks in the GUI.
     #[serde(default = "enabled_by_default")]
     pub automatic_update_checks: bool,
+    #[serde(default = "enabled_by_default")]
+    pub auto_cleanup_enabled: bool,
     pub start_at_login: bool,
     #[serde(default)]
     pub autostart_target: AutostartTarget,
@@ -390,6 +404,7 @@ pub struct SourceCheckIntervals {
     pub gamer_power: u32,
     pub epic_games_store: u32,
     pub steam_db: u32,
+    pub steam_news: u32,
     pub fanatical: u32,
 }
 
@@ -403,6 +418,7 @@ impl SourceCheckIntervals {
             GiveawaySource::GamerPower => self.gamer_power,
             GiveawaySource::EpicGamesStore => self.epic_games_store,
             GiveawaySource::SteamDb => self.steam_db,
+            GiveawaySource::SteamNews => self.steam_news,
             GiveawaySource::Fanatical => self.fanatical,
         }
     }
@@ -418,6 +434,7 @@ impl Default for SourceCheckIntervals {
             gamer_power: 60,
             epic_games_store: 60,
             steam_db: 60,
+            steam_news: 60,
             fanatical: 60,
         }
     }
@@ -482,6 +499,7 @@ impl AppSettings {
                 self.epic_games_store_enabled && self.epic_games_country.is_some()
             }
             GiveawaySource::SteamDb => self.steam_db_enabled,
+            GiveawaySource::SteamNews => self.steam_news_enabled && self.steam_country.is_some(),
             // Runtime availability is independent of the preference. A missing
             // reader must not mark the source successfully synchronized.
             GiveawaySource::Fanatical => {
@@ -518,6 +536,7 @@ impl Default for AppSettings {
             epic_games_country: None,
             steam_country: None,
             steam_db_enabled: true,
+            steam_news_enabled: false,
             fanatical_enabled: default_fanatical_enabled(),
             steam_notifications_enabled: true,
             epic_games_notifications_enabled: true,
@@ -526,6 +545,7 @@ impl Default for AppSettings {
             dlc_notifications_enabled: false,
             notification_sound_enabled: true,
             automatic_update_checks: true,
+            auto_cleanup_enabled: true,
             start_at_login: false,
             autostart_target: AutostartTarget::Gui,
             start_in_tray: false,
@@ -590,9 +610,42 @@ pub struct DataCounts {
     pub unread_notifications: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SteamNewsStatus {
+    Planned,
+    Overdue,
+    Cancelled,
+    Paid,
+    Undated,
+}
+
+/// Author's calendar day, optionally refined to an instant when a time zone is known.
+/// A planned price change is never the expiry of a Free to Keep package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteamNewsDetails {
+    pub date: String,
+    pub at_utc: Option<String>,
+    pub tentative: bool,
+    pub announcement_url: String,
+    pub status: SteamNewsStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteamNewsUpdate {
+    pub app_id: u32,
+    pub gid: String,
+    pub published: i64,
+    pub title: String,
+    pub details: SteamNewsDetails,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_news: Option<SteamNewsDetails>,
     #[serde(default)]
     pub campaign_id: Option<String>,
     #[serde(default)]
@@ -689,6 +742,8 @@ pub struct SourceStatus {
     pub last_successful_check_utc: Option<String>,
     pub next_check_at_utc: Option<String>,
     pub last_error: Option<crate::monitoring::SourceFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_warning: Option<crate::monitoring::SourceFailure>,
     pub last_new_items: u64,
     pub unresolved_links: u64,
 }
@@ -703,6 +758,7 @@ impl SourceStatus {
             last_successful_check_utc: None,
             next_check_at_utc: None,
             last_error: None,
+            last_warning: None,
             last_new_items: 0,
             unresolved_links: 0,
         }
