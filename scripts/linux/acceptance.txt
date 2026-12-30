@@ -40,8 +40,11 @@ Chromium Snap with explicit approval from Scout. On Server use
 giveaway-scout-cli browser install --confirm
 and check that the CLI works without a graphical session. Repeat with Chromium
 already installed. Verify both Fanatical sort orders, a product page and Epic
-links for the selected country. Confirm a blocked request preserves the regular
-Epic feed and reports a warning.
+links for the selected country. When a product check is blocked, verify that
+the regular Epic feed stays available and the failure is logged. A working
+feed must show no warning. Check that the listing appears once, confirmation
+updates the same card and a definitive rejection removes it. A failure of
+the regular feed must remain visible as an error.
 
 To exercise the update banner in a disposable Ubuntu Desktop guest, add
 --apt-url http://127.0.0.1:18765/ --notes-en FILE --notes-ru FILE to the
