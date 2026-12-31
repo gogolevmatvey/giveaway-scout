@@ -501,7 +501,7 @@ impl Scout {
             .child(details)
             .child(restart)
     }
-    pub(super) fn update_status(&self) -> String {
+    pub(crate) fn update_status(&self) -> String {
         use crate::backend::Phase;
         let ui = &self.backend.updates;
         match ui.phase {
