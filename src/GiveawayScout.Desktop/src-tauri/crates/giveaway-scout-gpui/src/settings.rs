@@ -14,6 +14,8 @@ pub(super) use chromium::ChromiumAction;
 mod onboarding;
 mod panels;
 mod sources;
+mod update_banner;
+pub(super) use update_banner::ReleaseNotes;
 
 use choices::{Choice, Menu};
 use sources::change_interval;
@@ -432,7 +434,6 @@ impl Scout {
         self.backend.settings != self.draft || !self.prefs.invalid.is_empty()
     }
     fn switch_section(&mut self, i: usize) {
-        self.backend.updates.confirm = false;
         self.prefs.tab = i;
         self.prefs.scroll = ScrollHandle::new();
         self.prefs.menu = None;
@@ -449,8 +450,6 @@ impl Scout {
             self.prefs.refresh_picker = true;
         } else if matches!(self.screen, Screen::Onboarding) {
             return;
-        } else if self.backend.updates.confirm {
-            self.backend.updates.confirm = false;
         } else if self.prefs.confirm_clear {
             self.prefs.confirm_clear = false;
             self.prefs.refresh_picker = true;

@@ -214,6 +214,14 @@ impl Scout {
             .filter_map(|s| s.last_successful_check_utc.as_deref())
             .max();
         let mut notes = Vec::new();
+        // APT consumes the candidate on success or failure, removing the banner.
+        #[cfg(target_os = "linux")]
+        if matches!(
+            self.backend.updates.phase,
+            backend::Phase::RestartRequired | backend::Phase::InstallFailed
+        ) {
+            notes.push(self.update_status());
+        }
         if summary.failed > 0 {
             notes.push(
                 self.t("sourceProblemCount")
@@ -859,44 +867,8 @@ impl Scout {
             .px(px(x))
             .py(px(y))
             .gap(px(if compact { 10. } else { 16. }))
+            .children(self.update_banner(compact, cx))
             .child(self.status(compact, cx))
-            .when_some(
-                self.backend
-                    .updates
-                    .candidate
-                    .as_ref()
-                    .filter(|_| !self.backend.updates.dismissed),
-                |el, item| {
-                    el.child(
-                        row()
-                            .gap(px(8.))
-                            .child(text(
-                                self.t("updateAvailable")
-                                    .replace("{{version}}", &item.version),
-                                13.,
-                                18.,
-                                TEXT,
-                                true,
-                            ))
-                            .child(
-                                action(self.t("updateNow"), false, false)
-                                    .id("review-update")
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.open_settings(cx);
-                                        s.prefs.tab = 5;
-                                    })),
-                            )
-                            .child(
-                                action(self.t("dismissUpdateNotification"), false, false)
-                                    .id("dismiss-update")
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.backend.dismiss_update();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                },
-            )
             .child(
                 row()
                     .flex_1()

@@ -501,6 +501,45 @@ impl Scout {
             .child(details)
             .child(restart)
     }
+    pub(super) fn update_status(&self) -> String {
+        use crate::backend::Phase;
+        let ui = &self.backend.updates;
+        match ui.phase {
+            Phase::Checking => self.t("checkingUpdates"),
+            #[cfg(not(target_os = "linux"))]
+            Phase::Downloading => {
+                let (n, len) = ui.progress;
+                let mut progress = size_label(n, self.ru());
+                if let Some(total) = len {
+                    progress.push_str(&format!(" / {}", size_label(total, self.ru())));
+                }
+                self.t("downloadingUpdate")
+                    .replace("{{progress}}", &progress)
+            }
+            #[cfg(target_os = "linux")]
+            Phase::NoRepository => self.t("aptNotConfigured"),
+            #[cfg(target_os = "linux")]
+            Phase::Held => self.t("aptHeld"),
+            #[cfg(target_os = "linux")]
+            Phase::AuthorizationRequired => self.t("aptAuthorizationRequired"),
+            #[cfg(target_os = "linux")]
+            Phase::RestartRequired => self.t("aptRestart"),
+            #[cfg(target_os = "linux")]
+            Phase::InstallFailed => self.t("aptFailed"),
+            Phase::Installing => self.t(if cfg!(target_os = "linux") {
+                "aptInstalling"
+            } else {
+                "installingUpdate"
+            }),
+            Phase::Current => self.t("updatesUpToDate"),
+            Phase::Failed => self.t(if cfg!(target_os = "linux") {
+                "aptFailed"
+            } else {
+                "updateFailed"
+            }),
+            _ => String::new(),
+        }
+    }
     pub(super) fn updates_panel(&self, cx: &mut Context<Self>) -> Div {
         let ui = &self.backend.updates;
         let mut updates = panel().child(title(self.t("appUpdates"))).child(caption(
@@ -513,7 +552,6 @@ impl Scout {
         if let Some(key) = ui.unavailable {
             updates = updates.child(hint(self.t(key)));
         } else {
-            use crate::backend::Phase;
             let busy = ui.busy();
             updates = updates
                 .child(self.check_card(
@@ -535,39 +573,7 @@ impl Scout {
                         },
                     ),
                 );
-            let state = match ui.phase {
-                Phase::Checking => self.t("checkingUpdates"),
-                #[cfg(not(target_os = "linux"))]
-                Phase::Downloading => {
-                    let (n, len) = ui.progress;
-                    let mut progress = size_label(n, self.ru());
-                    if let Some(total) = len {
-                        progress.push_str(&format!(" / {}", size_label(total, self.ru())));
-                    }
-                    self.t("downloadingUpdate")
-                        .replace("{{progress}}", &progress)
-                }
-                #[cfg(target_os = "linux")]
-                Phase::NoRepository => self.t("aptNotConfigured"),
-                #[cfg(target_os = "linux")]
-                Phase::Held => self.t("aptHeld"),
-                #[cfg(target_os = "linux")]
-                Phase::AuthorizationRequired => self.t("aptAuthorizationRequired"),
-                #[cfg(target_os = "linux")]
-                Phase::RestartRequired => self.t("aptRestart"),
-                Phase::Installing => self.t(if cfg!(target_os = "linux") {
-                    "aptInstalling"
-                } else {
-                    "installingUpdate"
-                }),
-                Phase::Current => self.t("updatesUpToDate"),
-                Phase::Failed => self.t(if cfg!(target_os = "linux") {
-                    "aptFailed"
-                } else {
-                    "updateFailed"
-                }),
-                _ => String::new(),
-            };
+            let state = self.update_status();
             if !state.is_empty() {
                 updates = updates.child(hint(state));
             }
@@ -579,42 +585,20 @@ impl Scout {
                 if let Some(notes) = ui.notes(self.ru()).filter(|s| !s.is_empty()) {
                     updates = updates.child(hint(notes.to_owned()));
                 }
-                if ui.confirm {
-                    updates = updates
-                        .child(hint(
-                            self.t(if cfg!(target_os = "linux") {
-                                "aptConfirm"
-                            } else {
-                                "confirmInstallUpdate"
-                            })
-                            .replace("{{version}}", &version),
-                        ))
-                        .child(
-                            action("update-cancel", self.t("cancel"), false, true).on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    s.backend.updates.confirm = false;
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .child(
-                            action("update-install", self.t("installUpdate"), true, true).on_click(
-                                cx.listener(move |s, _, _, cx| {
-                                    s.backend.install_update(&version);
-                                    cx.notify();
-                                }),
-                            ),
-                        );
-                } else {
-                    updates = updates.child(
-                        action("update-start", self.t("updateNow"), true, true).on_click(
-                            cx.listener(|s, _, _, cx| {
-                                s.backend.updates.confirm = true;
+                updates = updates
+                    .child(hint(self.t(if cfg!(target_os = "linux") {
+                        "aptInstallNotice"
+                    } else {
+                        "installUpdateNotice"
+                    })))
+                    .child(
+                        action("update-install", self.t("installUpdate"), true, true)
+                            .debug_selector(|| "update-install".into())
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.backend.install_update(&version);
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     );
-                }
             }
         }
         let n = self.backend.counts.tracked_giveaways;

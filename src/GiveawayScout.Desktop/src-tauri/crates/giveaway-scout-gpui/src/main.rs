@@ -98,6 +98,7 @@ struct Scout {
     shell: shell::Shell,
     draft: AppSettings,
     prefs: settings::SettingsUi,
+    release_notes: Option<settings::ReleaseNotes>,
     screen: Screen,
     inputs: HashMap<String, Entity<input::TextInput>>,
     focus: FocusHandle,
@@ -207,6 +208,7 @@ impl Scout {
             shell,
             screen,
             prefs,
+            release_notes: None,
             draft,
             focus,
             source_scroll: Default::default(),
@@ -383,7 +385,6 @@ impl Scout {
         true
     }
     fn cancel_settings(&mut self, cx: &mut Context<Self>) {
-        self.backend.updates.confirm = false;
         self.draft = self.backend.settings.clone();
         self.screen = Screen::Home;
         self.inputs.clear();
@@ -416,6 +417,10 @@ impl Scout {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
+        if self.release_notes.is_some() {
+            self.release_notes_key(key, w, cx);
+            return;
+        }
         #[cfg(target_os = "linux")]
         if self.prefs.chromium.is_some() {
             if key == "escape" {
@@ -602,6 +607,9 @@ impl Render for Scout {
             .child(home);
         if modal && !self.modal_ready {
             view = view.child(div().absolute().inset_0().occlude());
+        }
+        if let Some(notes) = &self.release_notes {
+            return view.child(self.release_notes_dialog(notes, w, cx));
         }
         #[cfg(target_os = "linux")]
         if self.prefs.chromium.is_some() {

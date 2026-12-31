@@ -27,6 +27,8 @@ pub enum Phase {
     AuthorizationRequired,
     #[cfg(target_os = "linux")]
     RestartRequired,
+    #[cfg(target_os = "linux")]
+    InstallFailed,
 }
 
 pub(super) struct Check {
@@ -58,7 +60,6 @@ pub struct UpdateUi {
     pub installed_version: String,
     pub phase: Phase,
     pub candidate: Option<UpdateCandidate>,
-    pub confirm: bool,
     pub dismissed: bool,
     #[cfg(not(target_os = "linux"))]
     pub progress: (u64, Option<u64>),
@@ -117,7 +118,6 @@ impl UpdateUi {
             installed_version: version,
             phase: Phase::Idle,
             candidate: None,
-            confirm: false,
             dismissed: false,
             #[cfg(not(target_os = "linux"))]
             progress: (0, None),
@@ -199,7 +199,7 @@ impl UpdateUi {
                     Err(error) => {
                         log::warn!("APT update failed: {error}");
                         self.candidate = None;
-                        Phase::Failed
+                        Phase::InstallFailed
                     }
                 };
             }
@@ -219,7 +219,7 @@ impl UpdateUi {
                 self.phase = Phase::Idle;
                 return true;
             }
-        } else if self.due.is_none_or(|t| Instant::now() >= t) && !self.busy() && !self.confirm {
+        } else if self.due.is_none_or(|t| Instant::now() >= t) && !self.busy() {
             self.check(engine, true);
             return true;
         }
@@ -233,7 +233,6 @@ impl UpdateUi {
         if !current && self.unavailable.is_none() {
             self.phase = Phase::RestartRequired;
             self.candidate = None;
-            self.confirm = false;
             if let Some(version) = apt::package_version() {
                 self.installed_version = version;
             }
@@ -249,7 +248,6 @@ impl UpdateUi {
         };
         self.phase = Phase::Checking;
         self.due = Some(Instant::now() + INTERVAL);
-        self.confirm = false;
         self.generation += 1;
         let epoch = self.generation;
         let monitor = engine.monitor.clone();
@@ -303,6 +301,13 @@ impl Backend {
         }
     }
     pub fn dismiss_update(&mut self) {
+        if self.updates.busy() {
+            return;
+        }
+        if self.demo {
+            self.updates.dismissed = true;
+            return;
+        }
         if let (Some(e), Some(item)) = (&self.engine, &self.updates.candidate)
             && let Err(error) = e.send(Command::Dismiss(item.version.clone()))
         {
@@ -310,9 +315,8 @@ impl Backend {
         }
     }
     pub fn install_update(&mut self, version: &str) {
-        let Some(engine) = &self.engine else { return };
         let ui = &mut self.updates;
-        if !ui.confirm || ui.busy() || ui.unavailable.is_some() || !ui.current_installation() {
+        if ui.busy() || ui.unavailable.is_some() {
             return;
         }
         let Some(item) = ui
@@ -323,10 +327,17 @@ impl Backend {
         else {
             return;
         };
+        if self.demo {
+            ui.phase = Phase::Installing;
+            return;
+        }
+        let Some(engine) = &self.engine else { return };
+        if !ui.current_installation() {
+            return;
+        }
         let Some(worker) = &engine.worker else {
             return;
         };
-        ui.confirm = false;
         let tx = engine.tx.clone();
         let monitor = engine.monitor.clone();
         #[cfg(target_os = "linux")]
@@ -415,6 +426,9 @@ mod tests {
         assert!(!ui.apply(Change::Launched(Err("cancelled".into()))));
         #[cfg(target_os = "linux")]
         assert!(!ui.apply(Change::AptInstalled(Err("failed".into()))));
+        #[cfg(target_os = "linux")]
+        assert_eq!(ui.phase, Phase::InstallFailed);
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(ui.phase, Phase::Failed);
     }
 }

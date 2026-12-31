@@ -437,6 +437,147 @@ fn closing_dirty_settings_asks_before_discard_and_restores_home_focus(cx: &mut T
 
 #[cfg(debug_assertions)]
 #[gpui::test]
+fn banner_precedes_monitoring_and_installs_without_settings(cx: &mut TestAppContext) {
+    use crate::backend::Phase;
+
+    let (view, cx) = window_with_profile(cx, "home", update_profile(true));
+    cx.simulate_resize(size(px(760.), px(600.)));
+    draw(cx);
+    let install = cx.debug_bounds("banner-install").unwrap();
+    let notes = cx.debug_bounds("release-notes").unwrap();
+    let dismiss = cx.debug_bounds("dismiss-update").unwrap();
+    assert!(install.bottom() < cx.debug_bounds("settings").unwrap().top());
+    assert!(install.right() < notes.left() && notes.right() < dismiss.left());
+    assert!(dismiss.right() < px(760.));
+    click(cx, "banner-install");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert!(scout.screen == Screen::Home && scout.release_notes.is_none());
+        assert_eq!(scout.backend.updates.phase, Phase::Installing);
+    });
+    assert!(cx.debug_bounds("banner-install").is_none());
+    click(cx, "dismiss-update");
+    cx.read(|app| assert!(!view.read(app).backend.updates.dismissed));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn notes_are_modal_localized_and_do_not_install_or_dismiss(cx: &mut TestAppContext) {
+    let (view, cx) = window_with_profile(cx, "home", update_profile(true));
+    let before = cx.debug_bounds("settings").unwrap();
+    click(cx, "release-notes");
+    press(cx, "tab ctrl-,");
+    click(cx, "banner-install");
+    cx.read(|app| {
+        let scout = view.read(app);
+        let notes = scout.release_notes.as_ref().unwrap();
+        assert_eq!(notes.text.as_ref(), "Исправления");
+        assert_eq!(
+            notes.version,
+            scout.backend.updates.candidate.as_ref().unwrap().version
+        );
+        assert_eq!(
+            scout.backend.updates.phase,
+            crate::backend::Phase::Available
+        );
+        assert!(scout.screen == Screen::Home);
+    });
+    press(cx, "escape");
+    assert!(cx.debug_bounds("close-notes").is_none());
+    click(cx, "release-notes");
+    click(cx, "close-notes");
+    cx.update(|w, app| {
+        let scout = view.read(app);
+        assert!(scout.release_notes.is_none() && scout.focus.is_focused(w));
+        assert!(!scout.backend.updates.dismissed);
+    });
+    click(cx, "dismiss-update");
+    assert!(cx.debug_bounds("release-notes").is_none());
+    assert!(cx.debug_bounds("banner-install").is_none());
+    assert!(cx.debug_bounds("settings").unwrap().top() < before.top());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn long_notes_scroll_in_a_small_window_and_missing_notes_have_a_fallback(cx: &mut TestAppContext) {
+    let mut profile = update_profile(false);
+    let item = profile.updates.candidate.as_mut().unwrap();
+    item.notes_by_language
+        .insert("en".into(), "Item\n".repeat(150));
+    let (view, cx) = window_with_profile(cx, "home", profile);
+    cx.simulate_resize(size(px(760.), px(600.)));
+    draw(cx);
+    click(cx, "release-notes");
+    let start = cx.debug_bounds("release-notes-scroll").unwrap();
+    press(cx, "end");
+    assert!(cx.debug_bounds("release-notes-scroll").unwrap().top() > start.top());
+    assert!(cx.debug_bounds("close-notes").unwrap().bottom() <= px(600.));
+    click(cx, "close-notes");
+    view.update(cx, |scout, cx| {
+        scout
+            .backend
+            .updates
+            .candidate
+            .as_mut()
+            .unwrap()
+            .notes_by_language
+            .clear();
+        cx.notify();
+    });
+    draw(cx);
+    click(cx, "release-notes");
+    cx.read(|app| {
+        let scout = view.read(app);
+        assert_eq!(
+            scout.release_notes.as_ref().unwrap().text.as_ref(),
+            scout.t("releaseNotesEmpty")
+        );
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn settings_offer_install_immediately_and_hide_it_while_busy(cx: &mut TestAppContext) {
+    let (view, cx) = window_with_profile(cx, "updates", update_profile(false));
+    click(cx, "update-install");
+    cx.read(|app| {
+        assert_eq!(
+            view.read(app).backend.updates.phase,
+            crate::backend::Phase::Installing
+        )
+    });
+    assert!(cx.debug_bounds("update-install").is_none());
+}
+
+#[cfg(debug_assertions)]
+fn update_profile(ru: bool) -> Backend {
+    let mut profile = Backend::demo_profile(ru, false);
+    profile.updates.unavailable = None;
+    profile.updates.phase = crate::backend::Phase::Available;
+    let notes = std::collections::BTreeMap::from([
+        ("ru".to_owned(), "Исправления".to_owned()),
+        ("en".to_owned(), "Fixes".to_owned()),
+    ]);
+    #[cfg(target_os = "linux")]
+    let candidate = serde_json::from_value(serde_json::json!({
+        "version": "2.0.0-1", "sha256": "a".repeat(64), "notes": notes
+    }))
+    .unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let candidate = giveaway_scout_updater::UpdateCandidate {
+        version: "2.0.0".into(),
+        notes: String::new(),
+        notes_by_language: notes,
+        url: "https://example.invalid/setup.exe".parse().unwrap(),
+        signature: String::new(),
+        filename: "setup.exe".into(),
+    };
+    profile.updates.candidate = Some(candidate);
+    profile
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
 fn cleanup_is_enabled_by_default_and_changes_only_on_save(cx: &mut TestAppContext) {
     let (view, cx) = window(cx, "updates", true);
     cx.simulate_resize(size(px(760.), px(600.)));
