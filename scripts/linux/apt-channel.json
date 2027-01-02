@@ -1,0 +1,15 @@
+{
+  "keyring": "7d1a038d9f5532214a2ae0eb636289612604ed314c36a6a75cfbfc2be189b539",
+  "notes": {
+    "en": "- Restored Givee Club checks after the site redesign. Known giveaways keep their history and read status when their links change language.\n- Turn on Steam News to get alerts when developers announce plans to make a free game paid. This source is off by default.\n- Start an update directly from the banner above the monitoring status, or open the changelog separately.\n- Scout can now remove old giveaways automatically while keeping unread notifications.\n- Reduced repeat requests to giveaway sites and improved scrolling in the desktop app.\n- Added experimental Linux desktop and command-line packages for Ubuntu 26.04 x64.",
+    "ru": "- Восстановили проверку Givee Club после обновления сайта. При смене языка ссылки уже известные раздачи сохраняют историю и отметки о прочтении.\n- Включите Steam News, чтобы узнавать, когда разработчики планируют сделать бесплатную игру платной. По умолчанию источник выключен.\n- Обновление можно запустить прямо из уведомления над статусом мониторинга. Список изменений открывается отдельной кнопкой.\n- Scout может автоматически удалять старые раздачи, сохраняя непрочитанные уведомления.\n- Сократили количество повторных запросов к сайтам раздач и улучшили прокрутку в приложении.\n- Добавили экспериментальные пакеты графического и консольного приложений для Ubuntu 26.04 x64."
+  },
+  "primary": "B4C62447974366C1EC282DB9EA233BC04A23C2B9",
+  "sha256": {
+    "giveaway-scout-cli_1.7.0-1_amd64.deb": "49f91c84211b410425942676908aeaf845e21010edd26d91c5914893b4e98972",
+    "giveaway-scout-repository_1.7.0-1_amd64.deb": "fc775f4be9bf29339e93da3f2de1e3aca6c394683a05cad3047cf0158be062f4",
+    "giveaway-scout_1.7.0-1_amd64.deb": "aa4b326ff96996de5f41b517077a1fb023fc084b276b95c4df3be9a75a6eac4c"
+  },
+  "signing": "38CD0C840B89F1909F1898387662759CE95CC4DD",
+  "version": "1.7.0-1"
+}
