@@ -70,13 +70,26 @@ class PagesTests(unittest.TestCase):
             self.assertEqual(output.parent, destination)
             self.assertIn(output.name, self.channel["sha256"])
             urls.append(command[-1])
-            self.assertEqual(command[-1], f"{apt_pages.ROOT}/ubuntu-1.6.0-2/{output.name}")
+            self.assertEqual(command[-1], f"{apt_pages.ROOT}/v1.6.0/{output.name}")
             shutil.copyfile(self.packages / output.name, output)
 
         with patch.object(apt_pages, "subprocess") as transport:
             transport.run.side_effect = download
             pages(pins, destination, "fetch")
         self.assertEqual(len(set(urls)), 3)
+
+    def test_shared_release_tag_keeps_debian_revision_in_package_names_only(self):
+        for version, tag in (("1.7.0-1", "v1.7.0"), ("1.7.0-12", "v1.7.0"), ("2.10.3-1", "v2.10.3")):
+            with self.subTest(version=version):
+                pins = {**self.channel, "version": version}
+                names = {f"{package}_{version}_amd64.deb" for package in (build.GUI, build.CLI, build.REPO)}
+                pins["sha256"] = dict.fromkeys(names, "0" * 64)
+                destination = self.root / f"fetch-{version}"
+                with patch.object(apt_pages, "subprocess") as transport, patch.object(apt_pages, "check_inputs") as check:
+                    apt_pages.fetch(pins, destination)
+                self.assertCountEqual([call.args[0][-1] for call in transport.run.call_args_list],
+                                      [f"{apt_pages.ROOT}/{tag}/{name}" for name in names])
+                check.assert_called_once_with(pins, destination)
 
     def test_pinned_release_and_real_apt_downloads(self):
         fetched = self.root / "downloads"

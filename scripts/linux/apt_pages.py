@@ -100,9 +100,11 @@ def pin(args):
 
 def fetch(channel, directory):
     validate(channel)
+    # Windows and Ubuntu share vX.Y.Z. Only DEB filenames include the Debian revision.
+    version, _ = channel["version"].rsplit("-", 1)
     directory.mkdir()
     for filename in packages(channel):
-        url = f"{ROOT}/ubuntu-{channel['version']}/{filename}"
+        url = f"{ROOT}/v{version}/{filename}"
         subprocess.run(["curl", "--disable", "--fail", "--silent", "--show-error", "--location",
                         "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "4",
                         "--max-time", "300", "--max-filesize", str(LIMIT), "--retry", "2",

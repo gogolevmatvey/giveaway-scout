@@ -3,7 +3,7 @@ Ubuntu 26.04 amd64 release channel
 The archive lives at https://gogolevmatvey.github.io/giveaway-scout/apt/.
 Publishing this workflow replaces the entire project Pages site. Use the
 GitHub Actions source for Pages. Check for an existing site before enabling it.
-Keep the Windows latest release and its upgrade manifests intact.
+Publish Windows and Ubuntu together in one Latest release per app version.
 
 1. Prepare the public installer on Ubuntu.
 
@@ -59,9 +59,14 @@ input. Check the isolated export for one absent primary (sec#) and one usable
 signing subkey (ssb). Never print, commit or upload a secret as an artifact.
 Protect changes to the signing workflow, its scripts and the release pins.
 
-Publish the three accepted DEBs with their exact basenames in a GitHub Release
-tagged ubuntu-$version, alongside the wizard and checksums. Keep that release
-out of the Windows latest route. Review and add the public pins as
+Use the same GitHub Release and source commit for both platforms. For example,
+Ubuntu 1.7.0-1 belongs to v1.7.0. Keep the Debian revision in filenames only.
+Attach the three accepted DEBs, wizard archive and SHA256SUMS alongside the
+Windows installer, signature, update manifests and SHA256SUMS.txt. Include
+both downloads and a shared changelog in the release description. Verify all
+assets before publishing as Latest; do not create a separate Ubuntu release.
+Check the Windows latest update route and the versioned DEB downloads.
+Review and add the public pins as
 scripts/linux/apt-channel.json on main. Run ubuntu-apt.yml from main and check
 the deployed InRelease digest and the anonymous APT download of all three DEBs.
 The workflow ignores scheduled runs until the pins exist. A new snapshot
