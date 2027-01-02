@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Giveaway Scout Setup
+Name[ru]=Установка Giveaway Scout
+Comment=Manage the desktop app, command line and APT updates
+Comment[ru]=Выбор графического приложения, консоли и обновлений через APT
+Exec=/usr/bin/giveaway-scout-setup
+Icon=giveaway-scout-setup
+Terminal=false
+Categories=System;PackageManager;
+Keywords=Giveaway;Scout;Setup;Install;Updates;
+Keywords[ru]=Giveaway;Scout;Установка;Обновления;

@@ -96,6 +96,12 @@ jobs:
         if: matrix.machine == 'x86_64'
         working-directory: src/GiveawayScout.Desktop/src-tauri
         run: cargo clippy --workspace --exclude giveaway-scout --all-targets --locked -- -D warnings
+      - name: Check standalone Ubuntu setup
+        if: runner.os == 'Linux' && matrix.machine == 'x86_64'
+        run: |
+          rustfmt --edition 2024 --check scripts/linux/setup.rs
+          rustc --edition 2024 --test scripts/linux/setup.rs -o "$RUNNER_TEMP/scout-setup-tests"
+          "$RUNNER_TEMP/scout-setup-tests"
       - name: Private D-Bus tests
         if: runner.os == 'Linux' && matrix.machine == 'x86_64'
         run: |
@@ -154,7 +160,7 @@ jobs:
       - name: Check Windows x64 installer languages and resources
         if: inputs.build_packages && runner.os == 'Windows' && matrix.machine == 'x86_64'
         run: node scripts/check-installer-bundle.mjs
-      - name: Package Ubuntu Desktop, Server and component wizard
+      - name: Bundle Ubuntu Desktop and Server components into the setup DEB
         if: inputs.build_packages && runner.os == 'Linux' && matrix.machine == 'x86_64'
         run: |
           version="$(node scripts/ci-artifacts.mjs deb-version)"

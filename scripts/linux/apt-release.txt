@@ -1,6 +1,6 @@
 Ubuntu 26.04 amd64 release channel
 
-The archive lives at https://gogolevmatvey.github.io/giveaway-scout/apt/.
+The APT repository lives at https://gogolevmatvey.github.io/giveaway-scout/apt/.
 Publishing this workflow replaces the entire project Pages site. Use the
 GitHub Actions source for Pages. Check for an existing site before enabling it.
 Publish Windows and Ubuntu together in one Latest release per app version.
@@ -10,18 +10,23 @@ Publish Windows and Ubuntu together in one Latest release per app version.
 Use the release GUI and CLI built from the same commit and the binary
 minimal public export from the dedicated archive key. Match
 both fingerprints and the keyring SHA256 against the publisher's record.
-Use absolute paths and an empty destination that does not exist yet.
+Use absolute paths and a new destination that does not exist yet. Use the
+pinned Rust toolchain: build.py compiles the native setup wizard directly
+with rustc and the standard library. Python is build tooling, not a command
+the user needs to run.
 
     python3 -B scripts/linux/build.py --gui "$gui" --cli "$cli" \
       --version "$version" --output "$packages" --wizard \
       --public-keyring "$keyring" --keyring-sha256 "$keyring_sha256" \
       --primary-fingerprint "$primary" --signing-fingerprint "$signing"
 
-The package version includes a Debian revision, e.g. 1.6.0-1. The installer
-contains the GUI, CLI and repository configuration. Scout can separately
-request Chromium from the Snap Store. Preserve the SHA256 of each DEB,
-the installer archive and the source commit. Never replace published bytes
-for an existing Debian version.
+Use the full Debian version, including its revision, in all four filenames.
+The build directory contains giveaway-scout-setup_${version}_amd64.deb and
+three matching DEBs for the GUI, CLI and repository configuration. The setup
+package contains byte-identical copies of those three DEBs. The wizard does
+not install Chromium; Scout can request it separately from the Snap Store.
+Retain the source commit and SHA-256 of all four files. Never replace
+published bytes for an existing Debian version.
 
 2. Verify before selecting a release.
 
@@ -34,6 +39,8 @@ retention, CLI service and behavior with and without Chromium Snap.
 Save screenshots and logs. Keep test channels and private keys out of Pages.
 
 Record the approved hashes locally using the same checkout as the installer.
+Keep all four DEBs together for pinning. Check setup_sha256 against the
+accepted installer and the sha256 entries against the three components.
 Optional --notes-en FILE and --notes-ru FILE supply plain UTF-8 release notes.
 
     python3 -B scripts/linux/apt_pages.py --channel "$new_pins" --packages "$packages" \
@@ -60,15 +67,28 @@ signing subkey (ssb). Never print, commit or upload a secret as an artifact.
 Protect changes to the signing workflow, its scripts and the release pins.
 
 Use the same GitHub Release and source commit for both platforms. For example,
-Ubuntu 1.7.0-1 belongs to v1.7.0. Keep the Debian revision in filenames only.
-Attach the three accepted DEBs, wizard archive and SHA256SUMS alongside the
-Windows installer, signature, update manifests and SHA256SUMS.txt. Include
-both downloads and a shared changelog in the release description. Verify all
-assets before publishing as Latest; do not create a separate Ubuntu release.
-Check the Windows latest update route and the versioned DEB downloads.
-Review and add the public pins as
-scripts/linux/apt-channel.json on main. Run ubuntu-apt.yml from main and check
-the deployed InRelease digest and the anonymous APT download of all three DEBs.
+giveaway-scout-setup_1.7.0-1_amd64.deb belongs to v1.7.0. Attach only this
+setup DEB for Ubuntu alongside the Windows installer, signature, update
+manifests and SHA256SUMS.txt. Do not attach the component DEBs or a separate
+Linux archive. Use the heading "Linux x64 (.deb)" for the DEB download, not
+the name of the test distribution. Include both downloads and a shared
+English changelog in the release description. Show the final release text
+to the owner and get explicit approval before publishing or editing it.
+Verify all assets before publishing as Latest.
+
+Check the Windows latest update route and anonymously download the setup
+DEB from the versioned release. Rehearse the same fetch used by Pages
+with a new destination:
+
+    python3 -B scripts/linux/apt_pages.py --channel "$new_pins" --packages "$fetched" fetch
+
+With setup_sha256, fetch downloads only the setup DEB, verifies its hash
+and extracts the three pinned component packages for the APT pool. The
+setup DEB itself is not part of that pool. Older pins without setup_sha256
+still refer to the three individual release assets for that older version.
+Review and add the public pins as scripts/linux/apt-channel.json on main.
+Run ubuntu-apt.yml from main. Check the deployed InRelease digest and the
+anonymous APT download of all three DEBs.
 The workflow ignores scheduled runs until the pins exist. A new snapshot
 replaces the preceding pool. Refresh cached lists after a version change.
 

@@ -105,16 +105,22 @@ export function ubuntuCandidateVersion(version, env=process.env) {
   return `${version}~test.${env.GITHUB_RUN_NUMBER}.${env.GITHUB_RUN_ATTEMPT}`;
 }
 
+function ubuntuComponents(version) {
+  return ['giveaway-scout', 'giveaway-scout-cli'].map(name=>`${name}_${version}_amd64.deb`);
+}
+
 export function ubuntuPackages(directory, version, {wizard=false}={}) {
-  const expected = ['giveaway-scout', 'giveaway-scout-cli'].map(name=>`${name}_${version}_amd64.deb`);
+  assert(fs.lstatSync(directory).isDirectory(), 'Expected a real Ubuntu package directory');
+  const expected = ubuntuComponents(version);
+  const setup = `giveaway-scout-setup_${version}_amd64.deb`;
+  if (wizard) expected.push(setup);
   const contents = fs.readdirSync(directory);
-  if (wizard) expected.push(`giveaway-scout_${version}_amd64.tar.xz`);
   assert.deepEqual(contents.sort(), [...expected].sort(), 'Unexpected Ubuntu release files');
-  return expected.map(name=>{
-    const file = path.join(directory, name);
-    assert(fs.lstatSync(file).isFile(), 'Ubuntu artifact must be a regular file');
-    return file;
-  });
+  for (const name of expected) {
+    assert(fs.lstatSync(path.join(directory,name)).isFile(), 'Ubuntu artifact must be a regular file');
+  }
+  // CI builds both component packages but distributes only the installer that contains them.
+  return (wizard ? [setup] : expected).map(name=>path.join(directory,name));
 }
 
 function ubuntuMetadata(deb, version) {
@@ -158,8 +164,12 @@ export function collect(id) {
     files = [executable, onlyPackage(path.join(release,'bundle/nsis'),'.exe'), cli];
   } else {
     debVersion = ubuntuCandidateVersion(verified.version);
-    files = ubuntuPackages(path.join(release,'bundle/deb'),debVersion,{wizard:true});
-    abi = files.filter(file=>file.endsWith('.deb')).map(file=>ubuntuMetadata(file, debVersion));
+    const directory = path.join(release,'bundle/deb');
+    files = ubuntuPackages(directory,debVersion,{wizard:true});
+    for (const [field,expected] of [['Package','giveaway-scout-setup'],['Version',debVersion],['Architecture','amd64']]) {
+      assert.equal(command('dpkg-deb',['--field',files[0],field]), expected, `Setup DEB ${field} mismatch`);
+    }
+    abi = ubuntuComponents(debVersion).map(name=>ubuntuMetadata(path.join(directory,name),debVersion));
   }
   const output = path.join(project,'artifacts/internal',id);
   assert(!fs.existsSync(output),'Refusing to replace an existing artifact directory');

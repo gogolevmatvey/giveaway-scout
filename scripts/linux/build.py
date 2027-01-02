@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Ubuntu DEBs and an optional component wizard.
+"""Build Ubuntu DEBs and a native single-file component installer.
 
 Run after a locked release build on Ubuntu 26.04, passing the two Linux executables.
 Example:
@@ -18,7 +18,7 @@ The optional Chromium Snap is managed outside APT. This script never installs or
 import argparse
 import hashlib
 import importlib.util
-import json
+import io
 import os
 import re
 from pathlib import Path
@@ -41,6 +41,7 @@ spec.loader.exec_module(repository)
 GUI = repository.PACKAGE
 CLI = GUI + "-cli"
 REPO = repository.REPOSITORY
+SETUP = GUI + "-setup"
 KEYRING = repository.KEYRING
 PUBLIC_APT_URL = repository.PUBLIC_APT_URL
 PUBLIC_APT_UID = "Giveaway Scout Archive Signing Key"
@@ -78,6 +79,8 @@ def dependencies(executable, package, temporary, sysroot=None):
                    if line.startswith("shlibs:Depends=")), "")
     if not linked:
         raise ValueError(f"No native library dependencies found for {package}")
+    if package == SETUP:
+        return f"{linked}, apt, coreutils"
     # Both binaries run their embedded Chromium helper using /usr/bin/python3.
     packages = [linked, "ca-certificates", "python3"]
     if package == GUI:
@@ -236,28 +239,97 @@ def repository_deb(directory, url, key, version, arch, *, output_dir=None):
     return output
 
 
-def archive(directory, debs, version, arch, apt_url=None):
-    prefix = f"{GUI}_{version}_{arch}"
-    with tempfile.TemporaryDirectory(prefix="scout-wizard-") as work:
+def setup_channel_hashes(package, arch, url):
+    """Pin the two installed channel files as well as their containing DEB."""
+    if package.stat().st_size > 256 * 1024:
+        raise ValueError("Unexpected repository package size")
+    with subprocess.Popen(["dpkg-deb", "--fsys-tarfile", str(package)], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc:
+        data = proc.stdout.read(512 * 1024 + 1)
+        proc.stdout.close()
+        if proc.wait(timeout=10) or len(data) > 512 * 1024:
+            raise ValueError("Invalid repository data")
+    source = repository.repository_source(url, arch)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        files = [m for m in archive if not m.isdir()]
+        if (len(files) != 2 or not all(m.isfile() for m in files)
+                or {m.name for m in files} != {"./etc/apt/sources.list.d/giveaway-scout.sources",
+                                               f"./usr/share/keyrings/{KEYRING}"}):
+            raise ValueError("Invalid repository file set")
+        if archive.extractfile("./etc/apt/sources.list.d/giveaway-scout.sources").read() != source:
+            raise ValueError("Unexpected repository source")
+        key = archive.extractfile(f"./usr/share/keyrings/{KEYRING}").read()
+    if url == PUBLIC_APT_URL:
+        repository.check_repository_deb(package, "resolute", arch, key)
+    return hashlib.sha256(source).hexdigest(), hashlib.sha256(key).hexdigest()
+
+
+def setup_deb(directory, debs, version, arch, apt_url=None):
+    """Wrap existing, byte-identical components. No maintainer scripts or nested APT transaction."""
+    if not re.fullmatch(r"[0-9][0-9A-Za-z.+:~\-]*", version) or arch not in repository.MACHINES:
+        raise ValueError("Invalid setup version or architecture")
+    output = directory / f"{SETUP}_{version}_{arch}.deb"
+    if os.path.lexists(output):
+        raise ValueError("Refusing to overwrite an existing setup package")
+    with tempfile.TemporaryDirectory(prefix="scout-setup-") as work:
+        temp = Path(work)
+        stage = temp / SETUP
         if apt_url:
+            validate_test_url(apt_url)
             key = (directory / "apt-test" / KEYRING).read_bytes()
-            debs = [*debs, repository_deb(Path(work), apt_url, key, version, arch)]
-        hashes = {path.name: repository.digest(path) for path in debs}
-        manifest = Path(work) / "packages.json"
-        manifest.write_text(json.dumps(hashes, indent=2, sort_keys=True) + "\n")
-        # Normalize the shebang even when packaging from a Windows checkout.
-        wizard = Path(work) / "install.py"
-        wizard.write_text((HERE / wizard.name).read_text())
-        with tarfile.open(directory / f"{prefix}.tar.xz", "x:xz", preset=1) as bundle:
-            for path in [*debs, wizard, HERE / "service.txt", manifest]:
-                info = bundle.gettarinfo(str(path), arcname=f"{prefix}/{path.name}")
-                info.mode = 0o755 if path.name == "install.py" else 0o644
-                info.uid = info.gid = 0
-                info.uname = info.gname = "root"
-                if "SOURCE_DATE_EPOCH" in os.environ:
-                    info.mtime = int(os.environ["SOURCE_DATE_EPOCH"])
-                with path.open("rb") as stream:
-                    bundle.addfile(info, stream)
+            debs = [*debs, repository_deb(temp, apt_url, key, version, arch)]
+        packages = {}
+        for path in debs:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("Expected regular component packages")
+            name, actual_version, actual_arch = repository.inspect_package(path)
+            if (name in packages or name not in (GUI, CLI, REPO) or actual_version != version or actual_arch != arch
+                    or path.name != f"{name}_{version}_{arch}.deb"):
+                raise ValueError(f"Unexpected component: {path.name}")
+            dest = stage / "usr/lib" / SETUP / "packages" / path.name
+            copy(path, dest)
+            packages[name] = dest
+        if not {GUI, CLI} <= packages.keys():
+            raise ValueError("Setup requires the desktop and CLI packages")
+        source_hash, key_hash = ("", "")
+        if REPO in packages:
+            source_hash, key_hash = setup_channel_hashes(packages[REPO], arch, apt_url or PUBLIC_APT_URL)
+        env = dict(os.environ, SCOUT_SETUP_VERSION=version, SCOUT_SETUP_ARCH=arch,
+                   SCOUT_SETUP_GUI=repository.digest(packages[GUI]), SCOUT_SETUP_CLI=repository.digest(packages[CLI]),
+                   SCOUT_SETUP_REPO=repository.digest(packages[REPO]) if REPO in packages else "",
+                   SCOUT_SETUP_SOURCE=source_hash, SCOUT_SETUP_KEY=key_hash,
+                   SCOUT_SETUP_TEST="1" if apt_url else "0")
+        exe = stage / "usr/bin" / SETUP
+        exe.parent.mkdir(parents=True)
+        repository.run(["rustc", "--edition=2024", "-Dwarnings", "-C", "opt-level=s", "-C", "strip=symbols",
+                        "--remap-path-prefix", f"{HERE}=scripts/linux", str(HERE / "setup.rs"), "-o", str(exe)],
+                       env=env, cwd=RUST)
+        exe.chmod(0o755)
+        repository.run([str(exe), "--check"])
+        share = stage / "usr/share"
+        desktop = "com.giveawayscout.setup.desktop"
+        copy(HERE / desktop, share / "applications" / desktop)
+        copy(RUST / "icons/128x128.png", share / "icons/hicolor/128x128/apps" / f"{SETUP}.png")
+        copy(PROJECT / "LICENSE", share / "doc" / SETUP / "copyright")
+        control = stage / "DEBIAN/control"
+        control.parent.mkdir()
+        control.write_text(
+            f"Package: {SETUP}\nVersion: {version}\nArchitecture: {arch}\n"
+            "Maintainer: Giveaway Scout <gogolevmatvey@users.noreply.github.com>\n"
+            "Section: utils\nPriority: optional\nHomepage: https://github.com/gogolevmatvey/giveaway-scout\n"
+            f"Depends: {dependencies(exe, SETUP, temp)}\nRecommends: zenity, pkexec, sudo\n"
+            "Description: Giveaway Scout Setup\n"
+            " After installation, open Giveaway Scout Setup from the applications menu\n"
+            " to choose the desktop app, the command line or both.\n"
+            " For servers, run giveaway-scout-setup --terminal.\n", encoding="utf-8")
+        control.chmod(0o644)
+        for folder in stage.rglob("*"):
+            if folder.is_dir():
+                folder.chmod(0o755)
+        # The nested DEBs are already compressed.
+        repository.run(["dpkg-deb", "--root-owner-group", "--threads-max=1", "-Zzstd", "-z1",
+                        "--build", str(stage), str(output)])
+    return output
 
 
 def make_test_repo(debs, destination, previous=None, notes_en=None, notes_ru=None):
@@ -339,7 +411,7 @@ def build(args):
                 repository.check_repository_deb(channel, "resolute", arch, public_key)
                 apps.append(channel)
         if args.wizard or apt_url or stable:
-            archive(stage, apps, args.version, arch, apt_url)
+            setup_deb(stage, apps, args.version, arch, apt_url)
         directory.mkdir()
         os.replace(stage, directory)
     return directory
@@ -351,7 +423,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--gui", required=True, type=Path)
     parser.add_argument("--cli", required=True, type=Path)
-    parser.add_argument("--wizard", action="store_true", help="Create a desktop and CLI installer archive")
+    parser.add_argument("--wizard", action="store_true", help="Create a single native setup DEB")
     parser.add_argument("--local-test-repo", action="store_true", help="Create a short-lived local APT snapshot")
     parser.add_argument("--apt-url", help="Offer this test snapshot in the wizard using its generated public key")
     parser.add_argument("--public-keyring", type=Path, help="Stable wizard: minimal binary public GnuPG export")

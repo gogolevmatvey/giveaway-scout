@@ -1,8 +1,21 @@
-Giveaway Scout for Ubuntu 26.04 LTS
+Giveaway Scout for Linux (DEB / APT)
 
-To run the installer in a terminal, open the extracted directory and run
-python3 install.py --terminal
-For the graphical checklist, run python3 install.py on the desktop.
+Download the single giveaway-scout-setup DEB for your architecture.
+Double-click the DEB and install it with your system's package installer.
+Then open Giveaway Scout Setup from the applications menu.
+
+For terminal installation, open the download directory and use the exact filename
+of your download in the first command. For example:
+
+sudo apt install --no-install-recommends ./giveaway-scout-setup_1.7.0-1_amd64.deb
+giveaway-scout-setup --terminal
+
+Installing the DEB installs the wizard, not the monitoring service. Run the
+wizard as your regular user. Choose the desktop app, the CLI or both and,
+if offered, the signed APT update channel. Review the selection and confirm.
+The graphical wizard uses Zenity and pkexec. The DEB packages and APT
+channel have been tested on Ubuntu 26.04 x64.
+
 Scout uses Chromium Snap in headless mode for Fanatical and for checking
 individual Epic Games Store links from other sources. The regular Epic feed
 works without a browser. The wizard leaves Chromium untouched. Scout uses
@@ -27,12 +40,27 @@ For a server that must keep monitoring after logout, an administrator can opt
 in to systemd user lingering using loginctl enable-linger USERNAME. This affects
 all user services for that account. The installer does not change it.
 
-Giveaway Scout для Ubuntu 26.04 LTS
+Giveaway Scout для Linux (DEB / APT)
 
-Распакуйте архив и выполните python3 install.py. На сервере можно запустить
-python3 install.py --terminal. Для Fanatical и проверки ссылок на Epic Games
-Store из других источников Scout использует Chromium из Snap без открытия
-окна. Обычная лента Epic работает без браузера. Мастер установки оставляет
+Скачайте один DEB-пакет giveaway-scout-setup для своей архитектуры.
+Дважды щёлкните по файлу и установите его с помощью системного установщика
+пакетов. В меню приложений откройте «Установка Giveaway Scout».
+
+Для установки в терминале перейдите в каталог загрузки. В первой команде укажите
+точное имя скачанного файла, например:
+
+sudo apt install --no-install-recommends ./giveaway-scout-setup_1.7.0-1_amd64.deb
+giveaway-scout-setup --terminal
+
+DEB устанавливает мастер, а не службу мониторинга. Запустите мастер от имени
+обычного пользователя. Выберите графическое приложение, консольное или оба.
+Если доступен канал обновлений через APT, его можно подключить отдельно.
+Проверьте выбор и подтвердите установку. Графический мастер использует Zenity
+и pkexec. Пакеты DEB и канал APT проверены на Ubuntu 26.04 x64.
+
+Для Fanatical и проверки ссылок на Epic Games Store из других источников
+Scout использует Chromium из Snap без открытия окна. Обычная лента Epic
+работает без браузера. Мастер установки оставляет
 уже установленный Chromium без изменений. Если браузера нет, установите его
 отдельно командой giveaway-scout-cli browser install --confirm или
 sudo snap install chromium. Графический сеанс для этого не требуется.

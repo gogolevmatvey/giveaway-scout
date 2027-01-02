@@ -69,7 +69,7 @@ test('CI builds GPUI for NSIS and Ubuntu DEBs, with no packaging on ARM64',()=>{
   assert.match(workflow,/cargo check --locked -p giveaway-scout-gpui -p giveaway-scout-cli/);
   assert.match(workflow,/cargo build --locked --release -p giveaway-scout-gpui -p giveaway-scout-cli/);
   assert.match(workflow,/tauri bundle --bundles nsis --no-binary-patching .*components-bundle\.conf\.json/);
-  assert.match(workflow,/scripts\/linux\/build\.py/);
+  assert.match(workflow,/scripts\/linux\/build\.py --wizard/);
   assert.match(workflow,/version="\$\(node scripts\/ci-artifacts\.mjs deb-version\)"/);
   assert.match(workflow,/--version "\$version" --output "\$CARGO_TARGET_DIR\/release\/bundle\/deb"/);
   for (const step of workflow.split(/^      - /m).slice(1)) {
@@ -77,6 +77,15 @@ test('CI builds GPUI for NSIS and Ubuntu DEBs, with no packaging on ARM64',()=>{
       assert.match(step,/if: inputs\.build_packages .*matrix\.machine == 'x86_64'/);
     }
   }
+});
+test('Ubuntu CI checks the standalone Rust installer before Python packaging tests',()=>{
+  const workflow=fs.readFileSync(new URL('../.github/workflows/desktop-candidate.yml',import.meta.url),'utf8');
+  const step=workflow.split(/^      - /m).find(text=>text.includes('rustc --edition 2024 --test scripts/linux/setup.rs'));
+  assert.match(step,/if: runner\.os == 'Linux' && matrix\.machine == 'x86_64'/);
+  assert.ok(step.includes('rustfmt --edition 2024 --check scripts/linux/setup.rs'));
+  assert.ok(step.includes('rustc --edition 2024 --test scripts/linux/setup.rs -o "$RUNNER_TEMP/scout-setup-tests"'));
+  assert.match(step,/^\s*"\$RUNNER_TEMP\/scout-setup-tests"\s*$/m);
+  assert.ok(workflow.indexOf(step)<workflow.indexOf('scripts/linux/test_packages.py'));
 });
 test('Ubuntu x64 tests Fanatical with Chromium Snap and Chrome before packaging',()=>{
   const workflow=fs.readFileSync(new URL('../.github/workflows/desktop-candidate.yml',import.meta.url),'utf8');
@@ -118,7 +127,7 @@ test('Ubuntu CI package versions distinguish new runs and retries',()=>{
   assert.equal(result.status,0,result.stderr);
   assert.equal(result.stdout.trim(),app.version+'~test.42.2');
 });
-test('Ubuntu candidates allow only the matching app DEBs and wizard archive',()=>{
+test('Ubuntu CI validates both app DEBs but exports only the matching setup DEB',()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'giveaway-scout-debs-'));
   try {
     const version='1.5.0~test.42.2';
@@ -130,17 +139,40 @@ test('Ubuntu candidates allow only the matching app DEBs and wizard archive',()=
     assert.deepEqual(ubuntuPackages(root,version),[gui,cli]);
     assert.throws(()=>ubuntuPackages(root,'1.5.0'));
     assert.throws(()=>ubuntuPackages(root,'1.5.0~test.42.1'));
-    const wizard=path.join(root,`giveaway-scout_${version}_amd64.tar.xz`);
-    const wpe=path.join(root,'giveaway-scout-wpe_2.54.6-2_amd64.deb');
+    const wizard=path.join(root,`giveaway-scout-setup_${version}_amd64.deb`);
     assert.throws(()=>ubuntuPackages(root,version,{wizard:true}));
     fs.writeFileSync(wizard,'fixture');
-    assert.deepEqual(ubuntuPackages(root,version,{wizard:true}),[gui,cli,wizard]);
-    fs.writeFileSync(wpe,'fixture');
-    assert.throws(()=>ubuntuPackages(root,version,{wizard:true}));
-    fs.unlinkSync(wpe);
-    fs.unlinkSync(wizard);
-    fs.writeFileSync(path.join(root,`giveaway-scout_${version}_arm64.deb`),'fixture');
+    assert.deepEqual(ubuntuPackages(root,version,{wizard:true}),[wizard]);
     assert.throws(()=>ubuntuPackages(root,version));
+    for (const extra of [
+      'giveaway-scout-wpe_2.54.6-2_amd64.deb', `giveaway-scout_${version}_amd64.tar.xz`,
+      `giveaway-scout-repository_${version}_amd64.deb`, `giveaway-scout-setup_${version}_arm64.deb`,
+      'giveaway-scout-setup_1.5.0~test.42.1_amd64.deb', 'install.py',
+    ]) {
+      const file=path.join(root,extra);
+      fs.writeFileSync(file,'fixture');
+      assert.throws(()=>ubuntuPackages(root,version,{wizard:true}),/Unexpected Ubuntu release files/);
+      fs.unlinkSync(file);
+    }
+    for (const file of [gui,cli,wizard]) {
+      fs.unlinkSync(file);
+      assert.throws(()=>ubuntuPackages(root,version,{wizard:true}),/Unexpected Ubuntu release files/);
+      fs.mkdirSync(file);
+      assert.throws(()=>ubuntuPackages(root,version,{wizard:true}),/regular file/);
+      fs.rmdirSync(file);
+      fs.writeFileSync(file,'fixture');
+    }
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
+test('Ubuntu setup uses the full Debian revision for a stable candidate',()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'giveaway-scout-debs-'));
+  try {
+    const version='1.7.0-2';
+    for (const component of ['giveaway-scout','giveaway-scout-cli','giveaway-scout-setup']) {
+      fs.writeFileSync(path.join(root,`${component}_${version}_amd64.deb`),'fixture');
+    }
+    assert.deepEqual(ubuntuPackages(root,version,{wizard:true}),[path.join(root,'giveaway-scout-setup_1.7.0-2_amd64.deb')]);
+    assert.throws(()=>ubuntuPackages(root,'1.7.0',{wizard:true}));
   } finally { fs.rmSync(root,{recursive:true,force:true}); }
 });
 test('artifact allowlist rejects absent and ambiguous package outputs',()=>{
