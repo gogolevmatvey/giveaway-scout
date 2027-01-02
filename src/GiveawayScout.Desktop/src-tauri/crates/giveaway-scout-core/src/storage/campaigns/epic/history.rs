@@ -266,15 +266,7 @@ pub(in crate::storage::campaigns) fn retains(
         return false;
     }
     if direct.is_none() && resolved_slug.is_none() {
-        // A locale switch does not change the numeric Givee Club event ID.
-        return item.url == previous_url
-            || (item.source == GiveawaySource::GiveeClub
-                && crate::known_destination(previous_url)
-                    .zip(crate::known_destination(&item.url))
-                    .is_some_and(|(previous, current)| {
-                        previous.origin_source == Some(GiveawaySource::GiveeClub)
-                            && previous.key == current.key
-                    }));
+        return super::super::same_listing_url(item, previous_url);
     }
     direct.as_deref().is_none_or(|value| value == slug)
         && resolved_slug.as_deref().is_none_or(|value| value == slug)

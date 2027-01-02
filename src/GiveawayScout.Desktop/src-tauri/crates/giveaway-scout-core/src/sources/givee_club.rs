@@ -1,6 +1,9 @@
+use std::collections::HashSet;
+
 use scraper::{Html, Selector};
 use url::Url;
 
+use crate::campaign_identity::givee_event_id;
 use crate::models::{GameStore, GiveawayItem, GiveawayKind, GiveawaySource};
 
 use super::{SourceParseError, item_url, normalize_text};
@@ -9,18 +12,20 @@ pub const GIVEE_CLUB_FEED_URL: &str = "https://givee.club/ru";
 
 pub fn parse_givee_club(html: &str) -> Result<Vec<GiveawayItem>, SourceParseError> {
     let document = Html::parse_document(html);
-    let card_selector = selector(".event-card");
-    if document.select(&card_selector).next().is_none() {
-        return Err(SourceParseError::UnrecognizedFeed { feed: "Givee Club" });
-    }
-    let title_selector = selector(".event-title");
-    let icon_selector = selector(".event-type-icon");
-    let details_selector = selector(".event-type-label");
-    let steam_selector = selector(".event-platform-steam");
-    let epic_selector = selector(".event-platform-epicgames");
-    let gog_selector = selector(".event-platform-gog");
+    // The featured carousel and its navigation repeat links from the catalog.
+    let card_selector = selector(".giveaway-card, .event-card");
+    let title_selector = selector(".card-game-name, .event-title");
+    let raffle_selector =
+        selector(".event-mark use[href$='#gv-raffle'], .event-type-icon[class*='raffle' i]");
+    let details_selector = selector(".event-mark-copy, .event-type-label");
+    // Key giveaways have only the platform icon, not a store badge. Icons in
+    // requirements (e.g. a Steam task for a GOG key) don't identify the store.
+    let epic_selector = platform_selector("epicgames");
+    let steam_selector = platform_selector("steam");
+    let gog_selector = platform_selector("gog");
     let base_url = Url::parse(GIVEE_CLUB_FEED_URL).expect("Givee Club feed URL is valid");
     let mut items = Vec::new();
+    let mut seen = HashSet::new();
 
     for card in document.select(&card_selector) {
         let relative_url = card
@@ -39,18 +44,23 @@ pub fn parse_givee_club(html: &str) -> Result<Vec<GiveawayItem>, SourceParseErro
                 feed: "Givee Club",
                 field: "title",
             })?;
-        let is_raffle = card
-            .select(&icon_selector)
-            .next()
-            .and_then(|element| element.value().attr("class"))
-            .is_some_and(|classes| classes.to_ascii_lowercase().contains("raffle"));
         let url = item_url(&base_url, relative_url, "Givee Club")?;
+        let id = givee_event_id(&url).ok_or_else(|| SourceParseError::InvalidData {
+            feed: "Givee Club",
+            message: "expected a Givee Club event link".to_owned(),
+        })?;
+        if !seen.insert(id) {
+            continue;
+        }
+        let is_raffle = card.value().classes().any(|name| name == "card-raffle")
+            || card.select(&raffle_selector).next().is_some();
 
         items.push(GiveawayItem {
             source: GiveawaySource::GiveeClub,
             mobile_platforms: Default::default(),
             is_dlc: false,
-            source_id: relative_url.trim_matches('/').to_owned(),
+            // Keep the tracking key used before the site added /ru/ to hrefs.
+            source_id: format!("event/{id}"),
             store: if card.select(&epic_selector).next().is_some() {
                 GameStore::EpicGames
             } else if card.select(&steam_selector).next().is_some() {
@@ -74,7 +84,17 @@ pub fn parse_givee_club(html: &str) -> Result<Vec<GiveawayItem>, SourceParseErro
         });
     }
 
+    if items.is_empty() {
+        return Err(SourceParseError::UnrecognizedFeed { feed: "Givee Club" });
+    }
     Ok(items)
+}
+
+fn platform_selector(platform: &str) -> Selector {
+    selector(&format!(
+        ".card-header-line .gv-icon-platforms use[href$='#gv-{platform}'], \
+         .store-badge.store-{platform}, .event-platform-{platform}"
+    ))
 }
 
 fn selector(value: &str) -> Selector {

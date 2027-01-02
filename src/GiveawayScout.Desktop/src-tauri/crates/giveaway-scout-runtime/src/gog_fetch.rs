@@ -12,7 +12,9 @@ use serde_json::Value;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use tokio::sync::Mutex;
 
-use crate::epic_regions::{RegionFuture, lookup_client, read_bounded, source_destination};
+use crate::epic_regions::{
+    RegionFuture, givee_reward_links, lookup_client, read_bounded, source_destination,
+};
 
 const HOME: &str = "https://www.gog.com/en";
 const MAX_HOME_BYTES: usize = 3 * 1024 * 1024;
@@ -127,7 +129,7 @@ fn givee_event(html: &str) -> Option<String> {
     // The product in the reward column can also be advertised by an
     // independent key distribution. Inspect the event instructions separately.
     let doc = Html::parse_document(html);
-    let links = Selector::parse("#event .content-links a[href]").unwrap();
+    let links = givee_reward_links();
     let mut product = None;
     for anchor in doc.select(&links) {
         let slug = gog_store_product_slug(anchor.value().attr("href")?)?;
@@ -137,10 +139,19 @@ fn givee_event(html: &str) -> Option<String> {
         product = Some(slug);
     }
     let product = product?;
-    let instructions = Selector::parse("#event .event-description a[href]").unwrap();
+    let instructions = Selector::parse(
+        "#event .event-description a[href], main.event-main .task-workspace .external-instructions a[href]",
+    ).unwrap();
+    // Archived direct-to-library events lose their action link. Only accept
+    // the dedicated GOG library instructions on an explicitly ended event;
+    // a product link or a generic GOG badge alone is not redemption evidence.
+    let mut links = doc.select(&instructions).peekable();
+    if links.peek().is_none() {
+        return archived_gog_library(&doc).then_some(product);
+    }
     let mut direct = false;
     let mut separate = false;
-    for anchor in doc.select(&instructions) {
+    for anchor in links {
         let href = anchor.value().attr("href")?.trim();
         if href.starts_with('#') {
             continue;
@@ -174,6 +185,16 @@ fn givee_event(html: &str) -> Option<String> {
         (false, true) => Some(String::new()),
         _ => None,
     }
+}
+
+fn archived_gog_library(doc: &Html) -> bool {
+    let guide = Selector::parse(
+        "main.event-main .event-ended-note[data-event-status]:not([hidden]) ~ .event-layout \
+         .task-workspace .external-instructions .instruction-image \
+         img[src^='https://givee.club/assets/user/images/howto/gog/giveaway-library/']",
+    )
+    .unwrap();
+    doc.select(&guide).next().is_some()
 }
 
 fn one<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
@@ -276,6 +297,66 @@ mod tests {
         ] {
             assert_eq!(gamer_power_link(link).as_deref(), Some(""));
         }
+    }
+
+    #[test]
+    fn givee_catalog_reward_still_requires_matching_redemption_instructions() {
+        let html = format!(
+            r#"<main class="event-main">
+                <aside class="reward-card">
+                  <div class="reward-links"><a href="{PRODUCT}">GOG</a></div>
+                </aside>
+                <section class="task-workspace">
+                  <div class="external-instructions"><li class="external-action">
+                    <a class="external-cta" href="https://www.gog.com/game/memoria">Open</a>
+                  </li></div>
+                </section>
+                <aside class="neighbor-events"><a href="https://www.gog.com/game/other">Other</a></aside>
+            </main>"#
+        );
+        assert_eq!(givee_event(&html).as_deref(), Some("memoria"));
+        assert_eq!(
+            givee_event(&html.replace("game/memoria\">Open", "game/other\">Open")),
+            None
+        );
+        assert_eq!(
+            givee_event(&html.replace("external-instructions", "unrelated")),
+            None
+        );
+        let keys = html.replace(
+            "https://www.gog.com/game/memoria",
+            "https://publisher.example/keys",
+        );
+        assert_eq!(givee_event(&keys).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn archived_givee_gog_library_instructions_are_not_a_generic_key_offer() {
+        let html = format!(
+            r#"<main class="event-main">
+                <p class="event-ended-note" data-event-status>Ended</p>
+                <div class="event-layout">
+                  <aside class="reward-card"><div class="reward-links"><a href="{PRODUCT}">GOG</a></div></aside>
+                  <section class="task-workspace"><div class="external-instructions">
+                    <span class="instruction-image"><img src="https://givee.club/assets/user/images/howto/gog/giveaway-library/en.gif"></span>
+                  </div></section>
+                </div>
+            </main>"#
+        );
+        assert_eq!(givee_event(&html).as_deref(), Some("memoria"));
+        assert_eq!(
+            givee_event(&html.replace("giveaway-library", "redeem")),
+            None
+        );
+        assert_eq!(
+            givee_event(&html.replace("data-event-status", "data-event-status hidden")),
+            None
+        );
+        let separate = html.replace(
+            "</span>",
+            r#"</span><a href="https://publisher.example/keys">Keys</a>"#,
+        );
+        assert_eq!(givee_event(&separate).as_deref(), Some(""));
     }
 
     #[test]

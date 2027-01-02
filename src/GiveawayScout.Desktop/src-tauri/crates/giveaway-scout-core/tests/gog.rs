@@ -70,6 +70,28 @@ fn banner() -> GogOffer {
 }
 
 #[test]
+fn localized_givee_link_keeps_an_existing_gog_pair() {
+    let mut db = Database::open_in_memory().unwrap();
+    setup(&db);
+    verify(&db, Some(&banner()));
+    assert_eq!(ingest(&mut db, GamerPower), 1);
+    assert_eq!(ingest(&mut db, GiveeClub), 0);
+    let id = db.notifications().unwrap()[0].id.clone();
+    db.mark_notification_read(&id).unwrap();
+    let mut localized = post(GiveeClub);
+    localized.url = "https://givee.club/ru/event/1555".into();
+    let result = db
+        .process_discovered_items(&[localized], &[GiveeClub])
+        .unwrap();
+    assert!(result.new_items.is_empty());
+    let history = db.notifications().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, id);
+    assert_eq!(history[0].detected_sources.len(), 2);
+    assert!(history[0].read_at_utc.is_some());
+}
+
+#[test]
 fn either_order_one_visible_notification_and_first_instructions_after_expiry() {
     for (first, second, article) in [
         (GamerPower, GiveeClub, ARTICLE),

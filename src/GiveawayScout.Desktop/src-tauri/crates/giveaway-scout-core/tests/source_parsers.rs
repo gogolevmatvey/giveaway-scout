@@ -4,6 +4,74 @@ use giveaway_scout_core::{
 };
 
 #[test]
+fn givee_catalog_reads_cards_in_order_without_the_featured_carousel() {
+    let items = parse_givee_club(include_str!("fixtures/html/givee-club-catalog.html")).unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| (item.source_id.as_str(), item.store, item.kind))
+            .collect::<Vec<_>>(),
+        [
+            ("event/101", GameStore::Steam, GiveawayKind::Raffle),
+            ("event/100", GameStore::Steam, GiveawayKind::Giveaway),
+            ("event/1560", GameStore::EpicGames, GiveawayKind::Giveaway),
+            ("event/389", GameStore::Gog, GiveawayKind::Giveaway),
+        ]
+    );
+    assert_eq!(items[0].details.as_deref(), Some("RAFFLE шанс выиграть"));
+    assert_eq!(items[1].title, "Test game");
+    assert_eq!(items[1].details.as_deref(), Some("PROMO награда сразу"));
+    assert_eq!(items[2].url, "https://givee.club/ru/event/1560");
+    assert_eq!(items[2].tracking_key(), "GiveeClub:event/1560");
+}
+
+#[test]
+fn givee_catalog_uses_platform_markers_not_tasks_and_deduplicates_by_event() {
+    let items = parse_givee_club(
+        r##"
+        <a class="giveaway-card card-raffle" href="/ru/event/42">
+          <span class="card-game-name">Steam in title</span>
+          <svg class="gv-icon-requirements"><use href="#gv-steam"></use></svg>
+        </a>
+        <a class="event-card" href="/event/42"><span class="event-title">Old label</span></a>
+        <a class="giveaway-card" href="/en/event/0042/?ref=share#top"><span class="card-game-name">Copy</span></a>
+        <a class="giveaway-card card-store" href="/ru/event/43">
+          <span class="card-game-name">Steam in title</span>
+          <span class="store-badge store-gog">GOG</span>
+        </a>
+        <a class="giveaway-card" href="/ru/event/44">
+          <div class="card-header-line">
+            <svg class="gv-icon-platforms"><use href="#gv-epicgames"></use></svg>
+            <span class="card-game-name">Another game</span>
+          </div>
+        </a>
+        "##,
+    ).unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].kind, GiveawayKind::Raffle);
+    assert_eq!(items[0].store, GameStore::Unknown);
+    assert_eq!(items[0].title, "Steam in title");
+    assert_eq!(items[1].store, GameStore::Gog);
+    assert_eq!(items[2].store, GameStore::EpicGames);
+}
+
+#[test]
+fn givee_catalog_rejects_missing_or_unrelated_events_even_after_a_valid_card() {
+    let showcase = r#"<a class="showcase-link" href="/ru/event/1">Featured</a>"#;
+    assert!(parse_givee_club(showcase).is_err());
+    for bad in [
+        r#"<a class="giveaway-card"><span class="card-game-name">Game</span></a>"#,
+        r#"<a class="giveaway-card" href="/ru/event/1"><span class="card-game-name"> </span></a>"#,
+        r#"<a class="giveaway-card" href="/ru/event/0"><span class="card-game-name">Game</span></a>"#,
+        r#"<a class="giveaway-card" href="/ru/event/2/other"><span class="card-game-name">Game</span></a>"#,
+        r#"<a class="giveaway-card" href="https://example.org/ru/event/2"><span class="card-game-name">Game</span></a>"#,
+    ] {
+        let valid = include_str!("fixtures/html/givee-club-catalog.html");
+        assert!(parse_givee_club(&format!("{valid}{bad}")).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn givee_store_uses_platform_marker_instead_of_title_or_steam_tasks() {
     let items = parse_givee_club(
         r#"

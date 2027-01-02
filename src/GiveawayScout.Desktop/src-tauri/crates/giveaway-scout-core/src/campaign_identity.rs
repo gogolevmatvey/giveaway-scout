@@ -33,6 +33,28 @@ pub fn identify_campaign(
     })
 }
 
+/// The localized catalog and old unprefixed links refer to the same event.
+pub(crate) fn givee_event_id(url: &Url) -> Option<u64> {
+    if !is_web_campaign_address(url)
+        || !matches!(url.host_str(), Some("givee.club" | "www.givee.club"))
+    {
+        return None;
+    }
+    let parts: Vec<_> = url
+        .path_segments()?
+        .filter(|part| !part.is_empty())
+        .collect();
+    match parts.as_slice() {
+        ["event", id] => numeric_identifier(id),
+        [language, "event", id]
+            if language.len() == 2 && language.bytes().all(|byte| byte.is_ascii_alphabetic()) =>
+        {
+            numeric_identifier(id)
+        }
+        _ => None,
+    }
+}
+
 pub fn known_destination(value: &str) -> Option<CampaignIdentity> {
     let url = Url::parse(value.trim()).ok()?;
     if !is_web_campaign_address(&url) {
@@ -40,23 +62,9 @@ pub fn known_destination(value: &str) -> Option<CampaignIdentity> {
     }
     let host = url.host_str()?;
     let host = host.strip_prefix("www.").unwrap_or(host);
-    let parts: Vec<_> = url
-        .path_segments()?
-        .filter(|part| !part.is_empty())
-        .collect();
     let (key, origin_source, name) = match host {
         "givee.club" => {
-            let event = match parts.as_slice() {
-                ["event", id] => *id,
-                [language, "event", id]
-                    if language.len() == 2
-                        && language.bytes().all(|byte| byte.is_ascii_alphabetic()) =>
-                {
-                    *id
-                }
-                _ => return None,
-            };
-            let id = numeric_identifier(event)?;
+            let id = givee_event_id(&url)?;
             (
                 format!("givee:event:{id}"),
                 Some(GiveawaySource::GiveeClub),
@@ -64,6 +72,10 @@ pub fn known_destination(value: &str) -> Option<CampaignIdentity> {
             )
         }
         "gleam.io" => {
+            let parts: Vec<_> = url
+                .path_segments()?
+                .filter(|part| !part.is_empty())
+                .collect();
             let code = match parts.as_slice() {
                 [code] | [code, _] if valid_gleam_code(code) => *code,
                 ["rewards" | "competitions", slug] => {

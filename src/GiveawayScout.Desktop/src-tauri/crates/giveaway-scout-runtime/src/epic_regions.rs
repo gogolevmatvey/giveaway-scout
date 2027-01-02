@@ -426,9 +426,17 @@ fn epic_link(href: &str) -> Option<String> {
     })
 }
 
+// Only the current event's reward identifies the product. The redesigned page
+// also contains instructions, a screenshot gallery and neighboring events.
+pub(super) fn givee_reward_links() -> Selector {
+    Selector::parse(
+        "#event .content-links a[href], main.event-main .reward-card .reward-links a[href]",
+    )
+    .expect("valid Givee Club selector")
+}
+
 fn givee_destination(html: &str) -> Option<String> {
-    let selector =
-        Selector::parse("#event .content-links a[href]").expect("valid Givee Club selector");
+    let selector = givee_reward_links();
     let document = Html::parse_document(html);
     let mut destination = None;
     for anchor in document.select(&selector) {
@@ -587,6 +595,31 @@ mod tests {
             event
                 .redirect(StatusCode::SEE_OTHER, &location("/de/event/1551"))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn givee_catalog_event_ignores_neighboring_games_and_rejects_conflicting_rewards() {
+        let html = format!(
+            r#"<main class="event-main">
+                <aside class="reward-card">
+                  <a href="/assets/screenshot.jpg">Screenshot</a>
+                  <div class="reward-links"><a href="{SKULL}">Epic Games</a></div>
+                </aside>
+                <aside class="neighbor-events">
+                  <div class="reward-links"><a href="{MAHJONG}">Other game</a></div>
+                </aside>
+            </main>"#
+        );
+        assert_eq!(givee_destination(&html).as_deref(), Some(SKULL));
+        let conflict = html.replace(
+            "Epic Games</a>",
+            &format!(r#"Epic Games</a><a href="{MAHJONG}">Other</a>"#),
+        );
+        assert_eq!(givee_destination(&conflict), None);
+        assert_eq!(
+            givee_destination(&html.replace("reward-card", "advertisement")),
+            None
         );
     }
 

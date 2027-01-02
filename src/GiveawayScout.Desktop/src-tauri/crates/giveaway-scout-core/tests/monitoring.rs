@@ -430,6 +430,48 @@ async fn unrecognized_html_cannot_complete_a_baseline_and_replay_existing_giveaw
 }
 
 #[tokio::test]
+async fn givee_catalog_after_an_outage_keeps_the_baseline_and_respects_store_filters() {
+    let mut db = Database::open_in_memory().unwrap();
+    let mut settings = db.settings().unwrap();
+    settings.epic_games_notifications_enabled = false;
+    settings.gog_notifications_enabled = false;
+    db.update_settings(&settings).unwrap();
+    let fetcher = |html| FixtureFetcher {
+        responses: HashMap::from([(GIVEE_CLUB_FEED_URL, Ok(html))]),
+    };
+    let source = GiveawaySource::GiveeClub;
+    let old = fetcher(include_str!("fixtures/html/givee-club.html"));
+    let baseline = apply_source_check(&mut db, check_source(&old, source).await).unwrap();
+    assert!(baseline.is_initial_synchronization && baseline.new_items.is_empty());
+    let outage = check_source(&fetcher("<html>Maintenance</html>"), source).await;
+    assert_eq!(outage.failures[0].reason, SourceFailureReason::InvalidFeed);
+    apply_source_check(&mut db, outage).unwrap();
+
+    // Both original events now have /ru/ links. The only other two cards
+    // belong to stores disabled above and must not bypass those filters.
+    let catalog = fetcher(include_str!("fixtures/html/givee-club-catalog.html"));
+    let restored = apply_source_check(&mut db, check_source(&catalog, source).await).unwrap();
+    assert!(restored.failures.is_empty() && !restored.is_initial_synchronization);
+    assert!(restored.new_items.is_empty());
+    assert_eq!(db.counts().unwrap().tracked_giveaways, 4);
+    assert_eq!(db.counts().unwrap().notification_history, 0);
+
+    let next = fetcher(
+        r#"<a class="giveaway-card card-instant" href="/ru/event/102">
+            <span class="card-game-name">New game</span>
+            <span class="store-badge store-steam">Steam</span>
+        </a>"#,
+    );
+    for expected in [1, 0] {
+        let result = apply_source_check(&mut db, check_source(&next, source).await).unwrap();
+        assert!(result.failures.is_empty());
+        assert_eq!(result.new_items.len(), expected);
+    }
+    assert_eq!(db.notifications().unwrap()[0].title, "New game");
+    assert_eq!(db.counts().unwrap().notification_history, 1);
+}
+
+#[tokio::test]
 async fn parse_failure_preserves_known_items_and_does_not_block_the_other_initialized_source() {
     let mut database = Database::open_in_memory().unwrap();
     let valid = FixtureFetcher {

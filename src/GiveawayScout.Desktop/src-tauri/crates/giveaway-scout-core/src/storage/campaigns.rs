@@ -13,7 +13,7 @@ use url::Url;
 
 use super::{StorageError, now_utc};
 use crate::{
-    campaign_identity::{canonical_legacy_games_for_farm_url, identify_campaign},
+    campaign_identity::{canonical_legacy_games_for_farm_url, givee_event_id, identify_campaign},
     models::{
         GameStore, GiveawayItem, GiveawayKind, GiveawaySource, MobilePlatforms, NotificationRecord,
     },
@@ -229,6 +229,14 @@ struct ExistingMember {
     canonical_url: String,
 }
 
+fn same_listing_url(item: &GiveawayItem, previous_url: &str) -> bool {
+    // Keep an existing pair when only the Givee event's locale changed.
+    let event = |url: &str| givee_event_id(&Url::parse(url).ok()?);
+    item.url == previous_url
+        || (item.source == GiveawaySource::GiveeClub
+            && event(previous_url).is_some_and(|id| event(&item.url) == Some(id)))
+}
+
 pub(super) fn upsert_member(
     transaction: &Transaction<'_>,
     item: &GiveawayItem,
@@ -312,7 +320,7 @@ pub(super) fn upsert_member(
                 .identity
                 .as_deref()
                 .is_some_and(|id| id.starts_with("pair:gog:"))
-            && previous.url == item.url
+            && same_listing_url(item, &previous.url)
         {
             write_member(transaction, item, &previous.campaign_id)?;
             return Ok((previous.campaign_id.clone(), false));
@@ -354,7 +362,7 @@ pub(super) fn upsert_member(
     let mut previous_identity = previous.as_ref().and_then(|row| row.identity.clone());
     if let Some(previous) = &previous {
         if epic::is_listing(item)
-            && previous.url == item.url
+            && same_listing_url(item, &previous.url)
             && super::epic_fallback::visible(transaction, &tracking)?
         {
             // A second reporting site has its own wrapper identity. It must
